@@ -27,6 +27,10 @@ RUN pip install --no-cache-dir .
 COPY orchestrator_container/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 
+# Node identity and registry must survive container recreation (compose pull/up).
+# Compose carries anonymous volumes over on recreate; explicit mounts still win.
+VOLUME ["/var/lib/tailscale", "/root/.config/worker-harness"]
+
 HEALTHCHECK --interval=5s --timeout=3s --start-period=5s --retries=12 \
     CMD curl -fsS "http://127.0.0.1:${WH_CONTROL_PORT:-12889}/health" || exit 1
 
