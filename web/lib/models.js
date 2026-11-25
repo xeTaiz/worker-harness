@@ -1,0 +1,190 @@
+// Pure data transforms from API shapes (CONTRACTS §4) to display rows.
+import { formatDuration, formatEta, relativeTime } from "./format.js";
+
+const ACTIVE_QUEUE_STATES = new Set(["starting", "running", "stopping"]);
+const STOPPABLE_JOB_STATES = new Set(["queued", "starting", "running", "waiting_for_worker"]);
+const TERMINAL_JOB_STATES = new Set(["finished", "failed", "stopped", "lost"]);
+const KIND_LABELS = { personal: "Personal", shared: "Shared", ephemeral: "Ephemeral" };
+const STATUS_TONES = { online: "ok", degraded: "warn", offline: "bad" };
+const JOB_TONES = {
+  queued: "wait", waiting_for_worker: "wait", starting: "run", running: "run", stopping: "warn",
+  finished: "ok", failed: "bad", stopped: "muted", lost: "bad",
+};
+
+export function kindBadge(kind) {
+  return { label: KIND_LABELS[kind] ?? kind, tone: `kind-${kind}` };
+}
+
+export function statusTone(status) {
+  return STATUS_TONES[status] ?? "muted";
+}
+
+export function jobTone(state) {
+  return JOB_TONES[state] ?? "muted";
+}
+
+export function stateLabel(state) {
+  return String(state).replaceAll("_", " ");
+}
+
+export function isStoppable(job) {
+  return STOPPABLE_JOB_STATES.has(job.state);
+}
+
+export function isTerminal(job) {
+  return TERMINAL_JOB_STATES.has(job.state);
+}
+
+/** One queue entry as shown on the board. */
+export function queueEntryRow(entry, now) {
+  const active = ACTIVE_QUEUE_STATES.has(entry.state);
+  return {
+    jobId: entry.job_id,
+    position: active ? "active" : String(entry.position),
+    owner: entry.owner?.username ?? "—",
+    name: entry.name,
+    gpus: entry.gpu_count,
+    state: stateLabel(entry.state),
+    tone: jobTone(entry.state),
+    expected: entry.expected_seconds == null ? "unknown" : formatDuration(entry.expected_seconds),
+    eta: active ? "running" : formatEta(entry.eta_start, now),
+    mine: entry.mine === true,
+  };
+}
+
+/** Splits a QueueBoard into active and waiting rows, waiting ordered by position. */
+export function queueSections(queue, now) {
+  const entries = queue?.entries ?? [];
+  const active = entries.filter((entry) => ACTIVE_QUEUE_STATES.has(entry.state));
+  const waiting = entries
+    .filter((entry) => !ACTIVE_QUEUE_STATES.has(entry.state))
+    .sort((a, b) => (a.position ?? Infinity) - (b.position ?? Infinity));
+  return {
+    active: active.map((entry) => queueEntryRow(entry, now)),
+    waiting: waiting.map((entry) => queueEntryRow(entry, now)),
+  };
+}
+
+/** GET /board → cards ordered by group then worker name. */
+export function boardCards(board, now) {
+  return [...(board ?? [])]
+    .sort((a, b) => (a.worker.group?.name ?? "").localeCompare(b.worker.group?.name ?? "")
+      || a.worker.name.localeCompare(b.worker.name))
+    .map(({ worker, queue }) => {
+      const sections = queueSections(queue, now);
+      return {
+        workerId: worker.id,
+        name: worker.name,
+        kind: kindBadge(worker.kind),
+        group: worker.group?.name ?? "—",
+        revision: queue?.revision ?? 0,
+        summary: `${sections.active.length} running · ${sections.waiting.length} waiting`,
+        ...sections,
+      };
+    });
+}
+
+export function gpuSummary(gpus) {
+  if (!gpus?.length) return "no GPUs";
+  const busy = gpus.filter((gpu) => gpu.busy || gpu.allocated_job_id).length;
+  return `${busy}/${gpus.length} GPUs busy`;
+}
+
+/** WorkerView → card data. */
+export function workerCard(worker, now) {
+  return {
+    id: worker.id,
+    name: worker.name,
+    kind: kindBadge(worker.kind),
+    group: worker.group?.name ?? "—",
+    status: worker.status,
+    statusTone: statusTone(worker.status),
+    healthReasons: worker.health_reasons ?? [],
+    missingStorages: (worker.missing_storages ?? []).map((storage) => storage.name),
+    storages: (worker.storages ?? []).map((storage) => ({
+      name: storage.name,
+      path: storage.path,
+      writeVerified: storage.write_verified_at == null ? "not verified" : `verified ${relativeTime(storage.write_verified_at, now)}`,
+    })),
+    gpus: gpuSummary(worker.gpus),
+    cpu: worker.cpu ? `${worker.cpu.cores} cores · load ${worker.cpu.load1}` : "—",
+    ram: worker.ram ? `${worker.ram.used_gb}/${worker.ram.total_gb} GB` : "—",
+    heartbeat: relativeTime(worker.last_heartbeat, now),
+  };
+}
+
+/** Runtime so far (running) or total (finished). */
+export function jobRuntime(job, now) {
+  if (job.started_at == null) return "—";
+  return formatDuration((job.finished_at ?? now) - job.started_at);
+}
+
+/** Own jobs: live ones first (newest first), then history (newest finish first). */
+export function partitionJobs(jobs) {
+  const live = jobs.filter((job) => !isTerminal(job)).sort((a, b) => b.created_at - a.created_at);
+  const done = jobs.filter(isTerminal).sort((a, b) => (b.finished_at ?? 0) - (a.finished_at ?? 0));
+  return { live, done };
+}
+
+/** Exit summary for finished jobs. */
+export function jobOutcome(job) {
+  if (job.stop_reason) return `stopped: ${job.stop_reason}`;
+  if (job.exit_code != null) return `exit ${job.exit_code}`;
+  return isTerminal(job) ? stateLabel(job.state) : "—";
+}
+
+/** Accepts only http(s) proxy URLs so a stored value can never become `javascript:`. */
+export function safeHttpUrl(url, base) {
+  try {
+    const parsed = new URL(url, base);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
+/** POSIX single-quote a value for display in copyable shell commands. */
+export function shellQuote(value) {
+  if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(value)) return value;
+  return `'${String(value).replaceAll("'", `'\\''`)}'`;
+}
+
+/** Command an admin runs on a share root to create the storage marker (§7). */
+export function storageMarkerCommand(storageId, root) {
+  const trimmed = (root ?? "").trim().replace(/\/+$/, "");
+  const target = trimmed ? shellQuote(`${trimmed}/.wh-storage`) : "<root>/.wh-storage";
+  return `echo ${storageId} > ${target}`;
+}
+
+/** StorageVerification → rows plus an overall verdict. */
+export function verificationSummary(verification) {
+  const results = verification?.results ?? [];
+  const rows = results.map((result) => ({
+    worker: result.worker_name ?? result.worker_id,
+    role: result.role,
+    path: result.path ?? "—",
+    ok: result.ok === true,
+    detail: result.ok ? "payload seen" : (result.error || "payload not seen"),
+  }));
+  if (!verification?.writer) return { verdict: "No online worker reports this storage.", ok: false, rows };
+  const failed = rows.filter((row) => !row.ok).length;
+  return {
+    verdict: failed ? `${failed} of ${rows.length} workers failed verification.` : `All ${rows.length} workers verified.`,
+    ok: failed === 0,
+    rows,
+  };
+}
+
+/** Install token panel data (InstallTokenView). */
+export function installTokenView(token, now) {
+  return {
+    command: token.command,
+    kind: token.kind,
+    expires: token.expires_at <= now ? "expired" : `expires ${relativeTime(token.expires_at, now)}`,
+  };
+}
+
+/** Invite code panel data. */
+export function inviteView(invite, now) {
+  return { code: invite.code, expires: `expires ${relativeTime(invite.expires_at, now)}` };
+}

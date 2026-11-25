@@ -1,0 +1,282 @@
+// Public board and signed-in user pages.
+import { query } from "./lib/api.js";
+import { badge, button, copyBlock, field, form, h, muted, section, table } from "./lib/dom.js";
+import { formatDuration, formatTimestamp, nowSeconds, relativeTime } from "./lib/format.js";
+import {
+  boardCards, installTokenView, isStoppable, jobOutcome, jobRuntime, jobTone,
+  partitionJobs, safeHttpUrl, stateLabel, workerCard,
+} from "./lib/models.js";
+import { startShell } from "./lib/shell.js";
+
+const enc = encodeURIComponent;
+const HOUR = 3600;
+
+function queueTable(rows) {
+  return table(["#", "Job", "Owner", "GPUs", "State", "Expected", "Start"], rows.map((row) => [
+    row.position,
+    row.mine ? h("a", { href: `#job/${enc(row.jobId)}`, text: row.name }) : row.name,
+    row.owner, String(row.gpus), badge(row.state, row.tone), row.expected, row.eta,
+  ]));
+}
+
+function mountBoard({ api, view, isCurrent }) {
+  const cards = h("div", { class: "cards" }, muted("Loading board…"));
+  view.append(section("Job board", muted("GPU queues of shared workers. Commands and logs stay private."), cards));
+  return async () => {
+    const board = await api("/board");
+    if (!isCurrent()) return;
+    const now = nowSeconds();
+    const rendered = boardCards(board, now).map((card) => h("article", { class: "card" },
+      h("header", { class: "card-head" },
+        h("h3", { text: card.name }), badge(card.kind.label, card.kind.tone), h("span", { class: "muted", text: card.group })),
+      h("p", { class: "muted", text: card.summary }),
+      card.active.length ? queueTable(card.active) : null,
+      card.waiting.length ? queueTable(card.waiting) : muted("Queue empty.")));
+    cards.replaceChildren(...(rendered.length ? rendered : [muted("No shared workers.")]));
+  };
+}
+
+function stopButton(api, job, after) {
+  return button("Stop", async () => {
+    if (!confirm(`Stop job "${job.name}"?`)) return;
+    await api(`/jobs/${enc(job.id)}/stop`, { method: "POST", body: { reason: "stopped from web" } });
+    await after();
+  }, { kind: "danger" });
+}
+
+function mountJobs({ api, view, isCurrent }) {
+  const live = h("div", {}, muted("Loading jobs…"));
+  const done = h("div");
+  view.append(section("My running and queued jobs", live), section("My finished jobs", done));
+  const refresh = async () => {
+    const [jobs, workers] = await Promise.all([api(`/jobs${query({ limit: 200 })}`), api("/workers")]);
+    if (!isCurrent()) return;
+    const now = nowSeconds();
+    const names = new Map(workers.map((worker) => [worker.id, worker.name]));
+    const parts = partitionJobs(jobs);
+    const link = (job) => h("a", { href: `#job/${enc(job.id)}`, text: job.name });
+    live.replaceChildren(parts.live.length ? table(["Job", "Worker", "State", "Queue", "GPUs", "Runtime", ""], parts.live.map((job) => [
+      link(job), names.get(job.worker_id) ?? job.worker_id, badge(stateLabel(job.state), jobTone(job.state)),
+      job.queue_position == null ? "—" : String(job.queue_position), String(job.gpu_count), jobRuntime(job, now),
+      isStoppable(job) ? stopButton(api, job, refresh) : "",
+    ])) : muted("No live jobs."));
+    done.replaceChildren(parts.done.length ? table(["Job", "Worker", "State", "Outcome", "Runtime", "Finished"], parts.done.map((job) => [
+      link(job), names.get(job.worker_id) ?? job.worker_id, badge(stateLabel(job.state), jobTone(job.state)),
+      jobOutcome(job), jobRuntime(job, now), relativeTime(job.finished_at, now),
+    ])) : muted("No finished jobs."));
+  };
+  return refresh;
+}
+
+function mountJob({ api, view, arg, isCurrent }) {
+  const detail = h("div", {}, muted("Loading job…"));
+  const tail = field("Tail lines", "tail", { type: "number", value: 200, min: 1, max: 10000 });
+  const follow = field("Follow", "follow", { type: "checkbox", value: true });
+  const logs = h("pre", { class: "logs mono", text: "Loading logs…" });
+  view.append(section("Job", detail), section("Logs", h("div", { class: "row" }, tail, follow), logs));
+  let first = true;
+  const refresh = async () => {
+    const job = await api(`/jobs/${enc(arg)}`);
+    if (!isCurrent()) return;
+    const now = nowSeconds();
+    detail.replaceChildren(
+      h("h3", { text: job.name }),
+      h("p", {}, badge(stateLabel(job.state), jobTone(job.state)), ` ${jobOutcome(job)}`),
+      table(["Field", "Value"], [
+        ["Worker", job.worker_id], ["GPUs", `${job.gpu_count} ${job.gpu_indices?.length ? `(${job.gpu_indices.join(",")})` : ""}`],
+        ["Queue position", job.queue_position == null ? "—" : String(job.queue_position)],
+        ["Expected", job.expected_seconds == null ? "unknown" : formatDuration(job.expected_seconds)],
+        ["Created", formatTimestamp(job.created_at)], ["Started", formatTimestamp(job.started_at)],
+        ["Runtime", jobRuntime(job, now)], ["Working directory", job.cwd ?? "—"],
+      ]),
+      h("pre", { class: "mono", text: job.command }),
+      isStoppable(job) ? stopButton(api, job, refresh) : null);
+    if (first || follow.querySelector("input").checked) {
+      const lines = Math.max(1, Math.min(10000, Number(tail.querySelector("input").value) || 200));
+      const result = await api(`/jobs/${enc(arg)}/logs${query({ tail: lines })}`);
+      if (!isCurrent()) return;
+      logs.textContent = (result.truncated ? "… earlier output omitted\n" : "") + (result.lines.join("\n") || "No output yet.");
+      first = false;
+    }
+  };
+  return refresh;
+}
+
+function workerArticle(card) {
+  return h("article", { class: "card" },
+    h("header", { class: "card-head" },
+      h("h3", { text: card.name }), badge(card.kind.label, card.kind.tone),
+      badge(card.status, card.statusTone), h("span", { class: "muted", text: card.group })),
+    h("p", { class: "muted", text: `${card.gpus} · ${card.cpu} · RAM ${card.ram} · heartbeat ${card.heartbeat}` }),
+    card.healthReasons.length ? h("ul", { class: "warning" }, card.healthReasons.map((reason) => h("li", { text: reason }))) : null,
+    card.missingStorages.length ? h("p", { class: "warning", text: `Missing storages: ${card.missingStorages.join(", ")}` }) : null,
+    card.storages.length ? table(["Storage", "Path", "Write"], card.storages.map((storage) => [storage.name, storage.path, storage.writeVerified])) : null);
+}
+
+function mountWorkers({ api, view, isCurrent }) {
+  const list = h("div", { class: "cards" }, muted("Loading workers…"));
+  view.append(section("Workers I can use", list));
+  return async () => {
+    const workers = await api("/workers");
+    if (!isCurrent()) return;
+    const now = nowSeconds();
+    const cards = workers.map((worker) => workerArticle(workerCard(worker, now)));
+    list.replaceChildren(...(cards.length ? cards : [muted("No visible workers.")]));
+  };
+}
+
+function mountInstall({ api, view }) {
+  const result = h("div");
+  const kind = field("Kind", "kind", { choices: [["persistent", "Persistent (systemd user service)"], ["ephemeral", "Ephemeral (one lease on this host)"]] });
+  const leaseFields = h("div", { class: "form-grid nested" },
+    field("Lease name", "lease_name", { value: "local" }),
+    field("GPUs", "gpu_count", { type: "number", value: 0, min: 0 }),
+    field("Walltime (hours)", "walltime_hours", { type: "number", value: 8, min: 0.25, step: 0.25 }));
+  const syncKind = () => { leaseFields.hidden = kind.querySelector("select").value !== "ephemeral"; };
+  kind.querySelector("select").addEventListener("change", syncKind);
+  syncKind();
+  view.append(section("Install a personal worker",
+    muted("Run the command as the user that should own the worker. Only you (and admins) see personal and ephemeral workers."),
+    form([kind, field("Token valid for (minutes)", "ttl_minutes", { type: "number", value: 60, min: 5 }), leaseFields],
+      "Create install command", async (values) => {
+        const body = { kind: values.kind, ttl_seconds: Math.round(Number(values.ttl_minutes) * 60) };
+        if (values.kind === "ephemeral") {
+          body.lease = {
+            name: values.lease_name, launcher: "local", gpu_count: Number(values.gpu_count),
+            walltime_seconds: Math.round(Number(values.walltime_hours) * HOUR),
+          };
+        }
+        const token = installTokenView(await api("/workers/personal/install-tokens", { method: "POST", body }), nowSeconds());
+        result.replaceChildren(h("p", { text: `${token.kind} installer, ${token.expires}` }),
+          copyBlock(token.command, { warning: "Anyone with this command can join a worker to your personal group until it expires." }));
+      }),
+    result));
+  return null;
+}
+
+function workerChoices(workers) {
+  return [["", "Choose a worker"], ...workers.map((worker) => [worker.id, `${worker.name} (${worker.status})`])];
+}
+
+function openLink(url, label) {
+  const href = safeHttpUrl(url, location.origin);
+  return href ? h("a", { class: "btn", href, target: "_blank", rel: "noopener noreferrer", text: label }) : muted("link unavailable");
+}
+
+async function mountServices({ api, view, isCurrent }) {
+  const workers = await api("/workers");
+  const tunnels = h("div", {}, muted("Loading tunnels…"));
+  const notebooks = h("div", {}, muted("Loading notebooks…"));
+  const names = new Map(workers.map((worker) => [worker.id, worker.name]));
+  const refresh = async () => {
+    const [tunnelList, notebookList] = await Promise.all([api("/tunnels"), api("/notebooks")]);
+    if (!isCurrent()) return;
+    const now = nowSeconds();
+    tunnels.replaceChildren(tunnelList.length ? table(["Name", "Worker", "Port", "Created", ""], tunnelList.map((tunnel) => [
+      tunnel.name, names.get(tunnel.worker_id) ?? tunnel.worker_id, String(tunnel.remote_port), relativeTime(tunnel.created_at, now),
+      h("div", { class: "row" }, openLink(tunnel.proxy_url, "Open"), button("Remove", async () => {
+        if (!confirm(`Remove tunnel "${tunnel.name}"?`)) return;
+        await api(`/tunnels/${enc(tunnel.id)}`, { method: "DELETE" });
+        await refresh();
+      }, { kind: "danger" })),
+    ])) : muted("No tunnels."));
+    notebooks.replaceChildren(notebookList.length ? table(["Notebook", "Worker", "State", ""], notebookList.map((notebook) => [
+      notebook.id.slice(0, 8), names.get(notebook.worker_id) ?? notebook.worker_id, notebook.state,
+      h("div", { class: "row" }, openLink(notebook.url, "Open"), button("Stop", async () => {
+        if (!confirm("Stop this notebook?")) return;
+        await api(`/notebooks/${enc(notebook.id)}`, { method: "DELETE" });
+        await refresh();
+      }, { kind: "danger" })),
+    ])) : muted("No notebooks."));
+  };
+  view.append(
+    section("Tunnels",
+      muted("HTTP/WebSocket proxy to a port on a worker. Only you can open it."),
+      form([
+        field("Worker", "worker_id", { required: true, choices: workerChoices(workers) }),
+        field("Worker port", "remote_port", { type: "number", required: true, min: 1, max: 65535 }),
+        field("Name", "name", { required: true, maxlength: 80 }),
+      ], "Create tunnel", async (values, element) => {
+        await api("/tunnels", { method: "POST", body: { ...values, remote_port: Number(values.remote_port) } });
+        element.reset();
+        await refresh();
+      }),
+      tunnels),
+    section("Marimo notebooks",
+      muted("Runs marimo as a CPU job; the link carries its access token."),
+      form([
+        field("Worker", "worker_id", { required: true, choices: workerChoices(workers) }),
+        field("Working directory", "cwd", { required: true }),
+        field("Notebook path (optional)", "notebook_path"),
+      ], "Start notebook", async (values, element) => {
+        const body = { worker_id: values.worker_id, cwd: values.cwd };
+        if (values.notebook_path) body.notebook_path = values.notebook_path;
+        await api("/notebooks", { method: "POST", body });
+        element.reset();
+        await refresh();
+      }),
+      notebooks));
+  return refresh;
+}
+
+function mountKeys({ api, view, isCurrent }) {
+  const issued = h("div");
+  const list = h("div", {}, muted("Loading keys…"));
+  const refresh = async () => {
+    const keys = await api("/auth/keys");
+    if (!isCurrent()) return;
+    const now = nowSeconds();
+    list.replaceChildren(keys.length ? table(["Label", "Prefix", "Created", "Last used", "State", ""], keys.map((key) => [
+      key.label, h("code", { text: key.prefix }), relativeTime(key.created_at, now), relativeTime(key.last_used_at, now),
+      key.revoked_at ? `revoked ${relativeTime(key.revoked_at, now)}` : "active",
+      key.revoked_at ? "" : button("Revoke", async () => {
+        if (!confirm(`Revoke key "${key.label}"?`)) return;
+        await api(`/auth/keys/${enc(key.id)}`, { method: "DELETE" });
+        await refresh();
+      }, { kind: "danger" }),
+    ])) : muted("No API keys."));
+  };
+  view.append(section("API keys",
+    muted("Keys authenticate the extension, MCP server and scripts. Administration needs a browser session."),
+    form([field("Label", "label", { required: true, maxlength: 80 })], "Create key", async (values, element) => {
+      const created = await api("/auth/keys", { method: "POST", body: { label: values.label } });
+      element.reset();
+      issued.replaceChildren(copyBlock(created.token, { warning: "Copy this key now. It is shown only once." }),
+        button("Dismiss", () => issued.replaceChildren()));
+      await refresh();
+    }),
+    issued, list));
+  return refresh;
+}
+
+function mountAccount({ api, view, session }) {
+  view.append(section("Change password",
+    muted("Changing the password signs out every browser session. API keys stay valid."),
+    form([
+      field("Current password", "current_password", { type: "password", required: true, autocomplete: "current-password" }),
+      field("New password", "new_password", { type: "password", required: true, minlength: 12, maxlength: 1024, autocomplete: "new-password" }),
+    ], "Change password", async (values, element) => {
+      try {
+        await api("/auth/password", { method: "POST", body: values });
+      } finally { element.reset(); }
+      session.clear();
+    })));
+  return null;
+}
+
+startShell({
+  fallback: "board",
+  signedInFallback: "jobs",
+  routes: {
+    board: { label: "Board", auth: "public", mount: mountBoard },
+    jobs: { label: "My jobs", auth: "user", mount: mountJobs },
+    job: { auth: "user", mount: mountJob },
+    workers: { label: "Workers", auth: "user", mount: mountWorkers },
+    install: { label: "Install worker", auth: "user", mount: mountInstall },
+    services: { label: "Tunnels & notebooks", auth: "user", mount: mountServices },
+    keys: { label: "API keys", auth: "user", mount: mountKeys },
+    account: { label: "Account", auth: "user", mount: mountAccount },
+  },
+});
+
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});

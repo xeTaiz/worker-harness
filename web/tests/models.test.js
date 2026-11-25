@@ -1,0 +1,204 @@
+import { describe, expect, test } from "bun:test";
+import {
+  boardCards, installTokenView, isStoppable, jobOutcome, jobRuntime, partitionJobs, queueSections,
+  safeHttpUrl, shellQuote, storageMarkerCommand, verificationSummary, workerCard,
+} from "../lib/models.js";
+
+const now = 10_000;
+
+function entry(overrides) {
+  return {
+    job_id: "j", position: 1, owner: { username: "ana" }, name: "train", gpu_count: 1,
+    expected_seconds: 600, eta_start: now + 60, state: "queued", mine: false, ...overrides,
+  };
+}
+
+describe("queueSections", () => {
+  test("running work is separated and waiting work is ordered by position", () => {
+    const queue = { worker_id: "w", revision: 3, entries: [
+      entry({ job_id: "c", position: 3 }),
+      entry({ job_id: "r", position: null, state: "running", eta_start: null }),
+      entry({ job_id: "a", position: 1 }),
+      entry({ job_id: "s", position: null, state: "stopping" }),
+      entry({ job_id: "b", position: 2, mine: true }),
+    ] };
+    const { active, waiting } = queueSections(queue, now);
+    expect(active.map((row) => row.jobId)).toEqual(["r", "s"]);
+    expect(active.every((row) => row.position === "active" && row.eta === "running")).toBe(true);
+    expect(waiting.map((row) => row.jobId)).toEqual(["a", "b", "c"]);
+    expect(waiting.map((row) => row.mine)).toEqual([false, true, false]);
+  });
+
+  test("unknown estimates and ETA are explicit", () => {
+    const [row] = queueSections({ entries: [entry({ expected_seconds: null, eta_start: null })] }, now).waiting;
+    expect(row.expected).toBe("unknown");
+    expect(row.eta).toBe("unknown");
+  });
+
+  test("entry state labels and missing owner", () => {
+    const [row] = queueSections({ entries: [entry({ state: "waiting_for_worker", owner: null })] }, now).waiting;
+    expect(row.state).toBe("waiting for worker");
+    expect(row.owner).toBe("—");
+  });
+
+  test("missing queue yields empty sections", () => {
+    expect(queueSections(undefined, now)).toEqual({ active: [], waiting: [] });
+  });
+});
+
+describe("boardCards", () => {
+  test("orders by group then worker and summarises counts", () => {
+    const board = [
+      { worker: { id: "2", name: "zeta", kind: "shared", group: { name: "shared" } }, queue: { revision: 1, entries: [entry({})] } },
+      { worker: { id: "1", name: "alpha", kind: "shared", group: { name: "vision" } }, queue: { revision: 0, entries: [] } },
+      { worker: { id: "3", name: "beta", kind: "shared", group: { name: "shared" } },
+        queue: { revision: 5, entries: [entry({ state: "running", position: null })] } },
+    ];
+    const cards = boardCards(board, now);
+    expect(cards.map((card) => card.name)).toEqual(["beta", "zeta", "alpha"]);
+    expect(cards[0].summary).toBe("1 running · 0 waiting");
+    expect(cards[1].summary).toBe("0 running · 1 waiting");
+    expect(cards[0].kind).toEqual({ label: "Shared", tone: "kind-shared" });
+  });
+
+  test("empty board", () => {
+    expect(boardCards([], now)).toEqual([]);
+    expect(boardCards(null, now)).toEqual([]);
+  });
+});
+
+describe("workerCard", () => {
+  const worker = {
+    id: "w", name: "gpu1", kind: "personal", group: { id: "g", name: "personal-ana", kind: "personal" },
+    status: "degraded", health_reasons: ["missing storage scratch"], machine_id_hash: "h",
+    gpus: [{ busy: true }, { busy: false, allocated_job_id: "j" }, { busy: false, allocated_job_id: null }],
+    cpu: { cores: 16, load1: 2.5, used_percent: 10 }, ram: { total_gb: 64, used_gb: 12 },
+    storages: [
+      { storage_id: "s1", name: "data", path: "/data/data", write_verified_at: now - 120 },
+      { storage_id: "s2", name: "home", path: "/data/home", write_verified_at: null },
+    ],
+    missing_storages: [{ id: "s3", name: "scratch", description: "", marker: ".wh-storage" }],
+    lease: null, last_heartbeat: now - 30,
+  };
+
+  test("health, storages and GPU use", () => {
+    const card = workerCard(worker, now);
+    expect(card.kind.label).toBe("Personal");
+    expect(card.statusTone).toBe("warn");
+    expect(card.healthReasons).toEqual(["missing storage scratch"]);
+    expect(card.missingStorages).toEqual(["scratch"]);
+    expect(card.storages.map((storage) => storage.writeVerified)).toEqual(["verified 2m ago", "not verified"]);
+    expect(card.gpus).toBe("2/3 GPUs busy");
+    expect(card.heartbeat).toBe("30s ago");
+  });
+
+  test("worker that never reported", () => {
+    const card = workerCard({ ...worker, gpus: [], cpu: null, ram: null, last_heartbeat: null, status: "offline" }, now);
+    expect(card.gpus).toBe("no GPUs");
+    expect(card.cpu).toBe("—");
+    expect(card.heartbeat).toBe("never");
+    expect(card.statusTone).toBe("bad");
+  });
+});
+
+describe("jobs", () => {
+  test("only non-terminal jobs are stoppable", () => {
+    expect(["queued", "starting", "running", "waiting_for_worker"].every((state) => isStoppable({ state }))).toBe(true);
+    expect(["stopping", "finished", "failed", "stopped", "lost"].some((state) => isStoppable({ state }))).toBe(false);
+  });
+
+  test("partition orders live by creation and history by finish", () => {
+    const jobs = [
+      { id: "old", state: "running", created_at: 1 },
+      { id: "f1", state: "finished", created_at: 2, finished_at: 50 },
+      { id: "new", state: "queued", created_at: 9 },
+      { id: "f2", state: "lost", created_at: 3, finished_at: 90 },
+    ];
+    const { live, done } = partitionJobs(jobs);
+    expect(live.map((job) => job.id)).toEqual(["new", "old"]);
+    expect(done.map((job) => job.id)).toEqual(["f2", "f1"]);
+  });
+
+  test("runtime uses now for running jobs", () => {
+    expect(jobRuntime({ started_at: null }, now)).toBe("—");
+    expect(jobRuntime({ started_at: now - 90, finished_at: null }, now)).toBe("1m 30s");
+    expect(jobRuntime({ started_at: 0, finished_at: 3600 }, now)).toBe("1h");
+  });
+
+  test("outcome prefers stop reason, then exit code", () => {
+    expect(jobOutcome({ state: "stopped", stop_reason: "user", exit_code: 143 })).toBe("stopped: user");
+    expect(jobOutcome({ state: "failed", exit_code: 2 })).toBe("exit 2");
+    expect(jobOutcome({ state: "lost", exit_code: null })).toBe("lost");
+    expect(jobOutcome({ state: "running", exit_code: null })).toBe("—");
+  });
+});
+
+describe("safeHttpUrl", () => {
+  const base = "https://wh.example";
+  test("accepts relative and http(s) URLs", () => {
+    expect(safeHttpUrl("/api/v1/tunnels/t/proxy/", base)).toBe("https://wh.example/api/v1/tunnels/t/proxy/");
+    expect(safeHttpUrl("https://wh.example/x?token=a", base)).toBe("https://wh.example/x?token=a");
+  });
+
+  test("rejects script and other schemes", () => {
+    expect(safeHttpUrl("javascript:alert(1)", base)).toBeNull();
+    expect(safeHttpUrl("data:text/html,x", base)).toBeNull();
+    expect(safeHttpUrl("http://[bad", base)).toBeNull();
+  });
+});
+
+describe("storage markers", () => {
+  const id = "0b4c6f0e-6f4e-4c3e-9a5e-1d7f2b8c9a01";
+  test("command with and without a root", () => {
+    expect(storageMarkerCommand(id, "/mnt/share/")).toBe(`echo ${id} > /mnt/share/.wh-storage`);
+    expect(storageMarkerCommand(id, "  ")).toBe(`echo ${id} > <root>/.wh-storage`);
+  });
+
+  test("roots with shell metacharacters are quoted", () => {
+    expect(storageMarkerCommand(id, "/mnt/my share")).toBe(`echo ${id} > '/mnt/my share/.wh-storage'`);
+    expect(shellQuote("it's; rm -rf /")).toBe(`'it'\\''s; rm -rf /'`);
+  });
+});
+
+describe("verificationSummary", () => {
+  test("all workers verified", () => {
+    const summary = verificationSummary({
+      storage_id: "s", writer: { worker_id: "a", worker_name: "a", path: "/data/x" },
+      results: [
+        { worker_id: "a", worker_name: "a", path: "/data/x", role: "writer", ok: true },
+        { worker_id: "b", worker_name: "b", path: "/data/x", role: "reader", ok: true },
+      ],
+    });
+    expect(summary.ok).toBe(true);
+    expect(summary.verdict).toBe("All 2 workers verified.");
+  });
+
+  test("failures are counted and explained", () => {
+    const summary = verificationSummary({
+      writer: { worker_id: "a" },
+      results: [
+        { worker_id: "a", role: "writer", ok: true },
+        { worker_id: "b", worker_name: "b", role: "reader", ok: false, error: null },
+        { worker_id: "c", worker_name: "c", role: "reader", ok: false, error: "timeout" },
+      ],
+    });
+    expect(summary.ok).toBe(false);
+    expect(summary.verdict).toBe("2 of 3 workers failed verification.");
+    expect(summary.rows.map((row) => row.detail)).toEqual(["payload seen", "payload not seen", "timeout"]);
+    expect(summary.rows[0].worker).toBe("a");
+  });
+
+  test("no writer means nothing could be verified", () => {
+    const summary = verificationSummary({ writer: null, results: [] });
+    expect(summary.ok).toBe(false);
+    expect(summary.verdict).toBe("No online worker reports this storage.");
+  });
+});
+
+describe("installTokenView", () => {
+  test("expiry", () => {
+    const token = { token: "t", command: "curl -fsSL https://wh.example/install/t | bash", expires_at: now + 3600, kind: "persistent", group_id: "g" };
+    expect(installTokenView(token, now)).toEqual({ command: token.command, kind: "persistent", expires: "expires in 1h" });
+    expect(installTokenView({ ...token, expires_at: now }, now).expires).toBe("expired");
+  });
+});

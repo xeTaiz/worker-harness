@@ -33,6 +33,11 @@ registration `WH_REGISTRATION_PORT` (default 12888). The control app also serves
 | `WH_HEADSCALE_URL`, `WH_HEADSCALE_API_KEY_FILE`, `WH_HEADSCALE_USER` | Headscale admin API; user that owns tagged nodes |
 | `WH_WORKER_IMAGE` | image reference installers download (docker ref or SIF URL) |
 | `WH_TRUSTED_PROXY_HOPS` | number of trusted reverse-proxy hops for client IP |
+| `WH_ASSETS_DIR` | installer/runner assets (default `/opt/wh/assets`: `worker/` without tests, `runner/wh_runner.py`) |
+
+Images: `xetaiz/wh-orch:forreal`, `xetaiz/wh-worker:forreal` (SIF built from the latter).
+Public URL of the first deployment: `https://worker-harness.d0me.xyz`. Headscale:
+`https://wh-hs.d0me.xyz`, MagicDNS base `wh.d0me.xyz`. `GET /api/v1/health` is public.
 
 CLI: `wh-server serve`, `wh-server bootstrap-admin --username NAME` (prompts the
 password twice, no echo; creates the admin, the `shared` group and the admin's
@@ -120,6 +125,7 @@ Timestamps are Unix seconds (float). IDs are UUID strings.
 
 `GroupView {id, name, kind: "shared"|"personal"|"named", tailnet_tag, members: [UserView], storages: [StorageView]}`.
 `StorageView {id, name, description, marker: ".wh-storage"}`.
+`StorageVerification {storage_id, verified_at, writer: {worker_id, worker_name, path}|null, results: [{worker_id, worker_name, path, role: "writer"|"reader", ok, write_verified_at: float|null, error: str|null}]}` (`writer` null = no online worker reports the storage).
 `InstallTokenView {token, command, expires_at, kind: "persistent"|"ephemeral", group_id}` where
 `command = "curl -fsSL <WH_PUBLIC_URL>/install/<token> | bash"`.
 
@@ -138,7 +144,8 @@ Timestamps are Unix seconds (float). IDs are UUID strings.
 `Gpu {index, uuid, name, memory_total_mb, memory_used_mb, utilization_percent, busy, allocated_job_id}`.
 `machine_id_hash` is returned only for `personal` workers to their owner.
 
-`InstallBundle {authkey, tags, orchestrator_registration_url, worker_kind, group_id, worker_name, image, required_storages: [StorageView], lease_token?: str, lease?: LeaseView, files: {"start-wh.sh": str, "wh-worker.service": str}}`.
+`InstallBundle {authkey, tags, login_server, orchestrator_registration_url, worker_kind, group_id, worker_name, image, required_storages: [StorageView], lease_token?: str, lease?: LeaseView, files: {"start-wh.sh": str, "wh-worker.service": str}}`.
+`login_server` = `WH_HEADSCALE_URL`. `orchestrator_registration_url` is a base URL (`http://<orch tailnet addr>:12888`); the daemon POSTs `<base>/register`.
 
 ### 4.4 Jobs and queue
 
@@ -176,7 +183,8 @@ Reorder rules: shared/named workers any member, personal/ephemeral only the owne
 
 `LeaseSpec {name, launcher: "slurm"|"local", gpu_count, cpus?, memory_mb?, walltime_seconds, slurm?: {cluster, partition, account?, qos?}}`.
 `LeaseCreate {request_id, token_hash (sha256 hex of the client-generated lease token), spec: LeaseSpec, initial_job?: {name, command, gpu_count, cwd?, expected_seconds?}}`.
-`LeaseGrant {lease: LeaseView, worker_id, authkey, tags: ["tag:wh-ephemeral"], orchestrator_registration_url, initial_job_id?}`.
+`LeaseGrant {lease: LeaseView, worker_id, authkey, tags: ["tag:wh-ephemeral"], login_server, orchestrator_registration_url, initial_job_id?}`.
+Lease settings JSON (staged for `start-wh.sh --lease`) also carries `login_server`.
 `LeaseView {id, worker_id, owner: {id, username}, spec, state, scheduler_job_id, reason, created_at, ready_at, finished_at, expires_at}`.
 States: `reserved → submitted → pending → starting → ready → ending → ended` plus `failed`, `cancelled`.
 `LeaseObservation {state, scheduler_job_id?, reason?, observed_at}` (client-side transitions up to `starting`, and `cancelled`/`failed`/`ended`; `ready` comes only from registration).
@@ -212,6 +220,7 @@ POST `/register` with `WorkerReport`; ephemeral workers add
 `Authorization: Bearer <lease token>`.
 
 `WorkerReport {worker_id, name, ssh_user, harness_dir, machine_id_hash, boot_id, daemon_version, gpus: [Gpu without allocated_job_id] + per-GPU {workload_process_count, display_only, activity_valid}, cpu: {cores, load1, used_percent}, ram: {total_gb, used_gb}, disk: {total_gb, used_gb}, storages: [{storage_id, path}], lease_id?}`.
+GPU telemetry fields (`utilization_percent`, `memory_used_mb`, `busy`, `workload_process_count`) are `null` when `activity_valid` is false (fail closed); the server accepts null.
 
 Server: WhoIs(peer IP) → tags decide kind/group:
 `tag:wh-worker-<group>` → shared/named; `tag:wh-personal-<username>` → personal;
@@ -268,8 +277,9 @@ writer and readers that saw the exact payload. Probes are left in place.
 | `tag:wh-personal-<username>` | personal workers |
 | `tag:wh-ephemeral` | lease workers (ephemeral pre-auth keys) |
 
-ACL rules per worker tag: orchestrator → worker `*:22` and Tailscale SSH as the
-worker's SSH user; worker → orchestrator `:12888`. `HeadscaleClient.ensure_tag`
+ACL rules per worker tag: orchestrator → worker `*` (all ports: SSH plus the
+tunnel/notebook proxy targets) and Tailscale SSH as `autogroup:nonroot` (the
+installing user); worker → orchestrator `:12888`. `HeadscaleClient.ensure_tag`
 adds exactly these rules for a new tag.
 
 ## 9. Worker launcher and image
@@ -280,9 +290,9 @@ adds exactly these rules for a new tag.
 - `entrypoint.sh`: userspace tailscaled with `--ssh`; passes `TS_AUTHKEY` to
   `tailscale up` only when the backend state is `NeedsLogin`; advertises
   `WH_TS_TAGS`; starts the daemon.
-- `start-wh.sh <sif> [--instance NAME] [--lease SETTINGS_JSON]`: always starts the
-  instance with a PID namespace (`--pid`) so stopping it ends every process and
-  releases loop devices; unique instance names allow parallel instances; binds
+- `start-wh.sh <sif> [--instance NAME] [--lease SETTINGS_JSON]`: always uses
+  `instance start` (PID namespace is implied; never pass `--no-init`) so stopping
+  it ends every process; unique instance names allow parallel instances; binds
   storage host paths to `/data/<name>` from `~/.config/wh-worker/storages.json`.
 - Persistent install: systemd user unit `wh-worker.service`. Ephemeral local
   install: `systemd-run --user --unit wh-ephemeral-<lease> --property=RuntimeMaxSec=<walltime>`.

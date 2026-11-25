@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#090d14">
+  <meta name="color-scheme" content="dark">
+  <meta name="robots" content="noindex">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+  <title>Worker Harness admin</title>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/"><img src="/icon.svg" alt="" width="32" height="32"><span>Worker Harness admin</span></a>
+    <nav id="nav" class="nav" aria-label="Admin"></nav>
+    <span id="connection" class="connection" title="Disconnected"></span>
+  </header>
+  <main class="page">
+    <p id="notice" class="notice hidden" role="status"></p>
+    <div id="view"></div>
+  </main>
+  <script type="module" src="/admin/admin.js"></script>
+</body>
+</html>
