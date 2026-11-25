@@ -14,6 +14,7 @@ import uvicorn
 from .adapters.headscale import HeadscaleHttpClient
 from .adapters.tailscale import TailscaleSshTransport, TailscaleWhois
 from .app import create_control_app, create_registration_app
+from .background import run_background
 from .auth.credentials import PasswordService, normalize_username, validate_password
 from .clock import system_clock
 from .config import Config, ConfigError, db_path_from_env
@@ -56,7 +57,7 @@ async def serve(config: Config) -> None:
         ),
     ]
     try:
-        await asyncio.gather(*(server.serve() for server in servers))
+        await asyncio.gather(*(server.serve() for server in servers), run_background(deps))
     finally:
         await headscale.aclose()
         await db.close()
