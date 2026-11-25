@@ -1,0 +1,60 @@
+// Worker Harness base Headscale policy (CONTRACTS §8).
+//
+// Apply once, with Headscale in database policy mode (policy.mode: database):
+//   headscale policy set -f policy.base.hujson
+//
+// Tagged nodes are owned by the Headscale user named in WH_HEADSCALE_USER
+// (here "wh"; Headscale's policy syntax writes users with a trailing "@").
+// Replace "wh@" everywhere if you use a different user.
+//
+// How the server extends this policy:
+//   Creating a group calls HeadscaleClient.ensure_tag("tag:wh-worker-<group>"),
+//   and creating a user's personal worker installer ensures
+//   "tag:wh-personal-<username>". ensure_tag reads the current policy, and when
+//   the tag is missing it
+//     1. adds   "tag:<x>": ["wh@"]            to tagOwners,
+//     2. appends the two ACL rules below with the new tag in place of
+//        tag:wh-worker-shared (orchestrator -> worker, worker -> orchestrator:12888),
+//     3. appends the SSH rule below with the new tag as dst,
+//   and saves the policy back as plain JSON (these comments are dropped on the
+//   first save). Existing entries are never edited or removed, so hand-made
+//   additions survive, and a repeated ensure_tag for a tag already in
+//   tagOwners changes nothing (e.g. tag:wh-worker-shared at bootstrap).
+//
+// Ports (CONTRACTS §8): orchestrator -> worker tags on all ports, because the
+// control API reverse-proxies tunnels and Marimo notebooks (CONTRACTS §4.7) to
+// arbitrary worker ports, besides SSH; worker -> orchestrator :12888 only.
+// Workers cannot reach each other.
+{
+  "tagOwners": {
+    "tag:wh-orchestrator": ["wh@"],
+    "tag:wh-worker-shared": ["wh@"],
+    "tag:wh-ephemeral": ["wh@"],
+  },
+
+  "acls": [
+    // shared group workers
+    {"action": "accept", "src": ["tag:wh-orchestrator"], "dst": ["tag:wh-worker-shared:*"]},
+    {"action": "accept", "src": ["tag:wh-worker-shared"], "dst": ["tag:wh-orchestrator:12888"]},
+
+    // ephemeral (lease) workers
+    {"action": "accept", "src": ["tag:wh-orchestrator"], "dst": ["tag:wh-ephemeral:*"]},
+    {"action": "accept", "src": ["tag:wh-ephemeral"], "dst": ["tag:wh-orchestrator:12888"]},
+  ],
+
+  // Tailscale SSH: the orchestrator logs in as the worker's (non-root) SSH user.
+  "ssh": [
+    {
+      "action": "accept",
+      "src": ["tag:wh-orchestrator"],
+      "dst": ["tag:wh-worker-shared"],
+      "users": ["autogroup:nonroot"],
+    },
+    {
+      "action": "accept",
+      "src": ["tag:wh-orchestrator"],
+      "dst": ["tag:wh-ephemeral"],
+      "users": ["autogroup:nonroot"],
+    },
+  ],
+}

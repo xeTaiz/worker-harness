@@ -1,0 +1,14 @@
+# BuildKit reads this file for deploy/orchestrator/Dockerfile (context = repo root).
+**
+!server/pyproject.toml
+!server/src/**
+!server/README.md
+!web/**
+!worker/**
+!runner/wh_runner.py
+!deploy/orchestrator/entrypoint.sh
+**/tests
+**/__pycache__
+**/*.pyc
+**/.venv
+**/node_modules

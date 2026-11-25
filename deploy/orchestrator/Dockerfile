@@ -1,0 +1,53 @@
+# Worker Harness orchestrator image.
+# Build context: repository root (see deploy/compose.yml).
+#
+# Layout inside the image:
+#   /opt/wh/web             static web root (WH_WEB_DIR)
+#   /opt/wh/assets/worker   worker launcher, entrypoint, daemon, Slurm wrapper,
+#                           installer templates (WH_ASSETS_DIR/worker)
+#   /opt/wh/assets/runner   wh_runner.py staged onto workers (WH_ASSETS_DIR/runner)
+#   /var/lib/tailscale      tailscaled identity (volume)
+#   /var/lib/wh             SQLite database (volume)
+
+ARG TAILSCALE_IMAGE=docker.io/tailscale/tailscale:stable
+
+FROM ${TAILSCALE_IMAGE} AS tailscale
+
+FROM python:3.12-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates curl iproute2 iptables openssh-client procps tini \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=tailscale /usr/local/bin/tailscale /usr/local/bin/tailscaled /usr/local/bin/
+
+COPY server /src/server
+RUN pip install /src/server && rm -rf /src
+
+COPY web /opt/wh/web
+COPY worker /opt/wh/assets/worker
+COPY runner/wh_runner.py /opt/wh/assets/runner/wh_runner.py
+
+COPY deploy/orchestrator/entrypoint.sh /usr/local/bin/wh-entrypoint
+RUN chmod 0755 /usr/local/bin/wh-entrypoint
+
+ENV WH_WEB_DIR=/opt/wh/web \
+    WH_ASSETS_DIR=/opt/wh/assets \
+    WH_DB_PATH=/var/lib/wh/wh.sqlite \
+    WH_TAILSCALE_SOCKET=/var/run/tailscale/tailscaled.sock \
+    WH_API_PORT=12889 \
+    WH_REGISTRATION_PORT=12888
+
+VOLUME ["/var/lib/tailscale", "/var/lib/wh"]
+EXPOSE 12889 12888
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=6 \
+    CMD curl -fsS "http://127.0.0.1:${WH_API_PORT}/api/v1/health" >/dev/null || exit 1
+
+ENTRYPOINT ["/usr/bin/tini", "-s", "-g", "--", "/usr/local/bin/wh-entrypoint"]

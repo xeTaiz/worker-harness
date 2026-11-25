@@ -1,0 +1,69 @@
+# Worker Harness orchestrator (stage 1).
+#
+#   Internet --HTTPS--> SWAG (proxy/swag-wh.subdomain.conf)
+#                         --> wh-orch:12889 on the shared Docker network
+#                             (also published on 127.0.0.1:12889 for a
+#                             reverse proxy running directly on the host)
+#   Tailnet  --> tailscaled in wh-orch (TUN): workers register on :12888 of the
+#                orchestrator's Tailnet address; the orchestrator reaches
+#                workers with `tailscale ssh`.
+#
+# Run from the repository root:
+#   docker compose -f deploy/compose.yml --env-file deploy/wh.env up -d --build
+# Files the operator creates next to this file (see deploy/README.md):
+#   deploy/wh.env                       from deploy/env.example, chmod 600
+#   deploy/secrets/headscale_api_key    Headscale API key, chmod 600
+#   deploy/secrets/ts_authkey           orchestrator pre-auth key, chmod 600
+name: worker-harness-forreal
+
+services:
+  wh-orch:
+    build:
+      context: ..
+      dockerfile: deploy/orchestrator/Dockerfile
+    image: ${WH_ORCH_IMAGE:-xetaiz/wh-orch:forreal}
+    container_name: wh-orch
+    hostname: wh-orchestrator
+    restart: unless-stopped
+    init: false # tini is the image entrypoint
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    env_file:
+      - path: ${WH_ENV_FILE:-wh.env}
+        required: true
+    environment:
+      WH_HEADSCALE_API_KEY_FILE: /run/secrets/headscale_api_key
+      TS_AUTHKEY_FILE: /run/secrets/ts_authkey
+    secrets:
+      - headscale_api_key
+      - ts_authkey
+    ports:
+      # Host-local only. Registration (12888) is served on the Tailnet
+      # address and never published.
+      - "127.0.0.1:${WH_HOST_API_PORT:-12889}:12889"
+    networks:
+      default: {}
+      proxy:
+        aliases:
+          - wh-orch
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+      - wh-data:/var/lib/wh
+
+networks:
+  # The Docker network SWAG is attached to (create once: `docker network create proxy`).
+  proxy:
+    name: ${WH_PROXY_NETWORK:-proxy}
+    external: true
+
+secrets:
+  headscale_api_key:
+    file: ${WH_SECRETS_DIR:-./secrets}/headscale_api_key
+  ts_authkey:
+    file: ${WH_SECRETS_DIR:-./secrets}/ts_authkey
+
+volumes:
+  tailscale-state:
+  wh-data:

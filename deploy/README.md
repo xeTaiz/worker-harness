@@ -1,0 +1,228 @@
+# Deploying the orchestrator (stage 1)
+
+This guide walks through the first deployment on a new host. It uses the existing
+Headscale at `https://wh-hs.d0me.xyz` with MagicDNS base `wh.d0me.xyz`, and SWAG
+with Authelia as the HTTPS front at `https://worker-harness.d0me.xyz`
+(`WH_PUBLIC_URL` and `WH_WEB_ORIGIN`).
+
+Images: the orchestrator is `xetaiz/wh-orch:forreal` (compose default; override
+with `WH_ORCH_IMAGE`). Workers run `docker://xetaiz/wh-worker:forreal`
+(`WH_WORKER_IMAGE`, which installers pull and convert to SIF).
+
+| File | Purpose |
+| --- | --- |
+| `orchestrator/Dockerfile`, `orchestrator/entrypoint.sh` | orchestrator image: `wh-server`, tailscaled, web UI, worker/runner assets |
+| `compose.yml` | service `wh-orch` |
+| `env.example` | template for `wh.env` |
+| `headscale/policy.base.hujson` | base Headscale policy |
+| `proxy/swag-wh.subdomain.conf` | SWAG site for `worker-harness.d0me.xyz` |
+
+## Image layout and environment
+
+| Path / env | Content |
+| --- | --- |
+| `WH_WEB_DIR=/opt/wh/web` | copy of `web/` |
+| `WH_ASSETS_DIR=/opt/wh/assets` | `worker/` → `assets/worker/` (`start-wh.sh`, `entrypoint.sh`, daemon, Slurm wrapper, installer templates); `runner/wh_runner.py` → `assets/runner/wh_runner.py` |
+| `WH_DB_PATH=/var/lib/wh/wh.sqlite` | database, volume `wh-data` |
+| `/var/lib/tailscale` | Tailnet identity, volume `tailscale-state` |
+| `WH_TAILSCALE_SOCKET=/var/run/tailscale/tailscaled.sock` | tailscaled socket used by WhoIs and `tailscale ssh` |
+| `WH_HEADSCALE_API_KEY_FILE=/run/secrets/headscale_api_key` | compose secret |
+| `TS_AUTHKEY_FILE=/run/secrets/ts_authkey` | compose secret, orchestrator pre-auth key |
+| `TS_LOGIN_SERVER`, `TS_HOSTNAME`, `TS_TAGS` | Tailnet join (from `wh.env`) |
+
+tailscaled runs in kernel (TUN) mode, so the container needs `/dev/net/tun` and
+`NET_ADMIN`. The registration listener has to see real Tailnet peer addresses
+for WhoIs, and userspace networking would hide them. On start the entrypoint
+restores the saved identity. It passes the pre-auth key to `tailscale up` only
+when the backend state is `NeedsLogin`, so restarting with a spent single-use
+key never logs the node out.
+
+## Secrets the operator creates
+
+Create exactly these three. They stay on the host, mode `600`, and are never committed:
+
+1. `deploy/secrets/headscale_api_key`: a Headscale API key (step 2).
+2. `deploy/secrets/ts_authkey`: a single-use pre-auth key for
+   `tag:wh-orchestrator` (step 2). It is only needed for the first join and may
+   be emptied afterwards (the file itself must stay, because compose mounts it).
+3. The first admin's password, which you type at `bootstrap-admin` (step 6).
+
+`wh.env` holds no secrets, but keep it at `600` too.
+
+## 1. Prepare Headscale (on the Headscale host)
+
+The orchestrator edits the policy through the Headscale API (`ensure_tag` when
+a group is created), which needs the policy to live in the database. In
+Headscale's `config.yaml`:
+
+```yaml
+policy:
+  mode: database
+```
+
+Restart Headscale, then create the user that owns the harness's tagged nodes.
+It must match `WH_HEADSCALE_USER` and the `wh@` owners in the policy:
+
+```bash
+headscale users create wh
+headscale users list            # note the numeric ID of "wh"
+```
+
+Apply the base policy. It contains tag owners for `tag:wh-orchestrator`,
+`tag:wh-worker-shared` and `tag:wh-ephemeral`, plus the ACL and SSH rules from
+CONTRACTS §8:
+
+```bash
+headscale policy set -f deploy/headscale/policy.base.hujson
+headscale policy get            # check
+```
+
+Each new group (`tag:wh-worker-<group>`) and each personal worker
+(`tag:wh-personal-<user>`) gets its rules from the orchestrator's `ensure_tag`.
+The comment block in `policy.base.hujson` describes what it appends.
+
+## 2. Create the two Headscale credentials
+
+```bash
+headscale apikeys create --expiration 365d
+#  -> paste into deploy/secrets/headscale_api_key
+headscale preauthkeys create --user <ID of wh> --tags tag:wh-orchestrator --expiration 1h
+#  -> paste into deploy/secrets/ts_authkey
+```
+
+The pre-auth key is single-use (no `--reusable`) and not ephemeral, so the
+orchestrator node keeps its identity across restarts.
+
+## 3. Prepare the host
+
+Install Docker with the Compose plugin and check out this repository, e.g. at
+`/docker/worker-harness-forreal`. SWAG must be attached to a Docker network
+that `wh-orch` joins too (default name `proxy`):
+
+```bash
+docker network inspect proxy >/dev/null 2>&1 || docker network create proxy
+docker network connect proxy swag   # if SWAG is not on it yet
+```
+
+If the network has another name, set `WH_PROXY_NETWORK` in the shell or in
+`deploy/.env` before running compose.
+
+## 4. Write the env file and secrets
+
+```bash
+cd /docker/worker-harness-forreal
+cp deploy/env.example deploy/wh.env && chmod 600 deploy/wh.env
+install -d -m 700 deploy/secrets
+install -m 600 /dev/null deploy/secrets/headscale_api_key
+install -m 600 /dev/null deploy/secrets/ts_authkey
+$EDITOR deploy/secrets/headscale_api_key deploy/secrets/ts_authkey deploy/wh.env
+```
+
+`deploy/wh.env` for this deployment:
+
+```dotenv
+TS_LOGIN_SERVER=https://wh-hs.d0me.xyz
+TS_HOSTNAME=wh-orchestrator
+TS_TAGS=tag:wh-orchestrator
+WH_PUBLIC_URL=https://worker-harness.d0me.xyz
+WH_WEB_ORIGIN=https://worker-harness.d0me.xyz
+WH_HEADSCALE_URL=https://wh-hs.d0me.xyz
+WH_HEADSCALE_USER=wh
+WH_WORKER_IMAGE=docker://xetaiz/wh-worker:forreal
+WH_TRUSTED_PROXY_HOPS=1
+```
+
+`WH_TRUSTED_PROXY_HOPS=1` is correct when SWAG is the only proxy in front of the
+API. Add one for every additional proxy that appends to `X-Forwarded-For`.
+
+## 5. Start the orchestrator
+
+```bash
+docker compose -f deploy/compose.yml config >/dev/null   # validates env + secrets paths
+docker compose -f deploy/compose.yml pull                # xetaiz/wh-orch:forreal
+docker compose -f deploy/compose.yml up -d               # or `up -d --build` to build from this checkout
+docker compose -f deploy/compose.yml logs -f wh-orch     # wait for "Tailnet ready"
+docker compose -f deploy/compose.yml ps                  # wh-orch becomes "healthy"
+```
+
+On the Headscale host, `headscale nodes list` should show `wh-orchestrator`
+tagged `tag:wh-orchestrator`. Workers reach it as
+`wh-orchestrator.wh.d0me.xyz:12888`. From now on restarts reuse the saved
+identity, and you may empty `deploy/secrets/ts_authkey`.
+
+Reverse proxy: copy `deploy/proxy/swag-wh.subdomain.conf` to SWAG's
+`/config/nginx/proxy-confs/worker-harness.subdomain.conf`. Make sure the
+certificate covers `worker-harness.d0me.xyz`, Authelia is configured
+(`authelia-server.conf` / `authelia-location.conf`), and an Authelia access rule
+exists for `worker-harness.d0me.xyz` paths `^/admin/` and `^/api/v1/admin/`.
+Then restart SWAG:
+
+```bash
+docker restart swag
+curl -fsS https://worker-harness.d0me.xyz/api/v1/health
+```
+
+If the reverse proxy runs directly on the host rather than in Docker, point it
+at `http://127.0.0.1:12889` (published by compose on loopback only).
+
+## 6. Bootstrap the first admin
+
+```bash
+docker compose -f deploy/compose.yml exec -it wh-orch wh-server bootstrap-admin --username admin
+```
+
+This prompts for the password twice and creates the admin, the `shared` group
+and the admin's `personal` group. Running it a second time fails.
+
+## 7. First group and storage
+
+Sign in at `https://worker-harness.d0me.xyz/admin/` (Authelia first, then the harness login).
+
+- Groups: the `shared` group already exists (`tag:wh-worker-shared`). Creating
+  another group, e.g. `lab`, makes the orchestrator add `tag:wh-worker-lab` to
+  the Headscale policy. Check it with `headscale policy get`. Add members on the
+  group page.
+- Storages: create one (name, description). The page shows its ID. At the root
+  of that share, on every host that mounts it, write the marker:
+
+  ```bash
+  echo <storage-id> > /path/to/share/.wh-storage
+  ```
+
+  Attach the storage to the group as a required storage. Workers of the group
+  that do not see the marker report as `degraded`.
+
+## 8. Install the first worker
+
+On the group page (e.g. `shared`), create an install token. The page shows a
+one-line command:
+
+```bash
+curl -fsSL https://worker-harness.d0me.xyz/install/<token> | bash
+```
+
+Run it on the worker host as the user that should own jobs, not as root. The
+installer downloads `WH_WORKER_IMAGE`, writes the config, installs the systemd
+user unit `wh-worker.service`, and joins the Tailnet with a short-lived
+single-use pre-auth key for the group tag. It also lists the group's required
+storages and the markers it sees. Add storage host paths to
+`~/.config/wh-worker/storages.json` if the installer asks for them. Enable
+lingering so the unit survives logout:
+
+```bash
+loginctl enable-linger "$USER"
+```
+
+The worker appears as `online` under Workers in the web UI within about 30 s.
+After that, `POST /admin/storages/{id}/verify` (the "verify" button) runs the
+write probe across all workers reporting the storage.
+
+## Operations
+
+- Upgrade: `docker compose -f deploy/compose.yml pull && docker compose -f deploy/compose.yml up -d`
+  (or `git pull` and `up -d --build` when building locally).
+- Backup: volumes `worker-harness-forreal_wh-data` (SQLite) and
+  `worker-harness-forreal_tailscale-state` (node identity).
+- Lost Tailnet identity: create a new orchestrator pre-auth key (step 2),
+  write it to `deploy/secrets/ts_authkey`, and restart. The entrypoint uses it
+  once the backend reports `NeedsLogin`.
