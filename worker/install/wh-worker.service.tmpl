@@ -1,0 +1,16 @@
+[Unit]
+Description=Worker Harness worker
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/share/wh-worker/start-wh.sh %h/.local/share/wh-worker/images/wh-worker.sif
+# start-wh.sh exits 0 only when the orchestrator asked the worker to stop.
+Restart=on-failure
+RestartSec=15
+KillMode=mixed
+TimeoutStopSec=60
+
+[Install]
+WantedBy=default.target

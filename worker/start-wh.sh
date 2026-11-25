@@ -1,0 +1,273 @@
+#!/usr/bin/env bash
+# Launch one worker as an Apptainer/Singularity instance and supervise it.
+#
+#   start-wh.sh <sif> [--instance NAME] [--lease SETTINGS_JSON]
+#
+# Persistent mode reads ~/.config/wh-worker/worker.json
+#   {worker_name, registration_url, login_server, tags: [..], authkey_file}
+# and storages from ~/.config/wh-worker/storages.json [{name, host_path}].
+# Lease mode reads SETTINGS_JSON (see read_settings below); its state lives in
+# <dir of SETTINGS_JSON>/runtime so every lease is isolated.
+#
+# `instance start` always runs the container in its own PID namespace (we
+# never pass --no-init), so stopping the instance ends every process in it
+# and releases the image's loop device. The script exits 0 only when the
+# orchestrator asked the worker to stop; any other instance exit is a failure.
+set -euo pipefail
+umask 077
+
+log() { echo "[start-wh] $*" >&2; }
+die() { log "ERROR: $*"; exit 1; }
+usage() { echo "usage: start-wh.sh <sif> [--instance NAME] [--lease SETTINGS_JSON]" >&2; exit 2; }
+
+[ $# -ge 1 ] || usage
+image="$1"; shift
+instance=""
+lease_settings=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --instance) [ $# -ge 2 ] || usage; instance="$2"; shift 2 ;;
+    --lease) [ $# -ge 2 ] || usage; lease_settings="$2"; shift 2 ;;
+    *) usage ;;
+  esac
+done
+[ -f "$image" ] || die "image not found: $image"
+
+config_dir="${WH_CONFIG_DIR:-$HOME/.config/wh-worker}"
+state_root="${WH_STATE_DIR:-$HOME/.local/share/wh-worker/state}"
+supervise_interval="${WH_SUPERVISE_INTERVAL:-5}"
+container_wh_dir=/var/lib/wh
+host_has_gpus=0
+if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L 2>/dev/null | grep -q '^GPU '; then
+  host_has_gpus=1
+fi
+
+# Validate the JSON inputs once and emit tab-separated `KEY<TAB>VALUE` lines;
+# values never contain tabs, newlines or bind delimiters.
+plan="$(python3 - "$config_dir" "$lease_settings" "$host_has_gpus" "${CUDA_VISIBLE_DEVICES-}" "${CUDA_VISIBLE_DEVICES+set}" <<'PY'
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+config_dir, lease_settings, host_has_gpus, env_cuda, env_cuda_set = sys.argv[1:]
+URL = r"https?://[^\s]+"
+HOSTNAME = r"[A-Za-z0-9][A-Za-z0-9-]{0,62}"
+LEASE_ID = r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}"
+WORKER_ID = r"[A-Za-z0-9_-]{1,80}"
+
+
+def fail(message):
+    print(f"[start-wh] ERROR: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+def text(data, key, source, pattern=None):
+    value = data.get(key)
+    if not isinstance(value, str) or not value or any(c in value for c in "\t\n\r\0"):
+        fail(f"{source}: {key} must be a non-empty single-line string")
+    if pattern and not re.fullmatch(pattern, value):
+        fail(f"{source}: invalid {key}: {value!r}")
+    return value
+
+
+def host_file(data, key, source):
+    path = text(data, key, source)
+    if not os.path.isabs(path) or any(c in path for c in ":,") or not os.path.isfile(path):
+        fail(f"{source}: {key} must be an existing absolute file path without ':' or ','")
+    return path
+
+
+def tags(value, source):
+    if not isinstance(value, list) or not value or not all(
+        isinstance(tag, str) and re.fullmatch(r"tag:[a-z0-9-]+", tag) for tag in value
+    ):
+        fail(f"{source}: tags must be a non-empty list of tag:<name>")
+    return ",".join(value)
+
+
+def storages(value, source):
+    if not isinstance(value, list):
+        fail(f"{source}: storages must be a list of {{name, host_path}}")
+    seen = set()
+    for entry in value:
+        if not isinstance(entry, dict):
+            fail(f"{source}: storages must be a list of {{name, host_path}}")
+        name = text(entry, "name", source, r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+        host_path = text(entry, "host_path", source)
+        if name in seen:
+            fail(f"{source}: duplicate storage name {name}")
+        seen.add(name)
+        if not os.path.isabs(host_path) or any(c in host_path for c in ":,"):
+            fail(f"{source}: storage {name}: host_path must be absolute without ':' or ','")
+        resolved = os.path.realpath(host_path)
+        if not os.path.isdir(resolved) or any(c in resolved for c in ":,"):
+            fail(f"{source}: storage {name}: not a usable directory: {host_path}")
+        print(f"BIND\t{resolved}:/data/{name}")
+
+
+def load(path, source):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError) as error:
+        fail(f"cannot read {source}: {error}")
+
+
+storages_file = Path(config_dir) / "storages.json"
+if lease_settings:
+    source = lease_settings
+    s = load(lease_settings, source)
+    if not isinstance(s, dict):
+        fail(f"{source}: must be an object")
+    lease_id = text(s, "lease_id", source, LEASE_ID)
+    walltime = s.get("walltime_seconds")
+    if type(walltime) is not int or walltime <= 0:
+        fail(f"{source}: walltime_seconds must be a positive integer")
+    gpu_count = s.get("gpu_count", 0)
+    if type(gpu_count) is not int or gpu_count < 0:
+        fail(f"{source}: gpu_count must be a non-negative integer")
+    print(f"LEASE_ID\t{lease_id}")
+    print(f"WORKER_NAME\t{text(s, 'worker_name', source, HOSTNAME)}")
+    if s.get("worker_id") is not None:
+        print(f"WORKER_ID\t{text(s, 'worker_id', source, WORKER_ID)}")
+    print(f"REGISTRATION_URL\t{text(s, 'registration_url', source, URL)}")
+    print(f"LOGIN_SERVER\t{text(s, 'login_server', source, URL)}")
+    print(f"TAGS\t{tags(s.get('ts_tags', ['tag:wh-ephemeral']), source)}")
+    print(f"AUTHKEY_FILE\t{host_file(s, 'authkey_file', source)}")
+    print(f"LEASE_TOKEN_FILE\t{host_file(s, 'lease_token_file', source)}")
+    if s.get("runtime") is not None:
+        print(f"RUNTIME\t{text(s, 'runtime', source, 'apptainer|singularity')}")
+    if "cuda_visible_devices" in s:
+        visible = s["cuda_visible_devices"]
+        if not isinstance(visible, str):
+            fail(f"{source}: cuda_visible_devices must be a string")
+    else:
+        visible = env_cuda if gpu_count > 0 and env_cuda_set else ""
+    if gpu_count > 0 and not visible:
+        fail(f"{source}: GPU lease without cuda_visible_devices or CUDA_VISIBLE_DEVICES")
+    if not re.fullmatch(r"[A-Za-z0-9_,-]*", visible):
+        fail(f"{source}: invalid cuda_visible_devices")
+    print(f"VISIBLE_GPUS\t{visible if gpu_count > 0 else ''}")
+    print(f"NV\t{1 if gpu_count > 0 else 0}")
+    print(f"WH_DIR\t{Path(lease_settings).resolve().parent / 'runtime'}")
+    if "storages" in s:
+        storages(s["storages"], source)
+    elif storages_file.exists():
+        storages(load(storages_file, str(storages_file)), str(storages_file))
+else:
+    source = str(Path(config_dir) / "worker.json")
+    c = load(source, source)
+    if not isinstance(c, dict):
+        fail(f"{source}: must be an object")
+    print(f"WORKER_NAME\t{text(c, 'worker_name', source, HOSTNAME)}")
+    print(f"REGISTRATION_URL\t{text(c, 'registration_url', source, URL)}")
+    print(f"LOGIN_SERVER\t{text(c, 'login_server', source, URL)}")
+    print(f"TAGS\t{tags(c.get('tags'), source)}")
+    print(f"AUTHKEY_FILE\t{host_file(c, 'authkey_file', source)}")
+    print(f"NV\t{host_has_gpus}")
+    if storages_file.exists():
+        storages(load(storages_file, str(storages_file)), str(storages_file))
+PY
+)"
+
+declare -A cfg=()
+binds=()
+while IFS=$'\t' read -r key value; do
+  [ -n "$key" ] || continue
+  if [ "$key" = BIND ]; then binds+=("$value"); else cfg["$key"]="$value"; fi
+done <<<"$plan"
+
+if [ -n "$lease_settings" ]; then
+  instance="${instance:-wh-lease-${cfg[LEASE_ID]}}"
+  wh_dir="${cfg[WH_DIR]}"
+else
+  instance="${instance:-wh-worker}"
+  wh_dir="$state_root/$instance"
+fi
+[[ "$instance" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ ]] || die "invalid instance name: $instance"
+
+runtime="${WH_RUNTIME:-${cfg[RUNTIME]:-}}"
+if [ -z "$runtime" ]; then
+  if command -v apptainer >/dev/null 2>&1; then runtime=apptainer
+  elif command -v singularity >/dev/null 2>&1; then runtime=singularity
+  else die "need apptainer or singularity on PATH"; fi
+fi
+command -v "$runtime" >/dev/null 2>&1 || die "runtime not found: $runtime"
+
+mkdir -p "$wh_dir/home"
+rm -f "$wh_dir/stop-requested"
+ssh_user="$(id -un)"
+
+# Env file instead of --env: values (tag lists) may contain commas, which
+# --env would split.
+env_file="$wh_dir/container.env"
+{
+  printf 'WH_DIR=%q\n' "$container_wh_dir"
+  printf 'WH_WORKER_NAME=%q\n' "${cfg[WORKER_NAME]}"
+  printf 'WH_REGISTRATION_URL=%q\n' "${cfg[REGISTRATION_URL]}"
+  printf 'WH_LOGIN_SERVER=%q\n' "${cfg[LOGIN_SERVER]}"
+  printf 'WH_TS_TAGS=%q\n' "${cfg[TAGS]}"
+  printf 'TS_AUTHKEY_FILE=%q\n' /etc/wh/authkey
+  printf 'SSH_USER=%q\nUSER=%q\nLOGNAME=%q\n' "$ssh_user" "$ssh_user" "$ssh_user"
+  if [ -n "$lease_settings" ]; then
+    printf 'WH_LEASE_ID=%q\n' "${cfg[LEASE_ID]}"
+    printf 'WH_LEASE_TOKEN_FILE=%q\n' /etc/wh/lease.token
+    printf 'WH_VISIBLE_GPUS=%q\n' "${cfg[VISIBLE_GPUS]}"
+    printf 'CUDA_VISIBLE_DEVICES=%q\n' "${cfg[VISIBLE_GPUS]}"
+    [ -z "${cfg[WORKER_ID]:-}" ] || printf 'WH_WORKER_ID=%q\n' "${cfg[WORKER_ID]}"
+  fi
+} >"$env_file"
+
+args=(--cleanenv --env-file "$env_file"
+  --bind "$wh_dir:$container_wh_dir"
+  --bind "${cfg[AUTHKEY_FILE]}:/etc/wh/authkey:ro")
+if [ -r /etc/machine-id ]; then
+  args+=(--bind /etc/machine-id:/etc/wh-host-machine-id:ro)
+fi
+if [ -n "$lease_settings" ]; then
+  # Do not inherit the submit directory, host home or site-wide binds.
+  args+=(--contain --no-mount=cwd,hostfs,bind-paths --home "$wh_dir/home:/home/$ssh_user"
+    --bind "${cfg[LEASE_TOKEN_FILE]}:/etc/wh/lease.token:ro")
+fi
+[ "${cfg[NV]}" = 1 ] && args+=(--nv)
+for bind in ${binds[@]+"${binds[@]}"}; do
+  args+=(--bind "$bind")
+done
+
+instance_running() {
+  "$runtime" instance list "$instance" 2>/dev/null \
+    | awk -v name="$instance" '$1 == name { found = 1 } END { exit !found }'
+}
+
+stop_instance() {
+  # SIGTERM lets the entrypoint shut down cleanly; --timeout force-kills the
+  # PID namespace afterwards.
+  "$runtime" instance stop --timeout "${WH_STOP_TIMEOUT:-30}" "$instance" >/dev/null 2>&1 || true
+}
+
+if instance_running; then
+  log "stopping leftover instance $instance"
+  stop_instance
+fi
+
+on_signal() {
+  trap - TERM INT HUP
+  log "stopping instance $instance"
+  stop_instance
+  exit 143
+}
+trap on_signal TERM INT HUP
+
+log "starting instance $instance ($runtime, WH_DIR=$wh_dir)"
+"$runtime" instance start "${args[@]}" "$image" "$instance"
+
+while instance_running; do
+  sleep "$supervise_interval" &
+  wait $! || true
+done
+if [ -e "$wh_dir/stop-requested" ]; then
+  log "instance $instance stopped at the orchestrator's request"
+  exit 0
+fi
+die "instance $instance exited"

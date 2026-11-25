@@ -1,0 +1,50 @@
+Bootstrap: docker
+From: nvcr.io/nvidia/cuda:12.6.3-cudnn-devel-ubuntu24.04
+
+# Build from the repository's worker/ directory:
+#   apptainer build wh-worker.sif image/Singularity.def
+
+%labels
+    org.worker-harness.runtime 1
+    Description "Worker Harness worker (Tailscale SSH, worker daemon)"
+
+%environment
+    export PATH=/usr/local/cuda/bin:/usr/local/nvidia/bin:${PATH}
+
+%files
+    daemon/wh_worker_daemon.py /usr/local/lib/wh/wh_worker_daemon.py
+    entrypoint.sh /usr/local/bin/wh-entrypoint
+
+%post
+    set -eux
+    export DEBIAN_FRONTEND=noninteractive
+
+    rm -f /etc/apt/sources.list.d/*nvidia* /etc/apt/sources.list.d/cuda*
+    find /etc/apt/sources.list.d -type f -name '*.list' -exec sed -i '/developer\.download\.nvidia\.com/d' {} +
+    apt-get update -o Acquire::Retries=5
+    apt-get install -y --no-install-recommends \
+        ca-certificates curl wget git openssh-client jq rsync file vim less \
+        python3 python3-pip python3-venv iproute2 procps \
+        build-essential cmake ninja-build pkg-config ccache
+    ln -sf /usr/bin/python3 /usr/bin/python
+    apt-get clean
+    rm -rf /var/lib/apt/lists/*
+
+    pip3 install --break-system-packages --no-cache-dir uv marimo
+    curl -fsSL https://tailscale.com/install.sh | sh
+
+    sed -i 's|^PATH="\(/usr/local/sbin.*\)"|PATH="/usr/local/cuda/bin:/usr/local/nvidia/bin:\1"|' /etc/environment
+    grep -q '/usr/local/cuda/bin' /etc/environment || \
+        echo 'PATH="/usr/local/cuda/bin:/usr/local/nvidia/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"' >> /etc/environment
+
+    chmod 0755 /usr/local/bin/wh-entrypoint /usr/local/lib/wh/wh_worker_daemon.py
+
+%runscript
+    exec /usr/local/bin/wh-entrypoint "$@"
+
+%startscript
+    exec /usr/local/bin/wh-entrypoint "$@"
+
+%help
+    Worker Harness worker. Started by start-wh.sh as an instance; joins the
+    Tailnet with userspace tailscaled + Tailscale SSH and runs the worker daemon.

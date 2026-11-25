@@ -1,0 +1,109 @@
+#!/bin/bash
+# Worker container entrypoint: join the Tailnet (userspace tailscaled with
+# Tailscale SSH), then supervise the worker daemon until it or we are stopped.
+#
+# Inputs (set by start-wh.sh): WH_DIR, WH_WORKER_NAME, WH_LOGIN_SERVER,
+# WH_TS_TAGS, WH_REGISTRATION_URL, TS_AUTHKEY or TS_AUTHKEY_FILE, optional
+# WH_LEASE_ID, WH_LEASE_TOKEN_FILE, WH_WORKER_ID, WH_STORAGE_ROOTS.
+set -euo pipefail
+
+log() { echo "[entrypoint] $*" >&2; }
+die() { log "ERROR: $*"; exit 1; }
+
+export PATH="/usr/local/cuda/bin:/usr/local/nvidia/bin:${PATH}"
+# --nv binds host-matched driver libraries here; --cleanenv drops the loader
+# path Apptainer would otherwise set.
+export LD_LIBRARY_PATH="/.singularity.d/libs${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+# Default PATH for Tailscale SSH sessions (jobs, probes) spawned by tailscaled.
+export TAILSCALE_SSH_DEFAULT_PATH="${PATH}"
+
+: "${WH_DIR:?WH_DIR is required}"
+: "${WH_WORKER_NAME:?WH_WORKER_NAME is required}"
+: "${WH_LOGIN_SERVER:?WH_LOGIN_SERVER is required}"
+: "${WH_TS_TAGS:?WH_TS_TAGS is required}"
+: "${WH_REGISTRATION_URL:?WH_REGISTRATION_URL is required}"
+WH_DAEMON="${WH_DAEMON:-/usr/local/lib/wh/wh_worker_daemon.py}"
+WH_TS_WAIT_SECONDS="${WH_TS_WAIT_SECONDS:-30}"
+
+TS_STATE_DIR="${WH_DIR}/tailscale/state"
+TS_SOCKET="${WH_DIR}/tailscale/run/tailscaled.sock"
+mkdir -p "$TS_STATE_DIR" "$(dirname "$TS_SOCKET")" "${WH_DIR}/harness"
+
+authkey="${TS_AUTHKEY:-}"
+if [ -z "$authkey" ] && [ -n "${TS_AUTHKEY_FILE:-}" ] && [ -r "$TS_AUTHKEY_FILE" ]; then
+  authkey="$(tr -d '[:space:]' <"$TS_AUTHKEY_FILE")"
+fi
+unset TS_AUTHKEY
+
+tailscaled_pid=""
+daemon_pid=""
+shutdown() {
+  trap - TERM INT HUP
+  if [ -n "$daemon_pid" ]; then kill -TERM "$daemon_pid" 2>/dev/null || true; fi
+  if [ -n "$tailscaled_pid" ]; then kill -TERM "$tailscaled_pid" 2>/dev/null || true; fi
+}
+trap 'shutdown; exit 143' TERM INT HUP
+
+free_port() {
+  python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
+}
+
+# Parallel instances share the host loopback, so the proxy port is picked per start.
+proxy_port="${WH_TS_PROXY_PORT:-$(free_port)}"
+log "starting userspace tailscaled (HTTP proxy 127.0.0.1:${proxy_port})"
+tailscaled \
+  --statedir="$TS_STATE_DIR" \
+  --state="${TS_STATE_DIR}/tailscaled.state" \
+  --socket="$TS_SOCKET" \
+  --tun=userspace-networking \
+  --outbound-http-proxy-listen="127.0.0.1:${proxy_port}" &
+tailscaled_pid=$!
+
+backend_state() {
+  { tailscale --socket="$TS_SOCKET" status --json 2>/dev/null || true; } \
+    | sed -n 's/.*"BackendState": *"\([A-Za-z]*\)".*/\1/p' | head -n1
+}
+
+# Passing --authkey re-registers a node whose saved identity is still valid:
+# a reusable key then creates a new node per restart and a spent single-use
+# key logs it out. Use the key only when the backend needs a login.
+state=""
+for _ in $(seq 1 "$WH_TS_WAIT_SECONDS"); do
+  state="$(backend_state)"
+  case "$state" in
+    NeedsLogin|Running|Stopped|NeedsMachineAuth) break ;;
+  esac
+  kill -0 "$tailscaled_pid" 2>/dev/null || die "tailscaled exited during startup"
+  sleep 1
+done
+[ -n "$state" ] || die "tailscaled did not report a backend state"
+
+up_args=(
+  # This tailscaled state is exclusively ours; --reset makes restarts
+  # idempotent when a partial `up` persisted other flags.
+  --reset
+  --login-server="$WH_LOGIN_SERVER"
+  --hostname="$WH_WORKER_NAME"
+  --advertise-tags="$WH_TS_TAGS"
+  --accept-routes=false
+  --ssh
+)
+if [ "$state" = NeedsLogin ]; then
+  [ -n "$authkey" ] || die "Tailnet login required but no TS_AUTHKEY/TS_AUTHKEY_FILE given"
+  up_args+=(--authkey="$authkey")
+fi
+log "joining Tailnet as ${WH_WORKER_NAME} (backend ${state}, auth key: $([ "$state" = NeedsLogin ] && echo yes || echo no))"
+tailscale --socket="$TS_SOCKET" up "${up_args[@]}"
+
+export WH_PROXY="http://127.0.0.1:${proxy_port}"
+export TS_SOCKET WH_DIR
+log "starting worker daemon"
+python3 "$WH_DAEMON" &
+daemon_pid=$!
+status=0
+wait "$daemon_pid" || status=$?
+daemon_pid=""
+log "worker daemon exited with status ${status}"
+shutdown
+wait "$tailscaled_pid" 2>/dev/null || true
+exit "$status"

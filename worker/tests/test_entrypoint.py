@@ -1,0 +1,111 @@
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from wh_test_helpers import RECORD_ARGV, WORKER_DIR, hermetic_env, read_calls, write_executable
+
+ENTRYPOINT = WORKER_DIR / "entrypoint.sh"
+
+
+@pytest.fixture
+def container(tmp_path, fake_bin):
+    """Fake tailscaled/tailscale/daemon; FAKE_BACKEND_STATE is what `status --json` reports."""
+    write_executable(fake_bin / "tailscaled", "#!/bin/bash\n" + RECORD_ARGV + "exec sleep 30\n")
+    write_executable(
+        fake_bin / "tailscale",
+        "#!/bin/bash\n" + RECORD_ARGV
+        + 'for a in "$@"; do [ "$a" = status ] && printf \'{"BackendState": "%s"}\\n\' "$FAKE_BACKEND_STATE"; done\n'
+        + "exit 0\n",
+    )
+    daemon = tmp_path / "daemon.py"
+    daemon.write_text(
+        "import json, os, sys\n"
+        "keys = ['WH_PROXY', 'WH_DIR', 'TS_AUTHKEY', 'WH_REGISTRATION_URL']\n"
+        "json.dump({k: os.environ.get(k) for k in keys}, open(os.environ['DAEMON_OUT'], 'w'))\n"
+        "sys.exit(int(os.environ.get('DAEMON_EXIT', '0')))\n"
+    )
+    env = hermetic_env(
+        tmp_path, fake_bin,
+        WH_DIR=str(tmp_path / "wh"),
+        WH_WORKER_NAME="box-1",
+        WH_LOGIN_SERVER="https://hs.example",
+        WH_TS_TAGS="tag:wh-worker-gpu,tag:wh-worker-shared",
+        WH_REGISTRATION_URL="http://100.64.0.1:12888",
+        WH_DAEMON=str(daemon),
+        WH_TS_WAIT_SECONDS="3",
+        DAEMON_OUT=str(tmp_path / "daemon.json"),
+    )
+    return {"tmp": tmp_path, "env": env}
+
+
+def run_entrypoint(container, **env: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(ENTRYPOINT)], env={**container["env"], **env},
+        capture_output=True, text=True, timeout=60,
+    )
+
+
+def up_args(container) -> list[str]:
+    (call,) = [c for c in read_calls(container["tmp"] / "calls.jsonl") if c[0] == "tailscale" and "up" in c]
+    return call[call.index("up") + 1:]
+
+
+def test_running_identity_is_reused_without_authkey(container):
+    result = run_entrypoint(container, FAKE_BACKEND_STATE="Running", TS_AUTHKEY="tskey-secret")
+    assert result.returncode == 0, result.stderr
+    args = up_args(container)
+    assert not any(arg.startswith("--authkey") for arg in args)
+    assert "--ssh" in args
+    assert "--hostname=box-1" in args
+    assert "--advertise-tags=tag:wh-worker-gpu,tag:wh-worker-shared" in args
+    assert "--login-server=https://hs.example" in args
+    assert "tskey-secret" not in result.stderr
+
+
+def test_needs_login_passes_authkey(container):
+    result = run_entrypoint(container, FAKE_BACKEND_STATE="NeedsLogin", TS_AUTHKEY="tskey-secret")
+    assert result.returncode == 0, result.stderr
+    assert "--authkey=tskey-secret" in up_args(container)
+
+
+def test_authkey_file_is_read_when_login_needed(container):
+    key = container["tmp"] / "authkey"
+    key.write_text("tskey-from-file\n")
+    result = run_entrypoint(container, FAKE_BACKEND_STATE="NeedsLogin", TS_AUTHKEY_FILE=str(key))
+    assert result.returncode == 0, result.stderr
+    assert "--authkey=tskey-from-file" in up_args(container)
+
+
+def test_needs_login_without_key_fails_before_up(container):
+    result = run_entrypoint(container, FAKE_BACKEND_STATE="NeedsLogin")
+    assert result.returncode != 0
+    assert not any(c[0] == "tailscale" and "up" in c for c in read_calls(container["tmp"] / "calls.jsonl"))
+
+
+def test_tailscaled_is_userspace_with_state_under_wh_dir(container):
+    run_entrypoint(container, FAKE_BACKEND_STATE="Running")
+    (call,) = [c for c in read_calls(container["tmp"] / "calls.jsonl") if c[0] == "tailscaled"]
+    wh_dir = Path(container["env"]["WH_DIR"])
+    assert "--tun=userspace-networking" in call
+    assert f"--state={wh_dir}/tailscale/state/tailscaled.state" in call
+
+
+def test_daemon_gets_proxy_and_no_authkey_and_its_status_is_returned(container):
+    result = run_entrypoint(container, FAKE_BACKEND_STATE="Running", TS_AUTHKEY="tskey-secret", DAEMON_EXIT="3")
+    assert result.returncode == 3
+    seen = json.loads((container["tmp"] / "daemon.json").read_text())
+    assert seen["TS_AUTHKEY"] is None
+    assert seen["WH_PROXY"].startswith("http://127.0.0.1:")
+    assert seen["WH_REGISTRATION_URL"] == "http://100.64.0.1:12888"
+
+
+def test_missing_required_configuration_fails(container):
+    env = dict(container["env"])
+    del env["WH_TS_TAGS"]
+    result = subprocess.run(["bash", str(ENTRYPOINT)], env=env, capture_output=True, text=True, timeout=30)
+    assert result.returncode != 0
+    assert read_calls(container["tmp"] / "calls.jsonl") == []
