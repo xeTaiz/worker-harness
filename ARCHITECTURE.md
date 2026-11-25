@@ -237,7 +237,9 @@ returns the caller's events.
 
 ## 12. Tunnels and notebooks
 
-- Stage 1: tunnels terminate at the orchestrator, which forwards over the Tailnet.
+- Stage 1: tunnels are authenticated HTTP/WebSocket reverse proxies at the
+  orchestrator (`/api/v1/tunnels/{id}/proxy/…`), forwarding over the Tailnet.
+  Raw TCP tunnels arrive with tailcat in stage 2.
 - Stage 2: each tunnel is a `tailcat serve <port> --allow=<owner client keys>`
   process on the worker; the owner receives the address; traffic is peer-to-peer.
 - Marimo runs with native token auth; the token is delivered only to the owner.

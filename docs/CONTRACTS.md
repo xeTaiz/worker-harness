@@ -1,0 +1,308 @@
+# Cross-component contracts (stage 1)
+
+Normative for every slice. `ARCHITECTURE.md` explains why; this file fixes
+names, shapes and commands. Change it only together with every consumer.
+
+## 0. Tooling and layout
+
+| Dir | Language | Package / entry | Test command |
+| --- | --- | --- | --- |
+| `server/` | Python 3.12, FastAPI, pydantic v2, aiosqlite, argon2-cffi, httpx, uvicorn | `server/src/wh_server/`, console script `wh-server` | `cd server && uv run pytest` |
+| `runner/` | Python ≥3.9 stdlib only (runs on workers and Slurm nodes) | `runner/wh_runner.py` | `cd server && uv run pytest ../runner/tests` |
+| `worker/` | bash + Python ≥3.9 stdlib daemon | `worker/daemon/wh_worker_daemon.py`, `worker/start-wh.sh`, `worker/entrypoint.sh`, `worker/image/` | `cd server && uv run pytest ../worker/tests` |
+| `client/` | TypeScript on Bun | `client/src/`; OMP extension manifest in `client/package.json` | `cd client && bun test` |
+| `web/` | static HTML/CSS/vanilla JS, no build step | `web/index.html` (board + user), `web/admin/index.html` | `cd client && bun test ../web/tests` (DOM-free logic tests only) |
+| `deploy/` | compose, Dockerfiles, templates | `deploy/` | n/a |
+
+`uv` lives at `~/.local/bin/uv` in the dev sandbox. No test may touch the real
+home config, the network, Headscale or a real Tailnet.
+
+## 1. Server process and config
+
+One process, two listeners: control API `WH_API_PORT` (default 12889), worker
+registration `WH_REGISTRATION_PORT` (default 12888). The control app also serves
+`WH_WEB_DIR` statically at `/` (board/user UI) and `/admin/` (admin UI).
+
+| Env | Meaning |
+| --- | --- |
+| `WH_DB_PATH` | SQLite file (default `/var/lib/wh/wh.sqlite`) |
+| `WH_PUBLIC_URL` | external base URL of the control API, e.g. `https://wh.example` |
+| `WH_WEB_ORIGIN` | exact browser origin for CSRF/Origin checks |
+| `WH_WEB_DIR` | static web root |
+| `WH_TAILSCALE_SOCKET` | tailscaled socket used for WhoIs and `tailscale ssh` |
+| `WH_HEADSCALE_URL`, `WH_HEADSCALE_API_KEY_FILE`, `WH_HEADSCALE_USER` | Headscale admin API; user that owns tagged nodes |
+| `WH_WORKER_IMAGE` | image reference installers download (docker ref or SIF URL) |
+| `WH_TRUSTED_PROXY_HOPS` | number of trusted reverse-proxy hops for client IP |
+
+CLI: `wh-server serve`, `wh-server bootstrap-admin --username NAME` (prompts the
+password twice, no echo; creates the admin, the `shared` group and the admin's
+`personal` group; fails if already bootstrapped).
+
+## 2. Ports (dependency inversion)
+
+`wh_server/ports.py` defines Protocols; production adapters live beside them;
+fakes live in `wh_server/testing/fakes.py`. Routers receive them via app state.
+
+```python
+class TailnetIdentity(BaseModel):
+    node_id: str; hostname: str; dns_name: str; addresses: list[str]; tags: list[str]
+
+class TailnetResolver(Protocol):
+    async def whois(self, peer_ip: str) -> TailnetIdentity | None: ...
+
+class TransportResult(BaseModel):
+    exit_code: int; stdout: str; stderr: str
+
+class WorkerTransport(Protocol):  # production: `tailscale ssh <ssh_user>@<dns_name> <cmd>`
+    async def run(self, worker: "WorkerRecord", command: str, *, stdin: bytes | None = None,
+                  timeout: float = 60) -> TransportResult: ...
+
+class HeadscaleClient(Protocol):
+    async def ensure_tag(self, tag: str) -> None: ...            # adds tagOwners + ACL rules, saves policy
+    async def create_preauth_key(self, *, tags: list[str], ephemeral: bool, reusable: bool,
+                                 expires_in_seconds: int) -> str: ...
+    async def delete_node(self, node_id: str) -> None: ...
+```
+
+Fakes record calls and are configurable (identities by IP, scripted transport
+responses keyed by command prefix, deterministic preauth keys).
+
+## 3. Errors, auth, CSRF
+
+- Errors: HTTP status plus `{"detail": {"code": "UPPER_SNAKE", "message": "..."}}`.
+  Validation errors keep FastAPI's 422 shape.
+- Inaccessible private objects: 404 `NOT_FOUND` (never 403 leaking existence).
+- Bearer `Authorization: Bearer whk_<token_urlsafe(32)>` = API key. Invalid bearer
+  never falls back to the cookie.
+- Cookie `wh_session` (HttpOnly, SameSite=Strict, Secure unless loopback) = web
+  session, 12 h absolute. Cookie mutations need `Origin == WH_WEB_ORIGIN` and
+  header `X-CSRF-Token`.
+- `Principal { user_id, username, is_admin, credential_kind: "api_key"|"web_session", actor_id }`,
+  `actor_id` = `api_key:<uuid>` / `web_session:<uuid>`.
+- Dependencies: `require_user` (any), `require_web_user`, `require_admin_web`
+  (admin + web session; admin API keys get 403 `WEB_SESSION_REQUIRED`).
+- Login rate limit: 5 failures/min per username and per client IP → 429.
+
+## 4. Control API (`/api/v1`)
+
+Timestamps are Unix seconds (float). IDs are UUID strings.
+
+### 4.1 Auth and enrollment
+
+| Method path | Auth | Body → Response |
+| --- | --- | --- |
+| POST `/auth/login` | public | `{username,password}` → `{user, csrf_token}` + cookie |
+| POST `/auth/logout` | web | → 204 |
+| GET `/auth/me` | web | → `{user, csrf_token}` |
+| POST `/auth/password` | web | `{current_password,new_password}` → 204 (revokes own sessions) |
+| GET `/auth/keys` | web | → `[ApiKeyView]` |
+| POST `/auth/keys` | web | `{label}` → 201 `{key: ApiKeyView, token}` (token shown once) |
+| DELETE `/auth/keys/{id}` | web | → 204 |
+| POST `/enroll` | public, one-time invite | `{invite_code, label, password?}` → `{user, api_key: {key, token}, orchestrator_url}`; sets password if given |
+
+`UserView {id, username, display_name, is_admin, disabled, created_at}`.
+`ApiKeyView {id, label, prefix, created_at, last_used_at, revoked_at}`.
+
+### 4.2 Admin (`require_admin_web`)
+
+| Method path | Body → Response |
+| --- | --- |
+| GET/POST `/admin/users` | POST `{username, display_name, is_admin, password?}` → 201 `UserView` (also creates personal group) |
+| PATCH `/admin/users/{id}` | `{display_name?, disabled?, is_admin?}` → `UserView` |
+| POST `/admin/users/{id}/password` | `{password}` → 204 |
+| POST `/admin/users/{id}/invites` | `{ttl_seconds=86400}` → 201 `{code, expires_at}` |
+| GET/POST `/admin/groups` | POST `{name}` (`[a-z0-9-]{2,32}`) → 201 `GroupView`; calls `HeadscaleClient.ensure_tag("tag:wh-worker-<name>")` |
+| PUT `/admin/groups/{id}/members` | `{user_ids}` → `GroupView` |
+| PUT `/admin/groups/{id}/storages` | `{storage_ids}` → `GroupView` |
+| POST `/admin/groups/{id}/install-tokens` | `{ttl_seconds=3600}` → `InstallTokenView` |
+| GET/POST `/admin/storages` | POST `{name, description}` → 201 `StorageView` (id is the marker content) |
+| POST `/admin/storages/{id}/verify` | → `StorageVerification` (write probe, §7) |
+
+`GroupView {id, name, kind: "shared"|"personal"|"named", tailnet_tag, members: [UserView], storages: [StorageView]}`.
+`StorageView {id, name, description, marker: ".wh-storage"}`.
+`InstallTokenView {token, command, expires_at, kind: "persistent"|"ephemeral", group_id}` where
+`command = "curl -fsSL <WH_PUBLIC_URL>/install/<token> | bash"`.
+
+### 4.3 Workers, storages, installers
+
+| Method path | Auth | Body → Response |
+| --- | --- | --- |
+| GET `/workers` | user | → `[WorkerView]` (visible only) |
+| GET `/workers/{id}` | user | → `WorkerView` |
+| GET `/storages` | user | → `[StorageView]` of the user's groups |
+| POST `/workers/personal/install-tokens` | user | `{kind: "persistent"|"ephemeral", ttl_seconds?, lease?: LeaseSpec}` → `InstallTokenView` (personal group of caller) |
+| GET `/install/{token}` | public | → `text/x-shellscript` installer (does not consume) |
+| POST `/install/{token}/redeem` | public, single use | `{hostname, machine_id_hash}` → `InstallBundle` |
+
+`WorkerView {id, name, kind: "personal"|"shared"|"ephemeral", group: {id,name,kind}, status: "online"|"offline"|"degraded", health_reasons: [str], machine_id_hash: str|null, gpus: [Gpu], cpu: {cores, load1, used_percent}, ram: {total_gb, used_gb}, storages: [{storage_id, name, path, write_verified_at}], missing_storages: [StorageView], lease: LeaseView|null, last_heartbeat}`.
+`Gpu {index, uuid, name, memory_total_mb, memory_used_mb, utilization_percent, busy, allocated_job_id}`.
+`machine_id_hash` is returned only for `personal` workers to their owner.
+
+`InstallBundle {authkey, tags, orchestrator_registration_url, worker_kind, group_id, worker_name, image, required_storages: [StorageView], lease_token?: str, lease?: LeaseView, files: {"start-wh.sh": str, "wh-worker.service": str}}`.
+
+### 4.4 Jobs and queue
+
+| Method path | Auth | Body → Response |
+| --- | --- | --- |
+| POST `/jobs` | user | `JobCreate` → 201 `JobView` (replay → 200 same job) |
+| GET `/jobs` | user | `?worker_id&state&limit` → own `[JobView]` (admins: `?all=true`) |
+| GET `/jobs/{id}` | owner/admin | → `JobView` |
+| PATCH `/jobs/{id}` | owner | `{name?, expected_seconds?, priority?}` (queued only) → `JobView` |
+| POST `/jobs/{id}/stop` | owner | `{reason?}` → `JobView` |
+| GET `/jobs/{id}/logs` | owner/admin | `?tail=200` → `{lines: [str], truncated}` |
+| GET `/jobs/{id}/logs/stream` | owner/admin | SSE, `event: log`, data = line |
+| GET `/workers/{id}/queue` | visible worker | → `QueueBoard` |
+| POST `/workers/{id}/queue/preview` | see rules | `{job_id, to_position}` → `QueuePreview` |
+| POST `/workers/{id}/queue/commit` | same actor | `{preview_id}` → `QueueBoard` |
+| GET `/queue/changes` | user | `?worker_id` → `[QueueChange]` |
+| GET `/usage` | user | → `{per_user: [...], per_worker: [...]}` (gpu_seconds, cpu_job_seconds) |
+| GET `/board` | public (stage 1) | → `[{worker: {id,name,kind,group}, queue: QueueBoard}]` for shared/named workers |
+
+`JobCreate {worker_id, name, command, gpu_count=0, cwd?, expected_seconds?, priority="normal", submission_key?, recipient?}`.
+`gpu_count == 0` starts immediately; `> 0` enters the worker FIFO.
+`JobView {id, worker_id, owner: {id, username}, name, command, cwd, gpu_count, gpu_indices, state, queue_position, priority, expected_seconds, submission_key, created_at, started_at, finished_at, exit_code, stop_reason, lease_id}`.
+States: `queued`, `starting`, `running`, `stopping`, `finished`, `failed`, `stopped`, `lost`, `waiting_for_worker` (lease initial job only).
+`QueueBoard {worker_id, revision, entries: [{job_id, position, owner: {username}, name, gpu_count, expected_seconds, eta_start, state, mine}]}` (others' entries: no command).
+Reorder rules: shared/named workers any member, personal/ephemeral only the owner; previews expire after 60 s and bind actor + revision.
+
+### 4.5 Leases (ephemeral workers)
+
+| Method path | Auth | Body → Response |
+| --- | --- | --- |
+| POST `/leases` | user | `LeaseCreate` → 201 `LeaseGrant` (replay by `request_id` → 200) |
+| GET `/leases` | user | → own `[LeaseView]` |
+| GET `/leases/{id}` | owner/admin | → `LeaseView` |
+| PATCH `/leases/{id}` | owner | `LeaseObservation` → `LeaseView` |
+
+`LeaseSpec {name, launcher: "slurm"|"local", gpu_count, cpus?, memory_mb?, walltime_seconds, slurm?: {cluster, partition, account?, qos?}}`.
+`LeaseCreate {request_id, token_hash (sha256 hex of the client-generated lease token), spec: LeaseSpec, initial_job?: {name, command, gpu_count, cwd?, expected_seconds?}}`.
+`LeaseGrant {lease: LeaseView, worker_id, authkey, tags: ["tag:wh-ephemeral"], orchestrator_registration_url, initial_job_id?}`.
+`LeaseView {id, worker_id, owner: {id, username}, spec, state, scheduler_job_id, reason, created_at, ready_at, finished_at, expires_at}`.
+States: `reserved → submitted → pending → starting → ready → ending → ended` plus `failed`, `cancelled`.
+`LeaseObservation {state, scheduler_job_id?, reason?, observed_at}` (client-side transitions up to `starting`, and `cancelled`/`failed`/`ended`; `ready` comes only from registration).
+
+### 4.6 Events
+
+GET `/events?after=<seq>&recipient=<str>` (user): SSE, `id: <sequence>`,
+`event: wh-event`, data = `Event`; keepalive comment every 15 s. With `?once=1`
+returns JSON `[Event]` and closes. Only the caller's events; `recipient` filters
+to events tagged with that sub-address (events without a recipient are always
+included).
+`Event {sequence, type, worker_id, job_id, lease_id, recipient, details, created_at}`.
+Types: `job_started`, `job_finished`, `job_failed`, `job_stopped`, `job_lost`,
+`worker_ready`, `worker_degraded`, `lease_failed`, `lease_ended`, `checkpoint_requested`.
+
+### 4.7 Tunnels and notebooks (stage 1: HTTP/WebSocket proxy)
+
+| Method path | Auth | Body → Response |
+| --- | --- | --- |
+| POST `/tunnels` | user, visible worker | `{worker_id, remote_port, name}` → 201 `TunnelView` |
+| GET `/tunnels`, DELETE `/tunnels/{id}` | owner | |
+| ANY `/tunnels/{id}/proxy/{path}` | owner (bearer or cookie) | reverse proxy to `http://<worker dns>:<port>/{path}` incl. WebSocket |
+| POST `/notebooks` | user | `{worker_id, cwd, notebook_path?}` → 201 `NotebookView` (starts marimo as a CPU job with a random token + a tunnel) |
+| GET `/notebooks`, DELETE `/notebooks/{id}` | owner | |
+
+`TunnelView {id, worker_id, remote_port, name, proxy_url, created_at}`.
+`NotebookView {id, worker_id, job_id, tunnel_id, url, state}` (`url` includes the
+marimo token; only returned to the owner).
+
+## 5. Registration API (port 12888)
+
+POST `/register` with `WorkerReport`; ephemeral workers add
+`Authorization: Bearer <lease token>`.
+
+`WorkerReport {worker_id, name, ssh_user, harness_dir, machine_id_hash, boot_id, daemon_version, gpus: [Gpu without allocated_job_id] + per-GPU {workload_process_count, display_only, activity_valid}, cpu: {cores, load1, used_percent}, ram: {total_gb, used_gb}, disk: {total_gb, used_gb}, storages: [{storage_id, path}], lease_id?}`.
+
+Server: WhoIs(peer IP) → tags decide kind/group:
+`tag:wh-worker-<group>` → shared/named; `tag:wh-personal-<username>` → personal;
+`tag:wh-ephemeral` → requires valid lease token, group = owner's personal.
+No identity or no matching tag → 403 `UNKNOWN_NODE`. A `worker_id` bound to a
+different `node_id` → 409 `IDENTITY_CONFLICT`.
+
+Response `{worker_id, kind, group_id, status, heartbeat_seconds: 30, stop_requested: bool}`.
+Offline after 120 s without report.
+
+## 6. Runner contract (`wh_runner.py`)
+
+Staged by the orchestrator to `<harness_dir>/bin/wh_runner-<sha256[:12]>.py`.
+Job directory `<harness_dir>/jobs/<job_id>/`, written by the orchestrator before launch:
+
+| File | Writer | Content |
+| --- | --- | --- |
+| `script.sh` | orchestrator | `#!/bin/bash` + `cd <cwd>` + command |
+| `env.json` | orchestrator | `{"CUDA_VISIBLE_DEVICES": "0,1" or "", "WH_JOB_ID": ..., ...}` |
+| `launch.json` | runner `launch` | `{requested_at}` |
+| `runtime.json` | runner | `{job_id, pid, pgid, boot_id, started_at, runner_version}` |
+| `output.log` | runner | combined stdout/stderr |
+| `result.json` | runner | `{exit_code, signal, finished_at, boot_id, descendants_exited: true, stop_reason}` |
+| `launch_error.json` | runner | `{error, at}` |
+
+Commands (all print one JSON object to stdout, exit 0 unless the command itself failed):
+
+| Command | Behavior |
+| --- | --- |
+| `launch <jobdir>` | detaches (double fork, new session), becomes subreaper, writes `runtime.json`, runs `script.sh`; returns after `runtime.json` exists or `launch_error.json` was written |
+| `probe <jobdir>` | `{state: absent|starting|running|finished|lost|launch_failed, runtime?, result?}`; `lost` = runtime present, process gone or boot changed, no result |
+| `stop <jobdir> --reason R --grace S` | TERM to the whole tree, KILL after S; sticky; result records `stop_reason` |
+| `signal <jobdir> --name checkpoint` | USR1 to the job's process group |
+
+Completion is proven only by `result.json` with `descendants_exited: true`.
+
+## 7. Storage markers and write verification
+
+Root of every share contains `.wh-storage` whose first line is the storage UUID.
+Workers scan `WH_STORAGE_ROOTS` (colon-separated container paths, default all
+direct children of `/data`) and report `{storage_id, path}`.
+Write verification (`POST /admin/storages/{id}/verify`): pick one online worker
+reporting the storage as writer, write `<path>/.wh-probe-<uuid>` with a random
+payload through `WorkerTransport`, then read it on every other online worker
+reporting the storage within 30 s (250 ms polling). Set `write_verified_at` for
+writer and readers that saw the exact payload. Probes are left in place.
+
+## 8. Tailnet tags and Headscale policy
+
+| Tag | Holder |
+| --- | --- |
+| `tag:wh-orchestrator` | orchestrator |
+| `tag:wh-worker-<group>` | shared/named workers (`shared` group: `tag:wh-worker-shared`) |
+| `tag:wh-personal-<username>` | personal workers |
+| `tag:wh-ephemeral` | lease workers (ephemeral pre-auth keys) |
+
+ACL rules per worker tag: orchestrator → worker `*:22` and Tailscale SSH as the
+worker's SSH user; worker → orchestrator `:12888`. `HeadscaleClient.ensure_tag`
+adds exactly these rules for a new tag.
+
+## 9. Worker launcher and image
+
+- Image built from `worker/image/Dockerfile` (label `org.worker-harness.runtime=1`),
+  SIF via apptainer. Contains tailscale, python3, the daemon, nvidia userspace
+  bits via `--nv`.
+- `entrypoint.sh`: userspace tailscaled with `--ssh`; passes `TS_AUTHKEY` to
+  `tailscale up` only when the backend state is `NeedsLogin`; advertises
+  `WH_TS_TAGS`; starts the daemon.
+- `start-wh.sh <sif> [--instance NAME] [--lease SETTINGS_JSON]`: always starts the
+  instance with a PID namespace (`--pid`) so stopping it ends every process and
+  releases loop devices; unique instance names allow parallel instances; binds
+  storage host paths to `/data/<name>` from `~/.config/wh-worker/storages.json`.
+- Persistent install: systemd user unit `wh-worker.service`. Ephemeral local
+  install: `systemd-run --user --unit wh-ephemeral-<lease> --property=RuntimeMaxSec=<walltime>`.
+- Slurm: `worker/slurm/wh-allocation.sh` runs `start-wh.sh --lease` inside the
+  allocation and handles signals/walltime.
+
+## 10. Client
+
+- Credential: `WH_API_KEY`, then `WH_API_KEY_FILE`, then
+  `~/.config/worker-harness/api-key`; fail closed with a clear message.
+- Base URL: `WH_ORCHESTRATOR_URL`, then `~/.config/worker-harness/config.json`
+  `{"orchestrator_url"}`.
+- One API module (`client/src/api.ts`) used by the OMP extension
+  (`client/src/extension/`) and the MCP server (`client/src/mcp/`).
+- Tools: `wh_read` (list_workers, get_worker, list_storages, list_jobs, get_job,
+  get_job_logs, get_queue, list_leases, list_tunnels, list_notebooks, get_usage)
+  and `wh_dispatch` (run_job, stop_job, update_job, preview_queue_move,
+  commit_queue_move, add_tunnel, remove_tunnel, start_notebook, stop_notebook,
+  create_lease_install, cluster_submit).
+- "This machine": sha256 hex of `/etc/machine-id` contents (trimmed) equals a
+  personal worker's `machine_id_hash` → labelled `this machine`.
+- Slurm client state: `${XDG_STATE_HOME:-~/.local/state}/worker-harness/slurm/`,
+  cluster profiles `~/.config/worker-harness/clusters.json`.
