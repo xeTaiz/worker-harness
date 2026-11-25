@@ -217,6 +217,26 @@ async def test_terminal_effects(
     assert stored is not None and stored["authkey"] is None
 
 
+async def test_online_worker_keeps_its_node_until_offline(
+    control: httpx.AsyncClient, deps: Deps, alice: tuple[Row, dict[str, str]]
+) -> None:
+    _, headers = alice
+    grant = (await create(control, headers)).json()
+    lease_id, worker_id = grant["lease"]["id"], grant["worker_id"]
+    await deps.db.execute(
+        "UPDATE workers SET tailnet_node_id='node-8', status='online' WHERE id=?", (worker_id,)
+    )
+    assert (await _observe(control, headers, lease_id, "ended")).status_code == 200
+    # Deleting the node now would cut the worker off before it sees ``stop_requested``.
+    assert deps.headscale.deleted_nodes == []  # type: ignore[attr-defined]
+    assert await leases_service.release_finished_lease_nodes(deps) == 0
+
+    await deps.db.execute("UPDATE workers SET status='offline' WHERE id=?", (worker_id,))
+    assert await leases_service.release_finished_lease_nodes(deps) == 1
+    assert deps.headscale.deleted_nodes == ["node-8"]  # type: ignore[attr-defined]
+    assert await leases_service.release_finished_lease_nodes(deps) == 0
+
+
 async def test_cancel_without_node_skips_delete(
     control: httpx.AsyncClient, deps: Deps, alice: tuple[Row, dict[str, str]]
 ) -> None:

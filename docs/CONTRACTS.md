@@ -236,6 +236,10 @@ different `node_id` → 409 `IDENTITY_CONFLICT`.
 
 Response `{worker_id, kind, group_id, status, heartbeat_seconds: 30, stop_requested: bool}`.
 Offline after 120 s without report.
+A lease token whose lease is terminal or expired, presented by that lease's own
+worker, is answered `200` with `stop_requested: true` (nothing is recorded), so
+the daemon exits. The Tailnet node of a finished lease is deleted once its
+worker is offline (immediately if it already is; else by the offline sweep).
 
 ## 6. Runner contract (`wh_runner.py`)
 

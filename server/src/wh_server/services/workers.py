@@ -124,4 +124,5 @@ SWEEP_INTERVAL_SECONDS = 15.0
 async def offline_sweep_loop(deps: Deps) -> None:
     while True:
         await mark_stale_workers_offline(deps.db, now=deps.clock())
+        await leases_service.release_finished_lease_nodes(deps)
         await asyncio.sleep(SWEEP_INTERVAL_SECONDS)

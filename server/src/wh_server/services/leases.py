@@ -244,12 +244,19 @@ async def create_local_lease_for_install(
     return lease_view(row), token
 
 
+async def find_lease_by_token(conn: Conn, *, token: str) -> Row | None:
+    """The lease a token belongs to, in any state (registration tells finished leases to stop)."""
+    return await leases_repo.get_lease_by_token_hash(conn, hash_token(token))
+
+
+def lease_active(row: Row, *, now: float) -> bool:
+    return row["state"] not in TERMINAL_STATES and row["expires_at"] > now
+
+
 async def authenticate_lease(conn: Conn, *, token: str, now: float) -> Row | None:
     """The lease row of a valid lease token: known, not terminal, not expired."""
-    row = await leases_repo.get_lease_by_token_hash(conn, hash_token(token))
-    if row is None or row["state"] in TERMINAL_STATES or row["expires_at"] <= now:
-        return None
-    return row
+    row = await find_lease_by_token(conn, token=token)
+    return row if row is not None and lease_active(row, now=now) else None
 
 
 async def mark_lease_ready(tx: Transaction, *, lease_id: str, worker_id: str, now: float) -> None:
@@ -362,20 +369,32 @@ async def _finish_in_tx(
 
 
 async def _after_finish(deps: Deps, row: Row) -> None:
-    """Post-commit effects of a terminal lease: stop jobs, drop the Tailnet node (both best-effort:
-    the worker is already ``stop_requested`` and the lease token no longer authenticates)."""
+    """Post-commit effects of a terminal lease: stop jobs, and drop the Tailnet node of a worker
+    that is already offline. An online worker keeps its node until it has seen ``stop_requested``
+    on its next registration and gone offline (``release_finished_lease_nodes``); deleting it now
+    would cut it off from the registration listener and leave it running until walltime."""
     reason = f"lease {row['state']}" + (f": {row['reason']}" if row["reason"] else "")
     try:
         await jobs_service.stop_jobs_on_worker(deps, row["worker_id"], reason)
     except Exception:
         log.warning("could not stop jobs of lease %s", row["id"], exc_info=True)
-    node_id = await leases_repo.worker_node_id(deps.db, row["worker_id"])
-    if node_id is None:
-        return
-    try:
-        await deps.headscale.delete_node(node_id)
-    except Exception:
-        log.warning("could not delete Tailnet node %s of lease %s", node_id, row["id"], exc_info=True)
+    await release_finished_lease_nodes(deps, worker_id=row["worker_id"])
+
+
+async def release_finished_lease_nodes(deps: Deps, *, worker_id: str | None = None) -> int:
+    """Delete the Tailnet nodes of offline, stop-requested ephemeral workers (best-effort; Headscale
+    also drops ephemeral nodes on its own once they are offline). Returns the nodes deleted."""
+    count = 0
+    for worker in await leases_repo.list_releasable_nodes(deps.db, worker_id=worker_id):
+        try:
+            await deps.headscale.delete_node(worker["tailnet_node_id"])
+        except Exception:
+            log.warning("could not delete Tailnet node %s of worker %s", worker["tailnet_node_id"],
+                        worker["id"], exc_info=True)
+            continue
+        await leases_repo.clear_node_id(deps.db, worker["id"], worker["tailnet_node_id"])
+        count += 1
+    return count
 
 
 async def expire_leases(deps: Deps) -> int:

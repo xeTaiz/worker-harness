@@ -113,6 +113,38 @@ async def test_ephemeral_tag_needs_valid_lease_token(
     view = await leases_service.lease_view_for_worker(deps.db, lease["worker_id"])
     assert view["state"] == "ready" and view["ready_at"] == deps.clock()
 
+async def test_finished_lease_tells_its_worker_to_stop(
+    deps: Deps, registration: httpx.AsyncClient, identities: Identities, clock: FakeClock
+) -> None:
+    alice = await identities.user("alice")
+    lease, token = await _local_lease(deps, alice)
+    deps.tailnet.identities[PEER] = node("tag:wh-ephemeral")
+    body = report(lease["worker_id"])
+    first = await registration.post("/register", json=body, headers=bearer(token))
+    assert first.status_code == 200 and first.json()["stop_requested"] is False
+    async with deps.db.transaction() as tx:
+        await leases_service._finish_in_tx(
+            tx, await leases_service.find_lease_by_token(tx, token=token), state="ended",
+            scheduler_job_id=None, reason=None, observed_at=None, now=clock(),
+        )
+    last_heartbeat = (await workers_repo.get_worker(deps.db, lease["worker_id"]))["last_heartbeat"]
+
+    clock.advance(30)
+    response = await registration.post("/register", json=body, headers=bearer(token))
+    assert response.status_code == 200, response.text
+    assert response.json()["stop_requested"] is True
+    # Not a re-registration: no heartbeat recorded, the lease stays ended.
+    assert (await workers_repo.get_worker(deps.db, lease["worker_id"]))["last_heartbeat"] == last_heartbeat
+    assert (await leases_service.lease_view_for_worker(deps.db, lease["worker_id"]))["state"] == "ended"
+    # Only the lease's own worker learns that; a foreign worker id still conflicts.
+    other = await registration.post("/register", json=report(), headers=bearer(token))
+    assert other.status_code == 409
+    # Expired leases end the same way.
+    lease2, token2 = await _local_lease(deps, alice)
+    clock.advance(10 * 3600)
+    expired = await registration.post("/register", json=report(lease2["worker_id"]), headers=bearer(token2))
+    assert expired.status_code == 200 and expired.json()["stop_requested"] is True
+
 async def test_unknown_node_and_untagged_node_get_403(
     deps: Deps, registration: httpx.AsyncClient, identities: Identities
 ) -> None:

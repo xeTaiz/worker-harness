@@ -92,6 +92,9 @@ class Placement:
 def unknown_node(message: str = "peer is not a registered worker node") -> ApiError:
     return ApiError(403, "UNKNOWN_NODE", message)
 
+class _LeaseFinished(Exception):
+    """The lease token is genuine but its lease is over: the worker must stop, not re-register."""
+
 async def _placement(
     deps: Deps, tx: Transaction, identity: TailnetIdentity, report: WorkerReport, lease_token: str | None
 ) -> Placement:
@@ -100,11 +103,13 @@ async def _placement(
         if tag == EPHEMERAL_TAG:
             if not lease_token:
                 raise ApiError(401, "LEASE_TOKEN_REQUIRED", "ephemeral workers must present a lease token")
-            lease = await leases_service.authenticate_lease(tx, token=lease_token, now=now)
+            lease = await leases_service.find_lease_by_token(tx, token=lease_token)
             if lease is None:
                 raise ApiError(401, "INVALID_LEASE_TOKEN", "lease token is invalid, finished or expired")
             if lease["worker_id"] != report.worker_id:
                 raise ApiError(409, "IDENTITY_CONFLICT", "worker_id does not match the lease's worker")
+            if not leases_service.lease_active(lease, now=now):
+                raise _LeaseFinished()
             group = await groups_repo.get_personal_group(tx, lease["owner_user_id"])
             assert group is not None, "every user has a personal group"
             return Placement("ephemeral", group["id"], lease["owner_user_id"], lease)
@@ -142,6 +147,23 @@ async def register(
     if identity is None:
         raise unknown_node("peer address has no Tailnet identity")
     now = deps.clock()
+    try:
+        return await _register(deps, identity, report, lease_token, now)
+    except _LeaseFinished:
+        # Hand the stop to the worker; its Tailnet node is released once it is offline.
+        worker = await workers_repo.get_worker(deps.db, report.worker_id)
+        assert worker is not None, "a lease's worker row outlives the lease"
+        return RegisterResponse(
+            worker_id=worker["id"],
+            kind=worker["kind"],
+            group_id=worker["group_id"],
+            status=worker["status"],
+            stop_requested=True,
+        )
+
+async def _register(
+    deps: Deps, identity: TailnetIdentity, report: WorkerReport, lease_token: str | None, now: float
+) -> RegisterResponse:
     async with deps.db.transaction() as tx:
         placement = await _placement(deps, tx, identity, report, lease_token)
         existing = await workers_repo.get_worker(tx, report.worker_id)

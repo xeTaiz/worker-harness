@@ -147,6 +147,16 @@ async def request_worker_stop(tx: Transaction, worker_id: str) -> None:
     await tx.execute("UPDATE workers SET stop_requested=1 WHERE id=?", (worker_id,))
 
 
-async def worker_node_id(conn: Conn, worker_id: str) -> str | None:
-    row = await conn.fetchone("SELECT tailnet_node_id FROM workers WHERE id=?", (worker_id,))
-    return row["tailnet_node_id"] if row else None
+async def list_releasable_nodes(conn: Conn, *, worker_id: str | None = None) -> list[Row]:
+    """Offline, stop-requested ephemeral workers that still hold a Tailnet node (id, tailnet_node_id)."""
+    sql = """SELECT id, tailnet_node_id FROM workers
+             WHERE kind='ephemeral' AND stop_requested=1 AND status='offline' AND tailnet_node_id IS NOT NULL"""
+    if worker_id is None:
+        return await conn.fetchall(sql)
+    return await conn.fetchall(sql + " AND id=?", (worker_id,))
+
+
+async def clear_node_id(conn: Conn, worker_id: str, node_id: str) -> None:
+    await conn.execute(
+        "UPDATE workers SET tailnet_node_id=NULL WHERE id=? AND tailnet_node_id=?", (worker_id, node_id)
+    )
