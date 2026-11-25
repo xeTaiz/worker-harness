@@ -10,6 +10,7 @@ from ..repos import groups as groups_repo
 from ..repos import invites as invites_repo
 from ..repos import settings as settings_repo
 from ..repos import users as users_repo
+from ..ports import HeadscaleClient
 from ..tailnet_tags import SHARED_GROUP_NAME, personal_tag, worker_group_tag
 
 
@@ -68,8 +69,13 @@ async def create_user(
     password_hash: str | None,
     is_admin: bool,
     now: float,
+    headscale: HeadscaleClient | None = None,
 ) -> Row:
-    """Create a user and their ``personal`` group (tag ``tag:wh-personal-<username>``)."""
+    """Create a user and their ``personal`` group (tag ``tag:wh-personal-<username>``).
+
+    With ``headscale`` the personal tag is added to the Headscale policy after the commit
+    (installers ensure it again before minting keys, so a failure here is recoverable).
+    """
     async with db.transaction() as tx:
         user_id = await _insert_user_with_personal_group(
             tx,
@@ -81,13 +87,24 @@ async def create_user(
         )
         user = await users_repo.get_user(tx, user_id)
     assert user is not None
+    if headscale is not None:
+        await headscale.ensure_tag(personal_tag(username))
     return user
 
 
 async def bootstrap_admin(
-    db: Database, *, username: str, display_name: str, password_hash: str, now: float
+    db: Database,
+    *,
+    username: str,
+    display_name: str,
+    password_hash: str,
+    now: float,
+    headscale: HeadscaleClient | None = None,
 ) -> Row:
-    """Create the first admin, their personal group and the ``shared`` group; once per database."""
+    """Create the first admin, their personal group and the ``shared`` group; once per database.
+
+    With ``headscale`` the personal and shared tags are ensured after the commit.
+    """
     async with db.transaction() as tx:
         if (await settings_repo.get_settings(tx))["bootstrap_user_id"] is not None:
             raise AlreadyBootstrapped("this database is already bootstrapped")
@@ -113,6 +130,9 @@ async def bootstrap_admin(
         await settings_repo.mark_bootstrapped(tx, user_id=user_id, shared_group_id=shared_id, now=now)
         user = await users_repo.get_user(tx, user_id)
     assert user is not None
+    if headscale is not None:
+        await headscale.ensure_tag(personal_tag(username))
+        await headscale.ensure_tag(worker_group_tag(SHARED_GROUP_NAME))
     return user
 
 

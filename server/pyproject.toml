@@ -10,6 +10,7 @@ dependencies = [
     "argon2-cffi>=23.1",
     "httpx>=0.27",
     "uvicorn>=0.30",
+    "websockets>=13",
 ]
 
 [project.scripts]

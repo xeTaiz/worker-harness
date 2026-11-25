@@ -33,6 +33,9 @@ class Config:
     api_port: int = 12889
     registration_port: int = 12888
     bind_host: str = "0.0.0.0"
+    # ``WH_REGISTRATION_URL``: base URL workers POST ``<base>/register`` to over the
+    # Tailnet (CONTRACTS §4.3 ``orchestrator_registration_url``).
+    registration_url: str = "http://wh-orchestrator:12888"
 
     @property
     def web_origin_is_loopback(self) -> bool:
@@ -66,7 +69,12 @@ class Config:
             trusted_proxy_hops=_int(env, "WH_TRUSTED_PROXY_HOPS", 0, 0, 8),
             assets_dir=Path(env.get("WH_ASSETS_DIR", "").strip() or DEFAULT_ASSETS_DIR),
             api_port=_int(env, "WH_API_PORT", 12889, 1, 65535),
-            registration_port=_int(env, "WH_REGISTRATION_PORT", 12888, 1, 65535),
+            registration_port=(registration_port := _int(env, "WH_REGISTRATION_PORT", 12888, 1, 65535)),
+            registration_url=_base_url(
+                env.get("WH_REGISTRATION_URL", "").strip()
+                or f"http://wh-orchestrator:{registration_port}",
+                "WH_REGISTRATION_URL",
+            ),
         )
 
 

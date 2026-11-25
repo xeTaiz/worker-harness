@@ -34,6 +34,7 @@ registration `WH_REGISTRATION_PORT` (default 12888). The control app also serves
 | `WH_WORKER_IMAGE` | image reference installers download (docker ref or SIF URL) |
 | `WH_TRUSTED_PROXY_HOPS` | number of trusted reverse-proxy hops for client IP |
 | `WH_ASSETS_DIR` | installer/runner assets (default `/opt/wh/assets`: `worker/` without tests, `runner/wh_runner.py`) |
+| `WH_REGISTRATION_URL` | base URL workers use for `/register` (default `http://wh-orchestrator:<WH_REGISTRATION_PORT>`); returned in install bundles and lease grants |
 
 Images: `xetaiz/wh-orch:forreal`, `xetaiz/wh-worker:forreal` (SIF built from the latter).
 Public URL of the first deployment: `https://worker-harness.d0me.xyz`. Headscale:
@@ -137,8 +138,8 @@ Timestamps are Unix seconds (float). IDs are UUID strings.
 | GET `/workers/{id}` | user | → `WorkerView` |
 | GET `/storages` | user | → `[StorageView]` of the user's groups |
 | POST `/workers/personal/install-tokens` | user | `{kind: "persistent"|"ephemeral", ttl_seconds?, lease?: LeaseSpec}` → `InstallTokenView` (personal group of caller) |
-| GET `/install/{token}` | public | → `text/x-shellscript` installer (does not consume) |
-| POST `/install/{token}/redeem` | public, single use | `{hostname, machine_id_hash}` → `InstallBundle` |
+| GET `/install/{token}` | public | → `text/x-shellscript` installer (does not consume); also at `/api/v1/install/{token}` |
+| POST `/api/v1/install/{token}/redeem` | public, single use | `{hostname, machine_id_hash}` → `InstallBundle` |
 
 `WorkerView {id, name, kind: "personal"|"shared"|"ephemeral", group: {id,name,kind}, status: "online"|"offline"|"degraded", health_reasons: [str], machine_id_hash: str|null, gpus: [Gpu], cpu: {cores, load1, used_percent}, ram: {total_gb, used_gb}, storages: [{storage_id, name, path, write_verified_at}], missing_storages: [StorageView], lease: LeaseView|null, last_heartbeat}`.
 `Gpu {index, uuid, name, memory_total_mb, memory_used_mb, utilization_percent, busy, allocated_job_id}`.
@@ -146,6 +147,7 @@ Timestamps are Unix seconds (float). IDs are UUID strings.
 
 `InstallBundle {authkey, tags, login_server, orchestrator_registration_url, worker_kind, group_id, worker_name, image, required_storages: [StorageView], lease_token?: str, lease?: LeaseView, files: {"start-wh.sh": str, "wh-worker.service": str}}`.
 `login_server` = `WH_HEADSCALE_URL`. `orchestrator_registration_url` is a base URL (`http://<orch tailnet addr>:12888`); the daemon POSTs `<base>/register`.
+Ephemeral registration without a valid lease token: 401 `LEASE_TOKEN_REQUIRED` / `INVALID_LEASE_TOKEN`. A known `worker_id` returning with a different kind, group or owner: 409 `IDENTITY_CONFLICT`.
 
 ### 4.4 Jobs and queue
 
@@ -157,7 +159,7 @@ Timestamps are Unix seconds (float). IDs are UUID strings.
 | PATCH `/jobs/{id}` | owner | `{name?, expected_seconds?, priority?}` (queued only) → `JobView` |
 | POST `/jobs/{id}/stop` | owner | `{reason?}` → `JobView` |
 | GET `/jobs/{id}/logs` | owner/admin | `?tail=200` → `{lines: [str], truncated}` |
-| GET `/jobs/{id}/logs/stream` | owner/admin | SSE, `event: log`, data = line |
+| GET `/jobs/{id}/logs/stream` | owner/admin | SSE, `event: log`, data = line; final `event: end`, data = terminal job state |
 | GET `/workers/{id}/queue` | visible worker | → `QueueBoard` |
 | POST `/workers/{id}/queue/preview` | see rules | `{job_id, to_position}` → `QueuePreview` |
 | POST `/workers/{id}/queue/commit` | same actor | `{preview_id}` → `QueueBoard` |
@@ -165,12 +167,16 @@ Timestamps are Unix seconds (float). IDs are UUID strings.
 | GET `/usage` | user | → `{per_user: [...], per_worker: [...]}` (gpu_seconds, cpu_job_seconds) |
 | GET `/board` | public (stage 1) | → `[{worker: {id,name,kind,group}, queue: QueueBoard}]` for shared/named workers |
 
-`JobCreate {worker_id, name, command, gpu_count=0, cwd?, expected_seconds?, priority="normal", submission_key?, recipient?}`.
+`JobCreate {worker_id, name, command, gpu_count=0, cwd?, expected_seconds?, priority="normal" (low|normal|high), submission_key?, recipient?}`.
+CPU job on an offline or never-registered worker: 409 `WORKER_UNAVAILABLE`.
 `gpu_count == 0` starts immediately; `> 0` enters the worker FIFO.
 `JobView {id, worker_id, owner: {id, username}, name, command, cwd, gpu_count, gpu_indices, state, queue_position, priority, expected_seconds, submission_key, created_at, started_at, finished_at, exit_code, stop_reason, lease_id}`.
 States: `queued`, `starting`, `running`, `stopping`, `finished`, `failed`, `stopped`, `lost`, `waiting_for_worker` (lease initial job only).
-`QueueBoard {worker_id, revision, entries: [{job_id, position, owner: {username}, name, gpu_count, expected_seconds, eta_start, state, mine}]}` (others' entries: no command).
+`QueueBoard {worker_id, revision, entries: [{job_id, position, owner: {username}, name, gpu_count, expected_seconds, eta_start, state, mine}]}` (others' entries: no command; active jobs have `position: null`, `eta_start = started_at`).
+`QueuePreview {preview_id, worker_id, job_id, from_position, to_position, revision, impacts: [{job_id, owner: {username}, delay_seconds}], expires_at}` (only jobs whose forecast start changes).
+`QueueChange {id, worker_id, job_id, job_name, actor: {username}, from_position, to_position, revision, created_at, impacts}`.
 Reorder rules: shared/named workers any member, personal/ephemeral only the owner; previews expire after 60 s and bind actor + revision.
+Queue errors: `JOB_NOT_QUEUED`, `INVALID_POSITION`, `REORDER_FORBIDDEN` (403), `PREVIEW_ACTOR_MISMATCH` (403), `PREVIEW_EXPIRED`, `PREVIEW_COMMITTED`, `QUEUE_CHANGED` (409).
 
 ### 4.5 Leases (ephemeral workers)
 

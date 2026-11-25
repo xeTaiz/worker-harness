@@ -1,0 +1,271 @@
+"""Job lifecycle for users and peers (CONTRACTS §4.4): submit, list, edit, stop, logs.
+
+Authority is server-derived: the owner is always the principal, visibility
+comes from worker group membership, and only owners mutate their jobs
+(admins read everything). ``gpu_count == 0`` launches at once; GPU jobs join
+the tail of the worker FIFO and start through ``dispatch``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from ..auth.principal import Principal
+from ..database import Conn, IntegrityError, Row, Transaction
+from ..deps import Deps
+from ..errors import ApiError, not_found
+from ..repos import groups as groups_repo
+from ..repos import jobs as jobs_repo
+from ..repos import queue as queue_repo
+from ..repos import workers as workers_repo
+from . import dispatch, runner_staging
+from . import workers as workers_service
+
+MAX_GPUS = 64
+
+class JobCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    worker_id: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=200)
+    command: str = Field(min_length=1, max_length=65536)
+    gpu_count: int = Field(default=0, ge=0, le=MAX_GPUS)
+    cwd: str | None = Field(default=None, max_length=4096)
+    expected_seconds: float | None = Field(default=None, gt=0)
+    priority: Literal["low", "normal", "high"] = "normal"
+    submission_key: str | None = Field(default=None, min_length=1, max_length=200)
+    recipient: str | None = Field(default=None, min_length=1, max_length=200)
+
+    def digest(self) -> str:
+        """Identity of the request for idempotent replay (the key and recipient excluded)."""
+        payload = self.model_dump(exclude={"submission_key", "recipient"})
+        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+class JobUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    expected_seconds: float | None = Field(default=None, gt=0)
+    priority: Literal["low", "normal", "high"] | None = None
+
+def job_view(row: Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "worker_id": row["worker_id"],
+        "owner": {"id": row["owner_user_id"], "username": row["owner_username"]},
+        "name": row["name"],
+        "command": row["command"],
+        "cwd": row["cwd"],
+        "gpu_count": row["gpu_count"],
+        "gpu_indices": row["gpu_indices"],
+        "state": row["state"],
+        "queue_position": row["queue_position"],
+        "priority": row["priority"],
+        "expected_seconds": row["expected_seconds"],
+        "submission_key": row["submission_key"],
+        "created_at": row["created_at"],
+        "started_at": row["started_at"],
+        "finished_at": row["finished_at"],
+        "exit_code": row["exit_code"],
+        "stop_reason": row["stop_reason"],
+        "lease_id": row["lease_id"],
+    }
+
+async def _view(conn: Conn, job_id: str) -> dict[str, Any]:
+    row = await jobs_repo.get_job(conn, job_id)
+    assert row is not None
+    return job_view(row)
+
+async def _visible_worker_row(conn: Conn, principal: Principal, worker_id: str) -> Row | None:
+    row = await workers_repo.get_worker(conn, worker_id)
+    if row is None:
+        return None
+    if principal.is_admin or await groups_repo.is_member(conn, row["group_id"], principal.user_id):
+        return row
+    return None
+
+# ── Submission ────────────────────────────────────────────────────────
+
+async def _replay(conn: Conn, principal: Principal, req: JobCreate) -> dict[str, Any] | None:
+    if req.submission_key is None:
+        return None
+    existing = await jobs_repo.get_by_submission_key(conn, principal.user_id, req.submission_key)
+    if existing is None:
+        return None
+    if existing["submission_digest"] != req.digest():
+        raise ApiError(409, "IDEMPOTENCY_CONFLICT", "submission_key was used for a different job")
+    return job_view(existing)
+
+async def submit_job(deps: Deps, principal: Principal, req: JobCreate) -> tuple[dict[str, Any], bool]:
+    """Create (or replay) a job on a visible worker; returns (JobView, created)."""
+    replay = await _replay(deps.db, principal, req)
+    if replay is not None:
+        return replay, False
+    worker_row = await _visible_worker_row(deps.db, principal, req.worker_id)
+    if worker_row is None:
+        raise not_found("worker")
+    record = workers_service.record_of(worker_row)
+    if req.gpu_count == 0 and (record is None or worker_row["status"] == "offline"):
+        raise ApiError(409, "WORKER_UNAVAILABLE", "CPU jobs start immediately; the worker is offline")
+    job_id = str(uuid.uuid4())
+    now = deps.clock()
+    fields: dict[str, Any] = {
+        "id": job_id,
+        "owner_user_id": principal.user_id,
+        "actor_id": principal.actor_id,
+        "worker_id": worker_row["id"],
+        "worker_name": worker_row["name"],
+        "name": req.name,
+        "command": req.command,
+        "cwd": req.cwd,
+        "gpu_count": req.gpu_count,
+        "gpu_indices": [],
+        "priority": req.priority,
+        "expected_seconds": req.expected_seconds,
+        "submission_key": req.submission_key,
+        "submission_digest": req.digest() if req.submission_key else None,
+        "recipient": req.recipient,
+        "created_at": now,
+    }
+    try:
+        async with deps.db.transaction() as tx:
+            if req.gpu_count == 0:
+                fields["state"] = "starting"
+            else:
+                fields["state"] = "queued"
+                fields["queue_position"] = await jobs_repo.queue_tail_position(tx, worker_row["id"]) + 1
+                await queue_repo.bump_revision(tx, worker_row["id"])
+            await jobs_repo.insert_job(tx, fields)
+    except IntegrityError:
+        replay = await _replay(deps.db, principal, req)
+        if replay is not None:
+            return replay, False
+        raise
+    if req.gpu_count == 0:
+        assert record is not None
+        row = await jobs_repo.get_job(deps.db, job_id)
+        assert row is not None
+        await dispatch.launch(deps, record, row)
+    else:
+        await dispatch.dispatch_worker(deps, worker_row["id"])
+    return await _view(deps.db, job_id), True
+
+async def create_waiting_job(
+    tx: Transaction,
+    *,
+    owner_user_id: str,
+    actor_id: str,
+    worker_id: str,
+    lease_id: str,
+    spec: dict[str, Any],
+    now: float,
+) -> str:
+    """A lease's initial job, parked in ``waiting_for_worker`` until the worker registers."""
+    worker_row = await workers_repo.get_worker(tx, worker_id)
+    if worker_row is None:
+        raise ValueError(f"worker {worker_id} does not exist")
+    job_id = str(uuid.uuid4())
+    await jobs_repo.insert_job(tx, {
+        "id": job_id,
+        "owner_user_id": owner_user_id,
+        "actor_id": actor_id,
+        "worker_id": worker_id,
+        "worker_name": worker_row["name"],
+        "lease_id": lease_id,
+        "name": spec["name"],
+        "command": spec["command"],
+        "cwd": spec.get("cwd"),
+        "gpu_count": int(spec.get("gpu_count") or 0),
+        "gpu_indices": [],
+        "expected_seconds": spec.get("expected_seconds"),
+        "state": "waiting_for_worker",
+        "created_at": now,
+    })
+    return job_id
+
+async def on_worker_online(deps: Deps, worker_id: str) -> None:
+    """After a registration: start waiting CPU jobs, enqueue waiting GPU jobs, dispatch the FIFO."""
+    record = await workers_service.get_worker_record(deps.db, worker_id)
+    worker_row = await workers_repo.get_worker(deps.db, worker_id)
+    if record is None or worker_row is None or worker_row["status"] == "offline":
+        return
+    waiting = await jobs_repo.list_worker_jobs(deps.db, worker_id, ("waiting_for_worker",))
+    to_launch: list[Row] = []
+    for job in waiting:
+        async with deps.db.transaction() as tx:
+            if job["gpu_count"] == 0:
+                if await jobs_repo.transition(tx, job["id"], from_states=("waiting_for_worker",),
+                                              fields={"state": "starting"}):
+                    to_launch.append({**job, "state": "starting"})
+            else:
+                position = await jobs_repo.queue_tail_position(tx, worker_id) + 1
+                if await jobs_repo.transition(tx, job["id"], from_states=("waiting_for_worker",),
+                                              fields={"state": "queued", "queue_position": position}):
+                    await queue_repo.bump_revision(tx, worker_id)
+    for job in to_launch:
+        await dispatch.launch(deps, record, job)
+    await dispatch.dispatch_worker(deps, worker_id)
+
+async def stop_jobs_on_worker(deps: Deps, worker_id: str, reason: str) -> None:
+    """Stop every unfinished job of a worker (lease end, worker removal)."""
+    states = ("waiting_for_worker", "queued", "starting", "running", "stopping")
+    for job in await jobs_repo.list_worker_jobs(deps.db, worker_id, states):
+        await dispatch.request_stop(deps, job, reason)
+
+# ── Reads and owner actions ───────────────────────────────────────────
+
+async def list_jobs(
+    deps: Deps, principal: Principal, *, all_users: bool, worker_id: str | None, state: str | None, limit: int
+) -> list[dict[str, Any]]:
+    owner = None if all_users and principal.is_admin else principal.user_id
+    rows = await jobs_repo.list_jobs(deps.db, owner_user_id=owner, worker_id=worker_id, state=state, limit=limit)
+    return [job_view(row) for row in rows]
+
+async def readable_job(conn: Conn, principal: Principal, job_id: str) -> Row:
+    """The job if the principal owns it or is an admin; 404 otherwise."""
+    row = await jobs_repo.get_job(conn, job_id)
+    if row is None or not (principal.is_admin or row["owner_user_id"] == principal.user_id):
+        raise not_found("job")
+    return row
+
+async def _owned_job(conn: Conn, principal: Principal, job_id: str) -> Row:
+    row = await jobs_repo.get_job(conn, job_id)
+    if row is None or row["owner_user_id"] != principal.user_id:
+        raise not_found("job")
+    return row
+
+async def get_job(deps: Deps, principal: Principal, job_id: str) -> dict[str, Any]:
+    return job_view(await readable_job(deps.db, principal, job_id))
+
+async def update_job(deps: Deps, principal: Principal, job_id: str, req: JobUpdate) -> dict[str, Any]:
+    await _owned_job(deps.db, principal, job_id)
+    fields = req.model_dump(exclude_unset=True)
+    if any(value is None for value in fields.values()):
+        raise ApiError(422, "INVALID_UPDATE", "fields cannot be cleared")
+    if fields and not await jobs_repo.transition(deps.db, job_id, from_states=("queued",), fields=fields):
+        raise ApiError(409, "JOB_NOT_QUEUED", "only queued jobs can be edited")
+    if not fields:
+        row = await jobs_repo.get_job(deps.db, job_id)
+        assert row is not None
+        if row["state"] != "queued":
+            raise ApiError(409, "JOB_NOT_QUEUED", "only queued jobs can be edited")
+    return await _view(deps.db, job_id)
+
+async def stop_job(deps: Deps, principal: Principal, job_id: str, reason: str | None) -> dict[str, Any]:
+    """Owner stop; finished jobs are returned unchanged."""
+    row = await _owned_job(deps.db, principal, job_id)
+    await dispatch.request_stop(deps, row, reason or "user_requested")
+    return await _view(deps.db, job_id)
+
+async def job_logs(deps: Deps, principal: Principal, job_id: str, tail: int) -> dict[str, Any]:
+    row = await readable_job(deps.db, principal, job_id)
+    record = await workers_service.get_worker_record(deps.db, row["worker_id"]) if row["worker_id"] else None
+    if record is None or row["state"] in ("queued", "waiting_for_worker"):
+        return {"lines": [], "truncated": False}
+    lines, truncated = await runner_staging.log_tail(deps, record, job_id, tail)
+    return {"lines": lines, "truncated": truncated}

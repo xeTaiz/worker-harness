@@ -36,3 +36,15 @@ class ApiKeyView(BaseModel):
 class IssuedApiKey(BaseModel):
     key: ApiKeyView
     token: str
+
+STORAGE_MARKER = ".wh-storage"
+
+class StorageView(BaseModel):
+    id: str
+    name: str
+    description: str
+    marker: str = STORAGE_MARKER
+
+    @classmethod
+    def of(cls, row: Row) -> StorageView:
+        return cls(id=row["id"], name=row["name"], description=row["description"])

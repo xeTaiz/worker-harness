@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from fastapi import Depends, Request
+from starlette.requests import HTTPConnection
 
 from ..deps import Deps, get_deps
 from ..errors import ApiError
@@ -96,19 +97,28 @@ def _enforce_browser_mutation(request: Request, principal: Principal, web_origin
         raise ApiError(403, "CSRF_FAILED", "missing or invalid CSRF token")
 
 
+async def authenticate(conn: HTTPConnection, deps: Deps) -> Principal:
+    """Bearer or cookie principal of a request or WebSocket; no CSRF check, no caching.
+
+    Callers own the browser-mutation rule: ``require_user`` applies the standard one,
+    the tunnel proxy its own (``services/proxy.py``).
+    """
+    header = conn.headers.get("authorization")
+    if header is not None:
+        return await _resolve_bearer(deps, header)
+    cookie = conn.cookies.get(SESSION_COOKIE)
+    if not cookie:
+        raise unauthenticated()
+    return await _resolve_cookie(deps, cookie)
+
+
 async def require_user(request: Request, deps: Deps = Depends(get_deps)) -> Principal:
     """Any authenticated user (API key or web session)."""
     cached = getattr(request.state, "principal", None)
     if cached is not None:
         return cached
-    header = request.headers.get("authorization")
-    if header is not None:
-        principal = await _resolve_bearer(deps, header)
-    else:
-        cookie = request.cookies.get(SESSION_COOKIE)
-        if not cookie:
-            raise unauthenticated()
-        principal = await _resolve_cookie(deps, cookie)
+    principal = await authenticate(request, deps)
+    if principal.credential_kind == "web_session":
         _enforce_browser_mutation(request, principal, deps.config.web_origin)
     request.state.principal = principal
     return principal

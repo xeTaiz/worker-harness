@@ -99,6 +99,7 @@ async def create_user(
             password_hash=password_hash,
             is_admin=payload.is_admin,
             now=deps.clock(),
+            headscale=deps.headscale,
         )
     except identity.IdentityConflict as exc:
         raise _conflict(exc) from exc

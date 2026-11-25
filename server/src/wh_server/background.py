@@ -13,10 +13,17 @@ import logging
 from collections.abc import Awaitable, Callable
 
 from .deps import Deps
+from .services.leases import lease_expiry_loop
+from .services.workers import offline_sweep_loop
+from .services.reconcile import loop as reconcile_loop
 
 Loop = Callable[[Deps], Awaitable[None]]
 
-BACKGROUND_LOOPS: tuple[tuple[str, Loop], ...] = ()
+BACKGROUND_LOOPS: tuple[tuple[str, Loop], ...] = (
+    ("lease_expiry", lease_expiry_loop),
+    ("worker_offline_sweep", offline_sweep_loop),
+    ("job_reconcile", reconcile_loop),
+)
 
 log = logging.getLogger(__name__)
 

@@ -1,0 +1,204 @@
+"""Worker registration on the Tailnet listener (CONTRACTS §5, ARCHITECTURE §7).
+
+Authority comes from the Tailnet identity (WhoIs of the peer address) and, for
+ephemeral workers, the lease token; the report body is telemetry only.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from ..database import Row, Transaction
+from ..deps import Deps
+from ..errors import ApiError
+from ..ports import TailnetIdentity
+from ..repos import groups as groups_repo
+from ..repos import storages as storages_repo
+from ..repos import users as users_repo
+from ..repos import workers as workers_repo
+from ..tailnet_tags import EPHEMERAL_TAG, PERSONAL_TAG_PREFIX, WORKER_TAG_PREFIX
+from . import jobs as jobs_service
+from . import leases as leases_service
+
+log = logging.getLogger(__name__)
+
+HEARTBEAT_SECONDS = 30
+
+class _Report(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+class ReportGpu(_Report):
+    # The daemon fails closed: an unparsable GPU still appears, with null fields.
+    index: int | None = Field(default=None, ge=0)
+    uuid: str = Field(default="", max_length=200)
+    name: str = Field(default="", max_length=200)
+    memory_total_mb: int | None = None
+    memory_used_mb: int | None = None
+    utilization_percent: float | None = None
+    busy: bool | None = None
+    workload_process_count: int | None = None
+    display_only: bool = False
+    activity_valid: bool = False
+
+class ReportCpu(_Report):
+    cores: int | None = None
+    load1: float | None = None
+    used_percent: float | None = None
+
+class ReportSpace(_Report):
+    total_gb: float | None = None
+    used_gb: float | None = None
+
+class ReportStorage(_Report):
+    storage_id: str = Field(min_length=1, max_length=100)
+    path: str = Field(min_length=1, max_length=4096)
+
+class WorkerReport(_Report):
+    worker_id: str = Field(min_length=1, max_length=100)
+    name: str = Field(min_length=1, max_length=100)
+    ssh_user: str = Field(min_length=1, max_length=100)
+    harness_dir: str = Field(min_length=1, max_length=4096)
+    machine_id_hash: str | None = Field(default=None, max_length=128)
+    boot_id: str | None = Field(default=None, max_length=100)
+    daemon_version: str | None = Field(default=None, max_length=100)
+    gpus: list[ReportGpu] = Field(default_factory=list, max_length=64)
+    cpu: ReportCpu = Field(default_factory=ReportCpu)
+    ram: ReportSpace = Field(default_factory=ReportSpace)
+    disk: ReportSpace = Field(default_factory=ReportSpace)
+    storages: list[ReportStorage] = Field(default_factory=list, max_length=256)
+    lease_id: str | None = None
+
+class RegisterResponse(BaseModel):
+    worker_id: str
+    kind: str
+    group_id: str
+    status: str
+    heartbeat_seconds: int = HEARTBEAT_SECONDS
+    stop_requested: bool
+
+@dataclass(frozen=True)
+class Placement:
+    """Kind, group and owner derived from the Tailnet tags (and the lease for ephemeral workers)."""
+
+    kind: str
+    group_id: str
+    owner_user_id: str | None
+    lease: Row | None = None
+
+def unknown_node(message: str = "peer is not a registered worker node") -> ApiError:
+    return ApiError(403, "UNKNOWN_NODE", message)
+
+async def _placement(
+    deps: Deps, tx: Transaction, identity: TailnetIdentity, report: WorkerReport, lease_token: str | None
+) -> Placement:
+    now = deps.clock()
+    for tag in identity.tags:
+        if tag == EPHEMERAL_TAG:
+            if not lease_token:
+                raise ApiError(401, "LEASE_TOKEN_REQUIRED", "ephemeral workers must present a lease token")
+            lease = await leases_service.authenticate_lease(tx, token=lease_token, now=now)
+            if lease is None:
+                raise ApiError(401, "INVALID_LEASE_TOKEN", "lease token is invalid, finished or expired")
+            if lease["worker_id"] != report.worker_id:
+                raise ApiError(409, "IDENTITY_CONFLICT", "worker_id does not match the lease's worker")
+            group = await groups_repo.get_personal_group(tx, lease["owner_user_id"])
+            assert group is not None, "every user has a personal group"
+            return Placement("ephemeral", group["id"], lease["owner_user_id"], lease)
+    for tag in identity.tags:
+        if tag.startswith(WORKER_TAG_PREFIX) or tag.startswith(PERSONAL_TAG_PREFIX):
+            group = await groups_repo.get_group_by_tag(tx, tag)
+            if group is None:
+                continue
+            if group["kind"] == "personal":
+                owner = await users_repo.get_user(tx, group["owner_user_id"])
+                if owner is None or owner["disabled"]:
+                    raise unknown_node("the personal worker's owner is disabled")
+                return Placement("personal", group["id"], group["owner_user_id"])
+            return Placement("shared", group["id"], None)
+    raise unknown_node()
+
+async def _health(
+    tx: Transaction, group_id: str, report: WorkerReport
+) -> tuple[str, list[str], dict[str, str]]:
+    """(status, health_reasons, known observed {storage_id: path})."""
+    reported = {storage.storage_id: storage.path for storage in report.storages}
+    known = await storages_repo.existing_ids(tx, list(reported))
+    reasons = [f"unknown storage marker {storage_id} at {path}" for storage_id, path in reported.items() if storage_id not in known]
+    missing = [
+        storage for storage in await storages_repo.list_group_storages(tx, group_id) if storage["id"] not in known
+    ]
+    reasons.extend(f"missing required storage {storage['name']} ({storage['id']})" for storage in missing)
+    status = "degraded" if missing else "online"
+    return status, reasons, {storage_id: path for storage_id, path in reported.items() if storage_id in known}
+
+async def register(
+    deps: Deps, *, peer_ip: str, report: WorkerReport, lease_token: str | None
+) -> RegisterResponse:
+    identity = await deps.tailnet.whois(peer_ip)
+    if identity is None:
+        raise unknown_node("peer address has no Tailnet identity")
+    now = deps.clock()
+    async with deps.db.transaction() as tx:
+        placement = await _placement(deps, tx, identity, report, lease_token)
+        existing = await workers_repo.get_worker(tx, report.worker_id)
+        if existing is not None:
+            if existing["tailnet_node_id"] not in (None, identity.node_id):
+                raise ApiError(409, "IDENTITY_CONFLICT", "worker_id is bound to another Tailnet node")
+            if (existing["kind"], existing["group_id"], existing["owner_user_id"]) != (
+                placement.kind, placement.group_id, placement.owner_user_id,
+            ):
+                raise ApiError(409, "IDENTITY_CONFLICT", "worker_id belongs to another group or owner")
+        else:
+            await workers_repo.insert_worker(
+                tx,
+                worker_id=report.worker_id,
+                name=report.name,
+                kind=placement.kind,
+                group_id=placement.group_id,
+                owner_user_id=placement.owner_user_id,
+                now=now,
+            )
+        status, reasons, observed = await _health(tx, placement.group_id, report)
+        fields: dict[str, Any] = {
+            "tailnet_node_id": identity.node_id,
+            "tailnet_hostname": identity.hostname,
+            "tailnet_dns_name": identity.dns_name.rstrip("."),
+            "tailnet_addresses": identity.addresses,
+            "tailnet_tags": identity.tags,
+            "ssh_user": report.ssh_user,
+            "harness_dir": report.harness_dir,
+            "machine_id_hash": report.machine_id_hash,
+            "boot_id": report.boot_id,
+            "daemon_version": report.daemon_version,
+            "status": status,
+            "health_reasons": reasons,
+            "gpus": [gpu.model_dump() for gpu in report.gpus],
+            "cpu": report.cpu.model_dump(),
+            "ram": report.ram.model_dump(),
+            "disk": report.disk.model_dump(),
+        }
+        if placement.kind != "ephemeral":
+            fields["name"] = report.name
+        await workers_repo.record_registration(tx, report.worker_id, fields=fields, now=now)
+        await workers_repo.replace_worker_storages(tx, report.worker_id, observed, now=now)
+        if placement.lease is not None:
+            await leases_service.mark_lease_ready(
+                tx, lease_id=placement.lease["id"], worker_id=report.worker_id, now=now
+            )
+        worker = await workers_repo.get_worker(tx, report.worker_id)
+        assert worker is not None
+    try:
+        await jobs_service.on_worker_online(deps, report.worker_id)
+    except Exception:
+        log.exception("dispatch after registration of worker %s failed", report.worker_id)
+    return RegisterResponse(
+        worker_id=worker["id"],
+        kind=worker["kind"],
+        group_id=worker["group_id"],
+        status=worker["status"],
+        stop_requested=worker["stop_requested"],
+    )

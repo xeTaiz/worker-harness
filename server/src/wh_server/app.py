@@ -20,15 +20,32 @@ from fastapi.staticfiles import StaticFiles
 from .deps import Deps
 from .errors import install_error_handlers
 from .routers import admin_users, auth, enroll, health
+from .routers import events as events_router
+from .routers import leases as leases_router
+from .routers import admin_groups, admin_storages, install, registration, workers
+from .routers import board, jobs, queue, usage
+from .routers import notebooks, tunnels
 
 CONTROL_ROUTERS: tuple[APIRouter, ...] = (
     health.router,
     auth.router,
     enroll.router,
     admin_users.router,
+    leases_router.router,
+    events_router.router,
+    workers.router,
+    admin_groups.router,
+    admin_storages.router,
+    install.router,
+    jobs.router,
+    queue.router,
+    usage.router,
+    board.router,
+    tunnels.router,
+    notebooks.router,
 )
 
-REGISTRATION_ROUTERS: tuple[APIRouter, ...] = ()
+REGISTRATION_ROUTERS: tuple[APIRouter, ...] = (registration.router,)
 
 
 def _build(title: str, deps: Deps, routers: tuple[APIRouter, ...]) -> FastAPI:
