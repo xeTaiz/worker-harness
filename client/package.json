@@ -1,0 +1,27 @@
+{
+  "name": "worker-harness-client",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "wh-mcp": "./src/mcp/main.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "@types/node": "22.20.5",
+    "typescript": "5.9.3"
+  },
+  "omp": {
+    "extensions": ["./src/extension/index.ts"]
+  },
+  "pi": {
+    "extensions": ["./src/extension/index.ts"]
+  }
+}
