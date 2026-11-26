@@ -5,7 +5,8 @@
 #
 # Persistent mode reads ~/.config/wh-worker/worker.json
 #   {worker_id, worker_name, display_name?, registration_url, login_server,
-#    tags: [..], authkey_file}
+#    authkey_file}
+# (the Tailnet tag comes from the tagged pre-auth key, never from the worker)
 # and storages from ~/.config/wh-worker/storages.json [{name, host_path}].
 # `worker_name` is the server-generated DNS-safe hostname: it becomes the
 # Tailnet hostname and the default instance name; `display_name` is only shown.
@@ -82,14 +83,6 @@ def host_file(data, key, source):
     return path
 
 
-def tags(value, source):
-    if not isinstance(value, list) or not value or not all(
-        isinstance(tag, str) and re.fullmatch(r"tag:[a-z0-9-]+", tag) for tag in value
-    ):
-        fail(f"{source}: tags must be a non-empty list of tag:<name>")
-    return ",".join(value)
-
-
 def storages(value, source):
     if not isinstance(value, list):
         fail(f"{source}: storages must be a list of {{name, host_path}}")
@@ -137,7 +130,6 @@ if lease_settings:
     print(f"GPU_COUNT\t{gpu_count}")
     print(f"REGISTRATION_URL\t{text(s, 'registration_url', source, URL)}")
     print(f"LOGIN_SERVER\t{text(s, 'login_server', source, URL)}")
-    print(f"TAGS\t{tags(s.get('ts_tags', ['tag:wh-ephemeral']), source)}")
     print(f"AUTHKEY_FILE\t{host_file(s, 'authkey_file', source)}")
     print(f"LEASE_TOKEN_FILE\t{host_file(s, 'lease_token_file', source)}")
     if s.get("runtime") is not None:
@@ -170,7 +162,6 @@ else:
         print(f"DISPLAY_NAME\t{text(c, 'display_name', source)}")
     print(f"REGISTRATION_URL\t{text(c, 'registration_url', source, URL)}")
     print(f"LOGIN_SERVER\t{text(c, 'login_server', source, URL)}")
-    print(f"TAGS\t{tags(c.get('tags'), source)}")
     print(f"AUTHKEY_FILE\t{host_file(c, 'authkey_file', source)}")
     print(f"NV\t{host_has_gpus}")
     if storages_file.exists():
@@ -214,7 +205,7 @@ mkdir -p "$wh_dir/home"
 rm -f "$wh_dir/stop-requested"
 ssh_user="$(id -un)"
 
-# Env file instead of --env: values (tag lists) may contain commas, which
+# Env file instead of --env: values (GPU lists) may contain commas, which
 # --env would split.
 env_file="$wh_dir/container.env"
 {
@@ -224,7 +215,6 @@ env_file="$wh_dir/container.env"
   [ -z "${cfg[DISPLAY_NAME]:-}" ] || printf 'WH_DISPLAY_NAME=%q\n' "${cfg[DISPLAY_NAME]}"
   printf 'WH_REGISTRATION_URL=%q\n' "${cfg[REGISTRATION_URL]}"
   printf 'WH_LOGIN_SERVER=%q\n' "${cfg[LOGIN_SERVER]}"
-  printf 'WH_TS_TAGS=%q\n' "${cfg[TAGS]}"
   printf 'TS_AUTHKEY_FILE=%q\n' /etc/wh/authkey
   printf 'SSH_USER=%q\nUSER=%q\nLOGNAME=%q\n' "$ssh_user" "$ssh_user" "$ssh_user"
   if [ -n "$lease_settings" ]; then

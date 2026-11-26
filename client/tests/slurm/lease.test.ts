@@ -52,11 +52,13 @@ test("staging writes exactly settings, token, authkey, launcher assets and batch
   expect(files["start-wh.sh"]).toBe(assets["start-wh.sh"]);
   expect(JSON.parse(files["settings.json"]!)).toEqual({
     version: 1, lease_id: "lease-1", worker_id: "worker-1", worker_name: "wh-ephemeral-0a1b2c3d",
-    registration_url: "http://100.64.0.1:12888", login_server: "https://wh-hs.example", ts_tags: ["tag:wh-ephemeral"],
+    registration_url: "http://100.64.0.1:12888", login_server: "https://wh-hs.example",
     authkey_file: `${runDir}/authkey`, lease_token_file: `${runDir}/lease.token`,
     gpu_count: 2, walltime_seconds: 7200, termination_grace_seconds: 45, runtime: "apptainer",
     storages: [{ name: "research", host_path: "/cluster/research" }, { name: "archive", host_path: "/cluster/archive" }],
   });
+  // The Tailnet tag is bound to the pre-auth key (Headscale >= 0.28); never staged.
+  expect(files["settings.json"]).not.toContain("tags");
   // Secrets never appear in the settings document or batch script.
   expect(files["settings.json"]).not.toContain("hskey-ephemeral-1");
   expect(files["batch.sh"]).not.toContain("the-token");

@@ -3,9 +3,10 @@
 // Apply once, with Headscale in database policy mode (policy.mode: database):
 //   headscale policy set -f policy.base.hujson
 //
-// Tagged nodes are owned by the Headscale user named in WH_HEADSCALE_USER
+// The harness tags are owned by the Headscale user named in WH_HEADSCALE_USER
 // (here "wh"; Headscale's policy syntax writes users with a trailing "@").
-// Replace "wh@" everywhere if you use a different user.
+// Replace "wh@" everywhere if you use a different user. Since Headscale 0.28
+// tagged nodes belong to their tags; the tags come only from tagged pre-auth keys.
 //
 // How the server extends this policy:
 //   Creating a group calls HeadscaleClient.ensure_tag("tag:wh-worker-<group>"),

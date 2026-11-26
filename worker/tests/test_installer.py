@@ -142,7 +142,7 @@ def test_persistent_install_redeems_writes_files_and_starts_unit(host):
         "worker_id": "0a1b2c3d-0000-4000-8000-000000000001",
         "worker_name": "wh-shared-0a1b2c3d", "display_name": "box-1",
         "registration_url": "http://100.64.0.1:12888",
-        "login_server": "https://hs.example", "tags": ["tag:wh-worker-shared"],
+        "login_server": "https://hs.example",
         "authkey_file": str(config / "authkey"),
     }
     unit = host["home"] / ".config" / "systemd" / "user" / "wh-worker.service"
@@ -177,7 +177,7 @@ def test_ephemeral_install_launches_transient_unit_with_walltime(host):
     assert settings == {
         "lease_id": "L7", "worker_id": "wid-7", "worker_name": "wh-ephemeral-0b1c2d3e",
         "registration_url": "http://100.64.0.1:12888", "login_server": "https://hs.example",
-        "ts_tags": ["tag:wh-ephemeral"], "authkey_file": str(run_dir / "authkey"),
+        "authkey_file": str(run_dir / "authkey"),
         "lease_token_file": str(run_dir / "lease.token"), "gpu_count": 2,
         "walltime_seconds": 7200, "cuda_visible_devices": "0,1",
     }

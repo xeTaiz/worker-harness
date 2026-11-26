@@ -75,12 +75,12 @@ policy:
   mode: database
 ```
 
-Restart Headscale, then create the user that owns the harness's tagged nodes.
-It must match `WH_HEADSCALE_USER` and the `wh@` owners in the policy:
+Restart Headscale, then create the user named in the policy's tag owners
+(`wh@`). It must match `WH_HEADSCALE_USER`. Since Headscale 0.28 tagged nodes
+are owned by their tags, not by this user; it only owns the tags in the policy:
 
 ```bash
 headscale users create wh
-headscale users list            # note the numeric ID of "wh"
 ```
 
 Apply the base policy. It contains tag owners for `tag:wh-orchestrator`,
@@ -101,12 +101,15 @@ The comment block in `policy.base.hujson` describes what it appends.
 ```bash
 headscale apikeys create --expiration 365d
 #  -> paste into deploy/secrets/headscale_api_key
-headscale preauthkeys create --user <ID of wh> --tags tag:wh-orchestrator --expiration 1h
-#  -> paste into deploy/secrets/ts_authkey
+headscale preauthkeys create --tags tag:wh-orchestrator --expiration 1h -o json
+#  -> paste the "key" value into deploy/secrets/ts_authkey
 ```
 
 The pre-auth key is single-use (no `--reusable`) and not ephemeral, so the
-orchestrator node keeps its identity across restarts.
+orchestrator node keeps its identity across restarts. This layout needs
+Headscale 0.28 or newer: the tag comes only from the tagged key (no `--user`:
+the tag owns the node). Neither the orchestrator nor workers pass
+`--advertise-tags`; Headscale rejects advertised tags on pre-auth-key logins.
 
 ## 3. Prepare the host
 

@@ -31,7 +31,7 @@ registration `WH_REGISTRATION_PORT` (default 12888). The control app also serves
 | `WH_WEB_ORIGIN` | exact browser origin for CSRF/Origin checks |
 | `WH_WEB_DIR` | static web root |
 | `WH_TAILSCALE_SOCKET` | tailscaled socket used for WhoIs and `tailscale ssh` |
-| `WH_HEADSCALE_URL`, `WH_HEADSCALE_API_KEY_FILE`, `WH_HEADSCALE_USER` | Headscale admin API; user that owns tagged nodes |
+| `WH_HEADSCALE_URL`, `WH_HEADSCALE_API_KEY_FILE`, `WH_HEADSCALE_USER` | Headscale (>= 0.28) admin API; user named as owner of the harness tags in the policy (`<user>@`) |
 | `WH_WORKER_IMAGE` | image reference installers download (docker ref or SIF URL) |
 | `WH_TRUSTED_PROXY_HOPS` | number of trusted reverse-proxy hops for client IP |
 | `WH_ASSETS_DIR` | installer/runner assets (default `/opt/wh/assets`: `worker/` without tests, `runner/wh_runner.py`) |
@@ -68,7 +68,7 @@ class WorkerTransport(Protocol):  # production: `tailscale ssh <ssh_user>@<dns_n
 class HeadscaleClient(Protocol):
     async def ensure_tag(self, tag: str) -> None: ...            # adds tagOwners + ACL rules, saves policy
     async def create_preauth_key(self, *, tags: list[str], ephemeral: bool, reusable: bool,
-                                 expires_in_seconds: int) -> str: ...
+                                 expires_in_seconds: int) -> str: ...  # tags-only key (no user): the tags own the node
     async def delete_node(self, node_id: str) -> None: ...
 ```
 
@@ -152,6 +152,7 @@ Timestamps are Unix seconds (float). IDs are UUID strings.
 `InstallBundle {authkey, tags, login_server, orchestrator_registration_url, worker_kind, group_id, worker_id, worker_name, hostname, image, required_storages: [StorageView], lease_token?: str, lease?: LeaseView, files: {"start-wh.sh": str, "wh-worker.service": str}}`.
 `image` is a SIF reference with a startscript (`oras://…` SIF built from `worker/image/Singularity.def`, or an https SIF URL); OCI images without a startscript are not valid worker images.
 `login_server` = `WH_HEADSCALE_URL`. `orchestrator_registration_url` is a base URL (`http://<orch tailnet addr>:12888`); the daemon POSTs `<base>/register`.
+`tags` (InstallBundle, LeaseGrant) is informational: the Tailnet tag is bound to the pre-auth key (Headscale >= 0.28 assigns a tagged key's tags at registration and rejects `--advertise-tags` on pre-auth-key logins), so no worker-side config (`worker.json`, lease settings) carries tags.
 Ephemeral registration without a valid lease token: 401 `LEASE_TOKEN_REQUIRED` / `INVALID_LEASE_TOKEN`. A known `worker_id` returning with a different kind, group or owner: 409 `IDENTITY_CONFLICT`.
 
 ### 4.4 Jobs and queue
@@ -195,7 +196,7 @@ Queue errors: `JOB_NOT_QUEUED`, `INVALID_POSITION`, `REORDER_FORBIDDEN` (403), `
 `LeaseSpec {name, launcher: "slurm"|"local", gpu_count, cpus?, memory_mb?, walltime_seconds, max_pending_seconds=86400, slurm?: {cluster, partition, account?, qos?}}`. `name` is a display name only.
 `LeaseCreate {request_id, token_hash (sha256 hex of the client-generated lease token), spec: LeaseSpec, initial_job?: {name, command, gpu_count, cwd?, expected_seconds?}}`.
 `LeaseGrant {lease: LeaseView, worker_id, hostname, authkey, tags: ["tag:wh-ephemeral"], login_server, orchestrator_registration_url, initial_job_id?}`.
-Lease settings JSON (staged for `start-wh.sh --lease`) carries `login_server` and uses `hostname` (never the display name) as `worker_name`.
+Lease settings JSON (staged for `start-wh.sh --lease`) carries `login_server` and uses `hostname` (never the display name) as `worker_name`; it carries no tags.
 `LeaseView {id, worker_id, owner: {id, username}, spec, state, scheduler_job_id, reason, created_at, ready_at, finished_at, expires_at}`.
 Deadlines: before `ready`, `expires_at = created_at + max_pending_seconds` (the join key is valid that long); at `ready`, `expires_at = ready_at + walltime_seconds + 300`. Execution walltime is measured from allocation start, never from reservation.
 States: `reserved → submitted → pending → starting → ready → ending → ended` plus `failed`, `cancelled`.
@@ -307,7 +308,9 @@ writer and readers that saw the exact payload. Probes are left in place.
 ACL rules per worker tag: orchestrator → worker `*` (all ports: SSH plus the
 tunnel/notebook proxy targets) and Tailscale SSH as `autogroup:nonroot` (the
 installing user); worker → orchestrator `:12888`. `HeadscaleClient.ensure_tag`
-adds exactly these rules for a new tag.
+adds exactly these rules for a new tag, plus `tagOwners` entries for the tag and
+`tag:wh-orchestrator` when missing (Headscale 0.28 rejects a policy whose rules
+name a tag without an owner).
 
 ## 9. Worker launcher and image
 
@@ -315,8 +318,9 @@ adds exactly these rules for a new tag.
   SIF via apptainer. Contains tailscale, python3, the daemon, nvidia userspace
   bits via `--nv`.
 - `entrypoint.sh`: userspace tailscaled with `--ssh`; passes `TS_AUTHKEY` to
-  `tailscale up` only when the backend state is `NeedsLogin`; advertises
-  `WH_TS_TAGS`; starts the daemon.
+  `tailscale up` only when the backend state is `NeedsLogin`; never passes
+  `--advertise-tags` (the tag comes from the tagged pre-auth key; Headscale
+  >= 0.28 rejects advertised tags on pre-auth-key logins); starts the daemon.
 - `start-wh.sh <sif> [--instance NAME] [--lease SETTINGS_JSON]`: always uses
   `instance start` (PID namespace is implied; never pass `--no-init`) so stopping
   it ends every process; unique instance names allow parallel instances; binds

@@ -88,7 +88,6 @@ export interface LeaseSettings {
   worker_name: string;
   registration_url: string;
   login_server: string;
-  ts_tags: string[];
   authkey_file: string;
   lease_token_file: string;
   gpu_count: number;
@@ -106,7 +105,6 @@ export function buildLeaseSettings(profile: ClusterProfile, grant: LeaseGrant, r
     worker_name: grant.hostname,
     registration_url: grant.orchestrator_registration_url,
     login_server: grant.login_server,
-    ts_tags: grant.tags,
     authkey_file: posix.join(runDir, RUN_FILES.authkey),
     lease_token_file: posix.join(runDir, RUN_FILES.token),
     gpu_count: resources.gpu_count,

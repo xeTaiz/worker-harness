@@ -39,8 +39,6 @@ class FakeHeadscale:
         if path == "/api/v1/policy" and request.method == "PUT":
             self.policy = json.loads(request.content)["policy"]
             return httpx.Response(200, json={"policy": self.policy})
-        if path == "/api/v1/user" and request.method == "GET":
-            return httpx.Response(200, json={"users": [{"id": "7", "name": "wh"}]})
         if path == "/api/v1/preauthkey" and request.method == "POST":
             return httpx.Response(200, json={"preAuthKey": {"key": "hs-preauth-1", "id": "3"}})
         if path.startswith("/api/v1/node/") and request.method == "DELETE":
@@ -117,7 +115,27 @@ async def test_ensure_tag_on_empty_policy(server: FakeHeadscale, client: Headsca
     server.policy = ""
     await client.ensure_tag("tag:wh-ephemeral")
     policy = json.loads(server.policy)
-    assert policy["tagOwners"] == {"tag:wh-ephemeral": ["wh@"]}
+    # Rules name tag:wh-orchestrator, which Headscale requires to be in tagOwners.
+    assert policy["tagOwners"] == {"tag:wh-orchestrator": ["wh@"], "tag:wh-ephemeral": ["wh@"]}
+
+
+async def test_ensure_tag_without_stored_policy(server: FakeHeadscale) -> None:
+    # Headscale 0.28 database mode before the first `policy set` (grpcv1.go GetPolicy).
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/api/v1/policy":
+            server.requests.append(request)
+            return httpx.Response(
+                500, json={"code": 2, "message": "loading ACL from database: acl policy not found", "details": []}
+            )
+        return server.handler(request)
+
+    http = httpx.AsyncClient(
+        base_url=BASE, headers={"Authorization": "Bearer hs-api-key"}, transport=httpx.MockTransport(handler)
+    )
+    await HeadscaleHttpClient(http, user="wh").ensure_tag("tag:wh-ephemeral")
+    assert set(json.loads(server.policy)["tagOwners"]) == {"tag:wh-orchestrator", "tag:wh-ephemeral"}
+    await http.aclose()
+
 
 
 async def test_create_preauth_key_request_shape(
@@ -127,11 +145,10 @@ async def test_create_preauth_key_request_shape(
         tags=["tag:wh-ephemeral"], ephemeral=True, reusable=False, expires_in_seconds=900
     )
     assert key == "hs-preauth-1"
-    lookup, create = server.requests
-    assert lookup.url.params["name"] == "wh"
+    (create,) = server.requests
     assert create.headers["authorization"] == "Bearer hs-api-key"
+    # Tags-only key (no "user"): Headscale 0.28 makes the key's tags the node's owner.
     assert json.loads(create.content) == {
-        "user": "7",
         "reusable": False,
         "ephemeral": True,
         "expiration": "2026-01-01T12:15:00Z",
@@ -153,16 +170,10 @@ async def test_http_errors_surface_as_headscale_error(server: FakeHeadscale) -> 
     await http.aclose()
 
 
-async def test_unknown_headscale_user_is_an_error(server: FakeHeadscale) -> None:
-    http = httpx.AsyncClient(
-        base_url=BASE, headers={"Authorization": "Bearer hs-api-key"},
-        transport=httpx.MockTransport(server.handler),
-    )
-    with pytest.raises(HeadscaleError, match="nobody"):
-        await HeadscaleHttpClient(http, user="nobody").create_preauth_key(
-            tags=[], ephemeral=False, reusable=False, expires_in_seconds=60
-        )
-    await http.aclose()
+async def test_untagged_preauth_key_is_refused(client: HeadscaleHttpClient, server: FakeHeadscale) -> None:
+    with pytest.raises(ValueError, match="tag"):
+        await client.create_preauth_key(tags=[], ephemeral=False, reusable=False, expires_in_seconds=60)
+    assert server.requests == []
 
 
 async def test_concurrent_ensure_tag_keeps_every_tag(server: FakeHeadscale) -> None:

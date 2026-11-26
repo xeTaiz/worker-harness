@@ -33,7 +33,6 @@ def container(tmp_path, fake_bin):
         WH_DIR=str(tmp_path / "wh"),
         WH_WORKER_NAME="box-1",
         WH_LOGIN_SERVER="https://hs.example",
-        WH_TS_TAGS="tag:wh-worker-gpu,tag:wh-worker-shared",
         WH_REGISTRATION_URL="http://100.64.0.1:12888",
         WH_DAEMON=str(daemon),
         WH_TS_WAIT_SECONDS="3",
@@ -61,7 +60,8 @@ def test_running_identity_is_reused_without_authkey(container):
     assert not any(arg.startswith("--authkey") for arg in args)
     assert "--ssh" in args
     assert "--hostname=box-1" in args
-    assert "--advertise-tags=tag:wh-worker-gpu,tag:wh-worker-shared" in args
+    # Headscale >= 0.28 rejects advertised tags on pre-auth-key registrations.
+    assert not any(arg.startswith("--advertise-tags") for arg in args)
     assert "--login-server=https://hs.example" in args
     assert "tskey-secret" not in result.stderr
 
@@ -69,7 +69,9 @@ def test_running_identity_is_reused_without_authkey(container):
 def test_needs_login_passes_authkey(container):
     result = run_entrypoint(container, FAKE_BACKEND_STATE="NeedsLogin", TS_AUTHKEY="tskey-secret")
     assert result.returncode == 0, result.stderr
-    assert "--authkey=tskey-secret" in up_args(container)
+    args = up_args(container)
+    assert "--authkey=tskey-secret" in args
+    assert not any(arg.startswith("--advertise-tags") for arg in args)
 
 
 def test_authkey_file_is_read_when_login_needed(container):
@@ -105,7 +107,7 @@ def test_daemon_gets_proxy_and_no_authkey_and_its_status_is_returned(container):
 
 def test_missing_required_configuration_fails(container):
     env = dict(container["env"])
-    del env["WH_TS_TAGS"]
+    del env["WH_REGISTRATION_URL"]
     result = subprocess.run(["bash", str(ENTRYPOINT)], env=env, capture_output=True, text=True, timeout=30)
     assert result.returncode != 0
     assert read_calls(container["tmp"] / "calls.jsonl") == []

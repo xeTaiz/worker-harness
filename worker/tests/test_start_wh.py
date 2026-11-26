@@ -31,7 +31,6 @@ def world(tmp_path, fake_bin):
         "display_name": "box 1 (GPU lab)",
         "registration_url": "http://100.64.0.1:12888",
         "login_server": "https://hs.example",
-        "tags": ["tag:wh-worker-shared"],
         "authkey_file": str(authkey),
     }))
     return {"tmp": tmp_path, "bin": fake_bin, "image": image, "env": env, "config": config}
@@ -71,7 +70,6 @@ def make_lease(world, lease_id="L42", **fields) -> Path:
         "worker_name": f"wh-ephemeral-{lease_id.lower()}",
         "registration_url": "http://100.64.0.1:12888",
         "login_server": "https://hs.example",
-        "ts_tags": ["tag:wh-ephemeral"],
         "authkey_file": str(run_dir / "authkey"),
         "lease_token_file": str(run_dir / "lease.token"),
         "gpu_count": 0,
@@ -103,9 +101,10 @@ def test_persistent_instance_uses_pid_namespace_and_core_binds(world):
     assert container_env["WH_WORKER_NAME"] == HOST
     assert container_env["WH_DISPLAY_NAME"] == "box 1 (GPU lab)"
     assert container_env["WH_WORKER_ID"] == "0a1b2c3d-0000-4000-8000-000000000001"
-    assert container_env["WH_TS_TAGS"] == "tag:wh-worker-shared"
     assert container_env["WH_LOGIN_SERVER"] == "https://hs.example"
     assert container_env["WH_REGISTRATION_URL"] == "http://100.64.0.1:12888"
+    # The Tailnet tag is bound to the pre-auth key (Headscale >= 0.28).
+    assert not any("TAGS" in key for key in container_env)
     assert container_env["TS_AUTHKEY_FILE"] == "/etc/wh/authkey"
     assert "WH_LEASE_ID" not in container_env
 
@@ -217,7 +216,7 @@ def test_lease_mode_isolates_state_and_passes_lease_identity(world):
     assert container_env["WH_LEASE_GPU_COUNT"] == "0"
     assert container_env["WH_WORKER_ID"] == "worker-uuid"
     assert container_env["WH_LEASE_TOKEN_FILE"] == "/etc/wh/lease.token"
-    assert container_env["WH_TS_TAGS"] == "tag:wh-ephemeral"
+    assert not any("TAGS" in key for key in container_env)
     assert container_env["WH_VISIBLE_GPUS"] == ""
     assert not (Path(world["env"]["HOME"]) / ".local/share/wh-worker/state").exists()
 

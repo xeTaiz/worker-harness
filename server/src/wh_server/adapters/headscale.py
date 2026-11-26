@@ -1,7 +1,8 @@
-"""Headscale admin REST API v1 client (``HeadscaleClient`` port).
+"""Headscale admin REST API v1 client (``HeadscaleClient`` port), Headscale >= 0.28.
 
-Endpoints: ``GET/PUT /api/v1/policy`` (database policy mode),
-``GET /api/v1/user?name=``, ``POST /api/v1/preauthkey``, ``DELETE /api/v1/node/{id}``.
+Endpoints: ``GET/PUT /api/v1/policy`` (database policy mode), ``POST /api/v1/preauthkey``,
+``DELETE /api/v1/node/{id}``. Pre-auth keys are tags-only (no ``user``): Headscale 0.28
+makes the key's tags the node's identity and rejects ``--advertise-tags`` on such logins.
 """
 
 from __future__ import annotations
@@ -20,6 +21,8 @@ from . import hujson
 
 ORCHESTRATOR_TO_WORKER_PORTS = "*"
 REGISTRATION_PORT = 12888
+# Headscale's ErrPolicyNotFound text (hscontrol/types/policy.go).
+POLICY_NOT_FOUND = "acl policy not found"
 SSH_USERS = ["autogroup:nonroot"]
 
 
@@ -34,12 +37,17 @@ def worker_tag_rules(tag: str) -> tuple[list[dict[str, Any]], list[dict[str, Any
 
 
 def add_worker_tag(policy: dict[str, Any], tag: str, owner: str) -> bool:
-    """Add tag owner and rules for ``tag`` to ``policy`` in place; return whether it changed."""
+    """Add tag owners and rules for ``tag`` to ``policy`` in place; return whether it changed.
+
+    Headscale rejects a policy whose rules name a tag missing from ``tagOwners``, so the
+    orchestrator tag the rules reference is owned too.
+    """
     changed = False
     owners = policy.setdefault("tagOwners", {})
-    if tag not in owners:
-        owners[tag] = [owner]
-        changed = True
+    for owned in (ORCHESTRATOR_TAG, tag):
+        if owned not in owners:
+            owners[owned] = [owner]
+            changed = True
     acls, ssh = worker_tag_rules(tag)
     for section, rules in (("acls", acls), ("ssh", ssh)):
         existing = policy.setdefault(section, [])
@@ -98,8 +106,7 @@ class HeadscaleHttpClient:
         # in-process (the orchestrator is the only policy writer) and re-read under the lock
         # so a concurrent caller never PUTs a document missing another caller's tag.
         async with self._policy_lock:
-            body = await self._request("GET", "/api/v1/policy")
-            raw = body.get("policy") or ""
+            raw = await self._stored_policy()
             try:
                 policy = hujson.loads(raw)
             except ValueError as exc:
@@ -109,24 +116,29 @@ class HeadscaleHttpClient:
             if add_worker_tag(policy, tag, f"{self._user}@"):
                 await self._request("PUT", "/api/v1/policy", json={"policy": json.dumps(policy, indent=2)})
 
-    async def _user_id(self) -> str:
-        body = await self._request("GET", "/api/v1/user", params={"name": self._user})
-        for user in body.get("users") or []:
-            if user.get("name") == self._user and user.get("id") is not None:
-                return str(user["id"])
-        raise HeadscaleError(f"Headscale user {self._user!r} does not exist")
+    async def _stored_policy(self) -> str:
+        try:
+            body = await self._request("GET", "/api/v1/policy")
+        except HeadscaleError as exc:
+            # Database mode before the first `policy set` has no stored policy; Headscale
+            # answers with an error (ErrPolicyNotFound) instead of an empty document.
+            if POLICY_NOT_FOUND in str(exc):
+                return ""
+            raise
+        return body.get("policy") or ""
 
     async def create_preauth_key(
         self, *, tags: list[str], ephemeral: bool, reusable: bool, expires_in_seconds: int
     ) -> str:
         if expires_in_seconds <= 0:
             raise ValueError("expires_in_seconds must be positive")
+        if not tags:
+            raise ValueError("pre-auth keys must carry at least one tag")
         expiration = self._now() + timedelta(seconds=expires_in_seconds)
         body = await self._request(
             "POST",
             "/api/v1/preauthkey",
             json={
-                "user": await self._user_id(),
                 "reusable": reusable,
                 "ephemeral": ephemeral,
                 "expiration": expiration.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),

@@ -699,7 +699,7 @@ def test_persistent_installer_consumes_the_real_bundle(world: World, stack: Stac
     worker = json.loads((config / "worker.json").read_text())
     assert worker["registration_url"] == stack.registration_url
     assert worker["login_server"] == "https://hs.wh.test"
-    assert worker["tags"] == ["tag:wh-personal-alice"]
+    assert "tags" not in worker  # the tag is bound to the pre-auth key (Headscale >= 0.28)
     # Tailnet hostname is the server-generated label; the host name is only displayed.
     assert worker["worker_name"] == f"wh-personal-{worker['worker_id'].replace('-', '')[:8]}"
     assert (config / "authkey").read_text().strip() == f"hskey-{len(stack.headscale.preauth_keys)}"
@@ -718,7 +718,7 @@ def test_persistent_installer_consumes_the_real_bundle(world: World, stack: Stac
     assert container_env["WH_WORKER_ID"] == worker["worker_id"]
     assert container_env["WH_WORKER_NAME"] == worker["worker_name"]
     assert start[-1] == worker["worker_name"]
-    assert container_env["WH_TS_TAGS"] == "tag:wh-personal-alice"
+    assert not any("TAGS" in key for key in container_env)
     assert container_env["WH_LOGIN_SERVER"] == "https://hs.wh.test"
     assert f"{config / 'authkey'}:/etc/wh/authkey:ro" in start
 
@@ -737,6 +737,8 @@ def test_ephemeral_installer_consumes_the_real_bundle(world: World, stack: Stack
     assert settings["worker_id"] == lease["worker_id"]
     assert settings["registration_url"] == stack.registration_url
     assert stack.headscale.preauth_keys[-1].ephemeral
+    assert stack.headscale.preauth_keys[-1].tags == ("tag:wh-ephemeral",)
+    assert "ts_tags" not in settings
     assert "tag:wh-ephemeral" in stack.headscale.tags  # ensured at redeem
 
     start = run_start_wh(env, root, "--lease", str(lease_dir / "settings.json"))
@@ -745,6 +747,6 @@ def test_ephemeral_installer_consumes_the_real_bundle(world: World, stack: Stack
     assert settings["worker_name"] == f"wh-ephemeral-{lease['worker_id'].replace('-', '')[:8]}"
     assert container_env["WH_WORKER_NAME"] == settings["worker_name"] == start[-1]
     assert container_env["WH_LEASE_ID"] == lease_id
-    assert container_env["WH_TS_TAGS"] == "tag:wh-ephemeral"
+    assert not any("TAGS" in key for key in container_env)
     assert f"{lease_dir / 'lease.token'}:/etc/wh/lease.token:ro" in start
     assert (share / "start-wh.sh").exists()

@@ -3,8 +3,8 @@
 # Tailscale SSH), then supervise the worker daemon until it or we are stopped.
 #
 # Inputs (set by start-wh.sh): WH_DIR, WH_WORKER_NAME, WH_LOGIN_SERVER,
-# WH_TS_TAGS, WH_REGISTRATION_URL, TS_AUTHKEY or TS_AUTHKEY_FILE, optional
-# WH_LEASE_ID, WH_LEASE_TOKEN_FILE, WH_WORKER_ID, WH_STORAGE_ROOTS.
+# WH_REGISTRATION_URL, TS_AUTHKEY or TS_AUTHKEY_FILE, optional WH_LEASE_ID,
+# WH_LEASE_TOKEN_FILE, WH_WORKER_ID, WH_STORAGE_ROOTS.
 set -euo pipefail
 
 log() { echo "[entrypoint] $*" >&2; }
@@ -20,7 +20,6 @@ export TAILSCALE_SSH_DEFAULT_PATH="${PATH}"
 : "${WH_DIR:?WH_DIR is required}"
 : "${WH_WORKER_NAME:?WH_WORKER_NAME is required}"
 : "${WH_LOGIN_SERVER:?WH_LOGIN_SERVER is required}"
-: "${WH_TS_TAGS:?WH_TS_TAGS is required}"
 : "${WH_REGISTRATION_URL:?WH_REGISTRATION_URL is required}"
 WH_DAEMON="${WH_DAEMON:-/usr/local/lib/wh/wh_worker_daemon.py}"
 WH_TS_WAIT_SECONDS="${WH_TS_WAIT_SECONDS:-30}"
@@ -78,13 +77,14 @@ for _ in $(seq 1 "$WH_TS_WAIT_SECONDS"); do
 done
 [ -n "$state" ] || die "tailscaled did not report a backend state"
 
+# No --advertise-tags: the tag comes from the tagged pre-auth key. Headscale
+# >= 0.28 rejects any advertised tags on pre-auth-key registrations.
 up_args=(
   # This tailscaled state is exclusively ours; --reset makes restarts
   # idempotent when a partial `up` persisted other flags.
   --reset
   --login-server="$WH_LOGIN_SERVER"
   --hostname="$WH_WORKER_NAME"
-  --advertise-tags="$WH_TS_TAGS"
   --accept-routes=false
   --ssh
 )

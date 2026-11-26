@@ -78,7 +78,8 @@ def emit(key, value):
     print(f"{key}={shlex.quote(str(value))}")
 
 
-for key in ("authkey", "tags", "login_server", "orchestrator_registration_url", "worker_id", "worker_name",
+# The Tailnet tag is bound to the pre-auth key; `tags` in the bundle is informational only.
+for key in ("authkey", "login_server", "orchestrator_registration_url", "worker_id", "worker_name",
             "hostname", "image", "files"):
     if not bundle.get(key):
         raise SystemExit(f"[wh-install] ERROR: install bundle lacks {key}")
@@ -109,7 +110,6 @@ if lease:
         "worker_name": hostname,
         "registration_url": bundle["orchestrator_registration_url"],
         "login_server": bundle["login_server"],
-        "ts_tags": bundle["tags"],
         "authkey_file": str(run_dir / "authkey"),
         "lease_token_file": str(run_dir / "lease.token"),
         "gpu_count": gpu_count,
@@ -138,7 +138,6 @@ else:
         "display_name": bundle["worker_name"],
         "registration_url": bundle["orchestrator_registration_url"],
         "login_server": bundle["login_server"],
-        "tags": bundle["tags"],
         "authkey_file": str(config / "authkey"),
     }
     write(config / "worker.json", json.dumps(worker, indent=2) + "\n", 0o600)
