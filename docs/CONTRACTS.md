@@ -12,7 +12,8 @@ names, shapes and commands. Change it only together with every consumer.
 | `worker/` | bash + Python ≥3.9 stdlib daemon | `worker/daemon/wh_worker_daemon.py`, `worker/start-wh.sh`, `worker/entrypoint.sh`, `worker/image/` | `cd server && uv run pytest ../worker/tests` |
 | `client/` | TypeScript on Bun | `client/src/`; OMP extension manifest in `client/package.json` | `cd client && bun test` |
 | `web/` | static HTML/CSS/vanilla JS, no build step | `web/index.html` (board + user), `web/admin/index.html` | `cd client && bun test ../web/tests` (DOM-free logic tests only) |
-| `deploy/` | compose, Dockerfiles, templates | `deploy/` | n/a |
+| `deploy/` | compose, Dockerfiles, templates | `deploy/` | `cd server && uv run pytest ../deploy/tests` |
+| `tests/e2e/` | pytest, real components on loopback | `tests/e2e/test_stack.py` | `cd server && uv run pytest ../tests/e2e` |
 
 `uv` lives at `~/.local/bin/uv` in the dev sandbox. No test may touch the real
 home config, the network, Headscale or a real Tailnet.
@@ -35,6 +36,7 @@ registration `WH_REGISTRATION_PORT` (default 12888). The control app also serves
 | `WH_TRUSTED_PROXY_HOPS` | number of trusted reverse-proxy hops for client IP |
 | `WH_ASSETS_DIR` | installer/runner assets (default `/opt/wh/assets`: `worker/` without tests, `runner/wh_runner.py`) |
 | `WH_REGISTRATION_URL` | base URL workers use for `/register` (default `http://wh-orchestrator:<WH_REGISTRATION_PORT>`); returned in install bundles and lease grants |
+| `WH_TUNNEL_DOMAIN` | parent domain of tunnel origins `<label>.<WH_TUNNEL_DOMAIN>` (§4.7; default `t.<host of WH_PUBLIC_URL>`; must not contain the `WH_WEB_ORIGIN` host); scheme and port of tunnel origins follow `WH_PUBLIC_URL` |
 
 Images: `xetaiz/wh-orch:forreal` (orchestrator, OCI) and the worker SIF built from `worker/image/Singularity.def`, pushed as `oras://docker.io/xetaiz/wh-worker:forreal-sif` (`WH_WORKER_IMAGE`). `xetaiz/wh-worker:forreal` (OCI) is the build base only.
 Public URL of the first deployment: `https://worker-harness.d0me.xyz`. Headscale:
@@ -335,7 +337,7 @@ adds exactly these rules for a new tag.
 - Tools: `wh_read` (list_workers, get_worker, list_storages, list_jobs, get_job,
   get_job_logs, get_queue, list_leases, list_tunnels, list_notebooks, get_usage)
   and `wh_dispatch` (run_job, stop_job, update_job, preview_queue_move,
-  commit_queue_move, add_tunnel, remove_tunnel, start_notebook, stop_notebook,
+  commit_queue_move, add_tunnel, remove_tunnel, open_tunnel, start_notebook, stop_notebook,
   create_lease_install, cluster_submit).
 - "This machine": sha256 hex of `/etc/machine-id` contents (trimmed) equals a
   personal worker's `machine_id_hash` → labelled `this machine`.

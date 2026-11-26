@@ -268,8 +268,15 @@ export interface TunnelView {
   worker_id: string;
   remote_port: number;
   name: string;
-  proxy_url: string;
+  /** Isolated origin `https://<label>.<WH_TUNNEL_DOMAIN>` (no trailing slash). */
+  origin: string;
   created_at: number;
+}
+
+/** One-time browser login URL for a tunnel origin (valid 60 s). */
+export interface TunnelTicket {
+  url: string;
+  expires_at: number;
 }
 
 export interface NotebookCreate {
@@ -282,9 +289,11 @@ export interface NotebookView {
   id: string;
   worker_id: string;
   job_id: string;
-  tunnel_id: string;
-  /** Includes the marimo token; returned only to the owner. */
-  url: string;
+  /** Null once the notebook's tunnel is gone. */
+  tunnel_id: string | null;
+  origin: string | null;
+  /** marimo's own password; returned only to the owner. */
+  marimo_token: string;
   state: string;
 }
 

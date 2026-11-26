@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,6 +12,7 @@ from urllib.parse import urlsplit
 DEFAULT_DB_PATH = "/var/lib/wh/wh.sqlite"
 DEFAULT_ASSETS_DIR = "/opt/wh/assets"
 LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
 
 class ConfigError(RuntimeError):
@@ -30,6 +32,8 @@ class Config:
     worker_image: str | None
     trusted_proxy_hops: int
     assets_dir: Path
+    # ``WH_TUNNEL_DOMAIN``: tunnels are served on ``<label>.<tunnel_domain>`` (CONTRACTS §4.7).
+    tunnel_domain: str
     api_port: int = 12889
     registration_port: int = 12888
     bind_host: str = "0.0.0.0"
@@ -40,6 +44,12 @@ class Config:
     @property
     def web_origin_is_loopback(self) -> bool:
         return (urlsplit(self.web_origin).hostname or "") in LOOPBACK_HOSTS
+
+    def tunnel_origin(self, label: str) -> str:
+        """Browser origin of the tunnel ``label``: scheme and port follow ``WH_PUBLIC_URL``."""
+        parts = urlsplit(self.public_url)
+        port = f":{parts.port}" if parts.port is not None else ""
+        return f"{parts.scheme}://{label}.{self.tunnel_domain}{port}"
 
     def read_headscale_api_key(self) -> str:
         try:
@@ -54,11 +64,12 @@ class Config:
     def from_env(cls, env: Mapping[str, str] | None = None) -> Config:
         env = os.environ if env is None else env
         public_url = _base_url(_required(env, "WH_PUBLIC_URL"), "WH_PUBLIC_URL")
+        web_origin = parse_origin(env.get("WH_WEB_ORIGIN", "").strip() or public_url)
         web_dir = env.get("WH_WEB_DIR", "").strip()
         return cls(
             db_path=db_path_from_env(env),
             public_url=public_url,
-            web_origin=parse_origin(env.get("WH_WEB_ORIGIN", "").strip() or public_url),
+            web_origin=web_origin,
             web_dir=Path(web_dir) if web_dir else None,
             tailscale_socket=env.get("WH_TAILSCALE_SOCKET", "").strip()
             or "/var/run/tailscale/tailscaled.sock",
@@ -68,6 +79,11 @@ class Config:
             worker_image=env.get("WH_WORKER_IMAGE", "").strip() or None,
             trusted_proxy_hops=_int(env, "WH_TRUSTED_PROXY_HOPS", 0, 0, 8),
             assets_dir=Path(env.get("WH_ASSETS_DIR", "").strip() or DEFAULT_ASSETS_DIR),
+            tunnel_domain=parse_tunnel_domain(
+                env.get("WH_TUNNEL_DOMAIN", "").strip()
+                or f"t.{urlsplit(public_url).hostname or ''}",
+                web_origin=web_origin,
+            ),
             api_port=_int(env, "WH_API_PORT", 12889, 1, 65535),
             registration_port=(registration_port := _int(env, "WH_REGISTRATION_PORT", 12888, 1, 65535)),
             registration_url=_base_url(
@@ -97,6 +113,26 @@ def parse_origin(raw: str) -> str:
     if parts.scheme == "http" and (parts.hostname or "") not in LOOPBACK_HOSTS:
         raise ConfigError("WH_WEB_ORIGIN must use https except for loopback development")
     return f"{parts.scheme}://{parts.netloc}"
+
+
+def parse_tunnel_domain(raw: str, *, web_origin: str) -> str:
+    """Normalize ``WH_TUNNEL_DOMAIN``: a DNS name (no IP, no port) that does not contain the
+    control origin's host, so the control UI can never be mistaken for a tunnel host."""
+    domain = raw.strip().lower().rstrip(".")
+    labels = domain.split(".")
+    if (
+        len(labels) < 2
+        or not all(_DNS_LABEL.fullmatch(label) for label in labels)
+        or labels[-1].isdecimal()
+    ):
+        raise ConfigError(
+            "WH_TUNNEL_DOMAIN must be a DNS name like t.wh.example "
+            "(set it explicitly when WH_PUBLIC_URL uses an IP address)"
+        )
+    control_host = urlsplit(web_origin).hostname or ""
+    if control_host == domain or control_host.endswith(f".{domain}"):
+        raise ConfigError("WH_TUNNEL_DOMAIN must not contain the WH_WEB_ORIGIN host")
+    return domain
 
 
 def _required(env: Mapping[str, str], name: str) -> str:

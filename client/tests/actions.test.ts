@@ -21,8 +21,8 @@ interface Case {
   text?: RegExp;
 }
 
-const tunnel = { id: "t-1", worker_id: "w-1", remote_port: 8080, name: "tb", proxy_url: "https://o/api/v1/tunnels/t-1/proxy/", created_at: 1 };
-const notebook = { id: "n-1", worker_id: "w-1", job_id: "j-9", tunnel_id: "t-9", url: "https://o/nb?access_token=x", state: "starting" };
+const tunnel = { id: "t-1", worker_id: "w-1", remote_port: 8080, name: "tb", origin: "https://0123456789ab.t.example", created_at: 1 };
+const notebook = { id: "n-1", worker_id: "w-1", job_id: "j-9", tunnel_id: "t-9", origin: "https://abcdef012345.t.example", marimo_token: "mtok", state: "starting" };
 const installToken = { token: "tok", command: "curl -fsSL https://o/install/tok | bash", expires_at: 2, kind: "ephemeral", group_id: "g" };
 
 const CASES: Record<string, Case> = {
@@ -58,7 +58,7 @@ const CASES: Record<string, Case> = {
   get_queue: { tool: "wh_read", params: { worker_id: "w-1" }, method: "GET", path: "/workers/w-1/queue", reply: json(board()), text: /revision 3/ },
   list_leases: { tool: "wh_read", params: {}, method: "GET", path: "/leases", reply: json([lease()]), text: /eph id=l-1 reserved via local/ },
   list_tunnels: { tool: "wh_read", params: {}, method: "GET", path: "/tunnels", reply: json([tunnel]), text: /tb id=t-1/ },
-  list_notebooks: { tool: "wh_read", params: {}, method: "GET", path: "/notebooks", reply: json([notebook]), text: /access_token=x/ },
+  list_notebooks: { tool: "wh_read", params: {}, method: "GET", path: "/notebooks", reply: json([notebook]), text: /origin=https:\/\/abcdef012345\.t\.example marimo_token=mtok/ },
   get_usage: {
     tool: "wh_read",
     params: {},
@@ -118,9 +118,17 @@ const CASES: Record<string, Case> = {
     path: "/tunnels",
     body: { worker_id: "w-1", remote_port: 8080, name: "tb" },
     reply: json(tunnel, 201),
-    text: /proxy/,
+    text: /→ https:\/\/0123456789ab\.t\.example \(agents: send Authorization: Bearer/,
   },
   remove_tunnel: { tool: "wh_dispatch", params: { tunnel_id: "t-1" }, method: "DELETE", path: "/tunnels/t-1", reply: () => new Response(null, { status: 204 }), text: /t-1 removed/ },
+  open_tunnel: {
+    tool: "wh_dispatch",
+    params: { tunnel_id: "t-1" },
+    method: "POST",
+    path: "/tunnels/t-1/ticket",
+    reply: json({ url: "https://0123456789ab.t.example/__wh/auth?ticket=tk", expires_at: 60 }),
+    text: /within 60 s \(one-time\): https:\/\/0123456789ab\.t\.example\/__wh\/auth\?ticket=tk/,
+  },
   start_notebook: {
     tool: "wh_dispatch",
     params: { worker_id: "w-1", cwd: "/code", notebook_path: "nb.py" },
@@ -128,7 +136,7 @@ const CASES: Record<string, Case> = {
     path: "/notebooks",
     body: { worker_id: "w-1", cwd: "/code", notebook_path: "nb.py" },
     reply: json(notebook, 201),
-    text: /access_token=x/,
+    text: /marimo_token=mtok/,
   },
   stop_notebook: { tool: "wh_dispatch", params: { notebook_id: "n-1" }, method: "DELETE", path: "/notebooks/n-1", reply: () => new Response(null, { status: 204 }), text: /n-1 stopped/ },
   create_lease_install: {
@@ -155,7 +163,7 @@ test("every contract action except the slice-provided cluster_submit is register
     ["list_workers", "get_worker", "list_storages", "list_jobs", "get_job", "get_job_logs", "get_queue", "list_leases", "list_tunnels", "list_notebooks", "get_usage"].sort(),
   );
   expect(registry.dispatch.actionNames().sort()).toEqual(
-    ["run_job", "stop_job", "update_job", "preview_queue_move", "commit_queue_move", "add_tunnel", "remove_tunnel", "start_notebook", "stop_notebook", "create_lease_install"].sort(),
+    ["run_job", "stop_job", "update_job", "preview_queue_move", "commit_queue_move", "add_tunnel", "remove_tunnel", "open_tunnel", "start_notebook", "stop_notebook", "create_lease_install"].sort(),
   );
 });
 

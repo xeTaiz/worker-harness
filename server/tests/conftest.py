@@ -32,6 +32,7 @@ from wh_server.testing.fakes import (
 WEB_ORIGIN = "https://wh.test"
 PUBLIC_URL = "https://wh.test"
 DEFAULT_PASSWORD = "correct horse battery"
+TUNNEL_DOMAIN = "t.wh.test"
 
 
 def make_config(tmp_path: Path, **overrides: object) -> Config:
@@ -47,6 +48,7 @@ def make_config(tmp_path: Path, **overrides: object) -> Config:
         worker_image="docker://example/wh-worker:test",
         trusted_proxy_hops=0,
         assets_dir=tmp_path / "assets",
+        tunnel_domain=TUNNEL_DOMAIN,
     )
     values.update(overrides)
     return Config(**values)  # type: ignore[arg-type]

@@ -1,4 +1,5 @@
-"""Tunnels, the owner-only reverse proxy and marimo notebooks (CONTRACTS §4.7)."""
+"""Tunnels on isolated origins, tickets, the owner-only reverse proxy and marimo notebooks
+(CONTRACTS §4.7)."""
 
 from __future__ import annotations
 
@@ -13,17 +14,19 @@ import httpx
 import pytest
 import uvicorn
 from websockets.asyncio.client import connect
-from websockets.exceptions import InvalidStatus
+from websockets.exceptions import ConnectionClosed, InvalidStatus
 
-from conftest import WEB_ORIGIN, Identities, bearer
+from conftest import DEFAULT_PASSWORD, TUNNEL_DOMAIN, WEB_ORIGIN, Identities, bearer
 from wh_server.app import create_control_app
+from wh_server.auth.credentials import hash_token
 from wh_server.database import Row
 from wh_server.deps import Deps
 from wh_server.repos import groups as groups_repo
 from wh_server.repos import jobs as jobs_repo
 from wh_server.repos import workers as workers_repo
-from wh_server.services import runner_staging
-from wh_server.testing.fakes import FakeWorkerTransport
+from wh_server.services import identity, proxy, runner_staging
+from wh_server.services.proxy import TUNNEL_COOKIE
+from wh_server.testing.fakes import FakeClock, FakeWorkerTransport
 
 TUNNELS = "/api/v1/tunnels"
 NOTEBOOKS = "/api/v1/notebooks"
@@ -69,6 +72,7 @@ async def upstream_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
         (b"keep-alive", b"timeout=5"),
         (b"set-cookie", b"app=1; Path=/; Domain=worker.example; HttpOnly"),
         (b"set-cookie", b"wh_session=forged; Path=/"),
+        (b"set-cookie", b"wh_tunnel=forged; Path=/"),
         (b"location", b"/next?a=1"),
     ]})
     await send({"type": "http.response.body", "body": payload})
@@ -139,11 +143,33 @@ async def make_tunnel(control: httpx.AsyncClient, world: dict[str, Any], port: i
     return response.json()
 
 
+def host_of(origin: str) -> str:
+    return origin.removeprefix("https://")
+
+
+async def ticket_url(control: httpx.AsyncClient, world: dict[str, Any], tunnel: dict[str, Any]) -> str:
+    response = await control.post(f"{TUNNELS}/{tunnel['id']}/ticket", headers=world["alice_key"])
+    assert response.status_code == 200, response.text
+    return response.json()["url"]
+
+
+async def tunnel_cookie(control: httpx.AsyncClient, world: dict[str, Any], tunnel: dict[str, Any]) -> str:
+    """Exchange a fresh ticket on the tunnel origin; the ``wh_tunnel`` cookie value."""
+    response = await control.get(await ticket_url(control, world, tunnel))
+    assert response.status_code == 303, response.text
+    cookie = response.cookies.get(TUNNEL_COOKIE)
+    control.cookies.clear()
+    assert cookie
+    return cookie
+
+
 # ── Tunnels ───────────────────────────────────────────────────────────
 
 async def test_tunnel_crud_is_owner_only(control: httpx.AsyncClient, world: dict[str, Any]) -> None:
     tunnel = await make_tunnel(control, world, 8080)
-    assert tunnel["proxy_url"] == f"https://wh.test/api/v1/tunnels/{tunnel['id']}/proxy/"
+    label = tunnel["id"].replace("-", "")[:12]
+    assert tunnel["origin"] == f"https://{label}.{TUNNEL_DOMAIN}"
+    assert "proxy_url" not in tunnel
     assert tunnel["worker_id"] == world["worker"] and tunnel["remote_port"] == 8080
 
     # bob cannot see alice's personal worker, nor her tunnel
@@ -153,7 +179,7 @@ async def test_tunnel_crud_is_owner_only(control: httpx.AsyncClient, world: dict
     assert denied.status_code == 404 and denied.json()["detail"]["code"] == "NOT_FOUND"
     assert (await control.get(TUNNELS, headers=world["bob_key"])).json() == []
     assert (await control.delete(f"{TUNNELS}/{tunnel['id']}", headers=world["bob_key"])).status_code == 404
-    assert (await control.get(f"{TUNNELS}/{tunnel['id']}/proxy/", headers=world["bob_key"])).status_code == 404
+    assert (await control.post(f"{TUNNELS}/{tunnel['id']}/ticket", headers=world["bob_key"])).status_code == 404
 
     for port in (0, 65536):
         bad = await control.post(TUNNELS, headers=world["alice_key"], json={
@@ -169,22 +195,64 @@ async def test_tunnel_crud_is_owner_only(control: httpx.AsyncClient, world: dict
     assert (await control.delete(f"{TUNNELS}/{tunnel['id']}", headers=world["alice_key"])).status_code == 204
     assert (await control.get(TUNNELS, headers=world["alice_key"])).json() == []
     assert (await control.delete(f"{TUNNELS}/{tunnel['id']}", headers=world["alice_key"])).status_code == 404
-    assert (await control.get(f"{TUNNELS}/{tunnel['id']}/proxy/", headers=world["alice_key"])).status_code == 404
-    assert (await control.get(f"{TUNNELS}/{tunnel['id']}/proxy/")).status_code == 401
+    assert (await control.post(f"{TUNNELS}/{tunnel['id']}/ticket", headers=world["alice_key"])).status_code == 404
 
 
-async def test_proxy_forwards_request_and_response(
+async def test_control_origin_never_proxies(
     control: httpx.AsyncClient, world: dict[str, Any], upstream_port: int
 ) -> None:
     tunnel = await make_tunnel(control, world, upstream_port)
-    prefix = f"{TUNNELS}/{tunnel['id']}/proxy"
+    for path in (f"{TUNNELS}/{tunnel['id']}/proxy/", f"{TUNNELS}/{tunnel['id']}/proxy/x"):
+        response = await control.get(path, headers=world["alice_key"])
+        assert response.status_code in (404, 405)
+        assert "x-upstream" not in response.headers
+
+
+async def test_host_dispatch(
+    control: httpx.AsyncClient, world: dict[str, Any], upstream_port: int
+) -> None:
+    tunnel = await make_tunnel(control, world, upstream_port)
+    origin = tunnel["origin"]
+
+    # control host: the control API
+    assert (await control.get("/api/v1/health")).json() == {"status": "ok"}
+    # tunnel host: the same path goes to the upstream, never to the control API
+    proxied = await control.get(f"{origin}/api/v1/health", headers=world["alice_key"])
+    assert proxied.status_code == 207 and proxied.json()["path"] == "/api/v1/health"
+    listed = await control.get(f"{origin}{TUNNELS}", headers=world["alice_key"])
+    assert listed.status_code == 207 and listed.headers["x-upstream"] == "yes"
+    # case, port and a trailing dot do not matter
+    for host in (host_of(origin).upper(), f"{host_of(origin)}:443", f"{host_of(origin)}."):
+        response = await control.get("/x", headers={**world["alice_key"], "Host": host})
+        assert response.status_code == 207, host
+
+    # unknown or malformed labels under the tunnel domain: 404, never the control app
+    for host in (
+        f"0123456789ab.{TUNNEL_DOMAIN}",
+        f"not-a-label.{TUNNEL_DOMAIN}",
+        f"a.{host_of(origin)}",
+        TUNNEL_DOMAIN,
+    ):
+        response = await control.get("/api/v1/health", headers={**world["alice_key"], "Host": host})
+        assert response.status_code == 404, host
+        assert response.json()["detail"]["code"] == "NOT_FOUND"
+    # a closed tunnel's origin is gone too
+    await control.delete(f"{TUNNELS}/{tunnel['id']}", headers=world["alice_key"])
+    assert (await control.get(f"{origin}/", headers=world["alice_key"])).status_code == 404
+
+
+async def test_proxy_forwards_request_and_strips_credentials(
+    control: httpx.AsyncClient, world: dict[str, Any], upstream_port: int
+) -> None:
+    tunnel = await make_tunnel(control, world, upstream_port)
+    cookie = await tunnel_cookie(control, world, tunnel)
     response = await control.put(
-        f"{prefix}/a%20b/c?x=1&y=%2F",
+        f"{tunnel['origin']}/a%20b/c?x=1&y=%2F",
         content=b"payload-bytes",
         headers={
             **world["alice_key"],
             "X-Custom": "kept",
-            "Cookie": "wh_session=secret; app=1",
+            "Cookie": f"wh_session=secret; wh_tunnel={cookie}; app=1",
             "Connection": "keep-alive, x-hop",
             "X-Hop": "dropped",
         },
@@ -199,13 +267,38 @@ async def test_proxy_forwards_request_and_response(
     assert upstream_headers["cookie"] == "app=1"
     assert "authorization" not in upstream_headers and "x-hop" not in upstream_headers
     assert upstream_headers["host"] == f"127.0.0.1:{upstream_port}"
+    assert cookie not in json.dumps(seen) and world["alice_token"] not in json.dumps(seen)
+
+    # the tunnel cookie alone: still stripped before the upstream
+    by_cookie = await control.get(f"{tunnel['origin']}/", headers={"Cookie": f"wh_tunnel={cookie}; app=2"})
+    assert by_cookie.status_code == 207 and by_cookie.json()["headers"]["cookie"] == "app=2"
 
     assert response.headers["x-upstream"] == "yes" and "keep-alive" not in response.headers
-    assert response.headers["location"] == f"{prefix}/next?a=1"
-    assert response.headers.get_list("set-cookie") == [f"app=1; Path={prefix}/; HttpOnly"]
+    assert response.headers["location"] == "/next?a=1"
+    # Domain dropped (host-only on the tunnel origin); harness cookies never set by the app
+    assert response.headers.get_list("set-cookie") == ["app=1; Path=/; HttpOnly"]
 
-    root = await control.get(prefix, headers=world["alice_key"])
+    root = await control.get(tunnel["origin"], headers=world["alice_key"])
     assert root.json()["path"] == "/" and root.json()["method"] == "GET"
+    # /__wh/ is reserved for the harness on every tunnel origin
+    reserved = await control.get(f"{tunnel['origin']}/__wh/other", headers=world["alice_key"])
+    assert reserved.status_code == 404 and "x-upstream" not in reserved.headers
+
+
+async def test_bearer_authority_on_tunnel_origin(
+    control: httpx.AsyncClient, world: dict[str, Any], upstream_port: int
+) -> None:
+    tunnel = await make_tunnel(control, world, upstream_port)
+    url = f"{tunnel['origin']}/x"
+    assert (await control.get(url, headers=world["alice_key"])).status_code == 207
+    # another user's valid key: 404 (existence not revealed)
+    bob = await control.get(url, headers=world["bob_key"])
+    assert bob.status_code == 404 and bob.json()["detail"]["code"] == "NOT_FOUND"
+    # no credential, invalid bearer: 401; an invalid bearer never falls back to the cookie
+    assert (await control.get(url)).status_code == 401
+    cookie = await tunnel_cookie(control, world, tunnel)
+    invalid = await control.get(url, headers={"Authorization": "Bearer whk_nope", "Cookie": f"wh_tunnel={cookie}"})
+    assert invalid.status_code == 401
 
 
 async def test_upstream_resolver_is_injectable_and_uses_tailnet_ipv4(
@@ -222,34 +315,140 @@ async def test_upstream_resolver_is_injectable_and_uses_tailnet_ipv4(
     created = await control.post(TUNNELS, headers=world["alice_key"], json={
         "worker_id": worker, "remote_port": 9999, "name": "via-tailnet",
     })
-    response = await control.get(f"{TUNNELS}/{created.json()['id']}/proxy/x", headers=world["alice_key"])
+    response = await control.get(f"{created.json()['origin']}/x", headers=world["alice_key"])
     assert response.status_code == 207 and response.json()["path"] == "/x"
     assert calls == [("100.64.0.20", 9999)]
 
 
 async def test_unreachable_upstream_is_502(control: httpx.AsyncClient, world: dict[str, Any]) -> None:
     tunnel = await make_tunnel(control, world, 1)
-    response = await control.get(f"{TUNNELS}/{tunnel['id']}/proxy/", headers=world["alice_key"])
+    response = await control.get(f"{tunnel['origin']}/", headers=world["alice_key"])
     assert response.status_code == 502 and response.json()["detail"]["code"] == "UPSTREAM_UNAVAILABLE"
 
 
-async def test_cookie_mutations_through_proxy_need_same_origin(
+# ── Tickets and the wh_tunnel cookie ──────────────────────────────────
+
+async def test_ticket_exchange_sets_host_only_cookie(
     control: httpx.AsyncClient, identities: Identities, world: dict[str, Any], upstream_port: int
 ) -> None:
     tunnel = await make_tunnel(control, world, upstream_port)
-    url = f"{TUNNELS}/{tunnel['id']}/proxy/api/save"
+    # a browser asks for the ticket with its web session (standard CSRF rule)
     session = await identities.web_session(world["alice"])
-    cookie = {"Cookie": f"wh_session={session.cookie}"}
+    issued = await control.post(f"{TUNNELS}/{tunnel['id']}/ticket", headers=session.headers)
+    assert issued.status_code == 200, issued.text
+    body = issued.json()
+    assert body["expires_at"] == deps_now(control) + 60
+    assert body["url"].startswith(f"{tunnel['origin']}/__wh/auth?ticket=")
+    no_csrf = await control.post(
+        f"{TUNNELS}/{tunnel['id']}/ticket", headers={"Cookie": f"wh_session={session.cookie}", "Origin": WEB_ORIGIN},
+    )
+    assert no_csrf.status_code == 403
 
-    # the proxied app's own same-origin request: no X-CSRF-Token needed
-    same_origin = {**cookie, "Origin": WEB_ORIGIN, "Sec-Fetch-Site": "same-origin"}
-    ok = await control.post(url, headers=same_origin, content=b"{}")
+    exchanged = await control.get(body["url"])
+    assert exchanged.status_code == 303 and exchanged.headers["location"] == "/"
+    assert exchanged.headers["cache-control"] == "no-store"
+    (set_cookie,) = exchanged.headers.get_list("set-cookie")
+    attributes = [part.strip().lower() for part in set_cookie.split(";")]
+    assert attributes[0].startswith("wh_tunnel=")
+    assert {"httponly", "secure", "samesite=lax", "path=/", "max-age=43200"} <= set(attributes)
+    assert not any(part.startswith("domain") for part in attributes)
+    cookie = exchanged.cookies[TUNNEL_COOKIE]
+    control.cookies.clear()
+
+    ok = await control.get(f"{tunnel['origin']}/page", headers={"Cookie": f"wh_tunnel={cookie}"})
+    assert ok.status_code == 207 and ok.json()["path"] == "/page"
+    # only hashes are stored
+    rows = await control_deps(control).db.fetchall("SELECT token_hash FROM tunnel_sessions")
+    assert [row["token_hash"] for row in rows] == [hash_token(cookie)]
+
+
+async def test_ticket_is_single_use_expiring_and_owner_only(
+    control: httpx.AsyncClient, world: dict[str, Any], upstream_port: int, clock: FakeClock
+) -> None:
+    tunnel = await make_tunnel(control, world, upstream_port)
+    url = await ticket_url(control, world, tunnel)
+    assert (await control.get(url)).status_code == 303
+    control.cookies.clear()
+    reused = await control.get(url)
+    assert reused.status_code == 401 and reused.json()["detail"]["code"] == "INVALID_TICKET"
+    assert TUNNEL_COOKIE not in reused.cookies
+
+    expiring = await ticket_url(control, world, tunnel)
+    clock.advance(61)
+    assert (await control.get(expiring)).status_code == 401
+    assert (await control.get(f"{tunnel['origin']}/__wh/auth")).status_code == 401
+    assert (await control.get(f"{tunnel['origin']}/__wh/auth?ticket=bogus")).status_code == 401
+
+    # a ticket only works on the origin of its own tunnel (and is spent by the attempt)
+    other = await make_tunnel(control, world, upstream_port)
+    misplaced = (await ticket_url(control, world, tunnel)).replace(host_of(tunnel["origin"]), host_of(other["origin"]))
+    assert (await control.get(misplaced)).status_code == 401
+    assert (await control.get(misplaced.replace(host_of(other["origin"]), host_of(tunnel["origin"])))).status_code == 401
+
+    # bob cannot obtain a ticket for alice's tunnel
+    assert (await control.post(f"{TUNNELS}/{tunnel['id']}/ticket", headers=world["bob_key"])).status_code == 404
+
+
+async def test_cookie_is_bound_to_its_tunnel(
+    control: httpx.AsyncClient, world: dict[str, Any], upstream_port: int
+) -> None:
+    first = await make_tunnel(control, world, upstream_port)
+    second = await make_tunnel(control, world, upstream_port)
+    cookie = await tunnel_cookie(control, world, first)
+    assert (await control.get(f"{first['origin']}/", headers={"Cookie": f"wh_tunnel={cookie}"})).status_code == 207
+    replayed = await control.get(f"{second['origin']}/", headers={"Cookie": f"wh_tunnel={cookie}"})
+    assert replayed.status_code == 401
+
+
+async def test_control_session_is_never_accepted_on_tunnel_origins(
+    control: httpx.AsyncClient, identities: Identities, world: dict[str, Any], upstream_port: int
+) -> None:
+    tunnel = await make_tunnel(control, world, upstream_port)
+    session = await identities.web_session(world["alice"])
+    for method, headers in (
+        ("GET", {"Cookie": f"wh_session={session.cookie}"}),
+        ("POST", {**session.headers, "Origin": tunnel["origin"], "Sec-Fetch-Site": "same-origin"}),
+        ("POST", session.headers),
+    ):
+        response = await control.request(method, f"{tunnel['origin']}/x", headers=headers)
+        assert response.status_code == 401, (method, headers)
+        assert "x-upstream" not in response.headers
+
+
+async def test_control_session_cookie_is_host_only(identities: Identities, world: dict[str, Any]) -> None:
+    response = await identities.control.post(
+        "/api/v1/auth/login",
+        json={"username": "alice", "password": DEFAULT_PASSWORD},
+        headers={"Origin": WEB_ORIGIN},
+    )
+    identities.control.cookies.clear()
+    (set_cookie,) = response.headers.get_list("set-cookie")
+    assert set_cookie.startswith("wh_session=")
+    assert "domain" not in set_cookie.lower()
+    assert "samesite=strict" in set_cookie.lower()
+
+
+async def test_cookie_mutations_on_tunnel_origin_need_that_origin(
+    control: httpx.AsyncClient, world: dict[str, Any], upstream_port: int
+) -> None:
+    tunnel = await make_tunnel(control, world, upstream_port)
+    other = await make_tunnel(control, world, upstream_port)
+    origin = tunnel["origin"]
+    url = f"{origin}/api/save"
+    cookie = {"Cookie": f"wh_tunnel={await tunnel_cookie(control, world, tunnel)}"}
+
+    # the proxied app's own same-origin request: no harness CSRF token needed
+    ok = await control.post(url, headers={**cookie, "Origin": origin, "Sec-Fetch-Site": "same-origin"}, content=b"{}")
     assert ok.status_code == 207 and "cookie" not in ok.json()["headers"]
 
     for headers in (
-        {**cookie, "Origin": WEB_ORIGIN, "Sec-Fetch-Site": "cross-site"},
+        {**cookie, "Origin": WEB_ORIGIN, "Sec-Fetch-Site": "same-origin"},  # the control origin
         {**cookie, "Origin": WEB_ORIGIN, "Sec-Fetch-Site": "same-site"},
-        {**cookie, "Origin": WEB_ORIGIN},
+        {**cookie, "Origin": other["origin"], "Sec-Fetch-Site": "same-origin"},  # another tunnel
+        {**cookie, "Origin": other["origin"], "Sec-Fetch-Site": "same-site"},
+        {**cookie, "Origin": origin, "Sec-Fetch-Site": "cross-site"},
+        {**cookie, "Origin": origin, "Sec-Fetch-Site": "same-site"},
+        {**cookie, "Origin": origin},
         {**cookie, "Origin": "https://evil.test", "Sec-Fetch-Site": "same-origin"},
         {**cookie, "Sec-Fetch-Site": "same-origin"},
     ):
@@ -260,19 +459,62 @@ async def test_cookie_mutations_through_proxy_need_same_origin(
     assert (await control.get(url, headers=cookie)).status_code == 207  # safe methods need nothing
     # bearer calls carry no ambient authority: no origin rule
     assert (await control.post(url, headers=world["alice_key"], content=b"{}")).status_code == 207
-    # a cookie of another user never reaches alice's tunnel
-    bob_session = await identities.web_session(world["bob"])
-    assert (await control.get(url, headers={"Cookie": f"wh_session={bob_session.cookie}"})).status_code == 404
 
 
-async def test_websocket_echo_through_proxy(
+async def test_revocation_on_delete_disable_and_password_change(
+    deps: Deps, control: httpx.AsyncClient, world: dict[str, Any], upstream_port: int
+) -> None:
+    tunnel = await make_tunnel(control, world, upstream_port)
+    cookie = {"Cookie": f"wh_tunnel={await tunnel_cookie(control, world, tunnel)}"}
+    pending = await ticket_url(control, world, tunnel)
+    assert (await control.get(f"{tunnel['origin']}/", headers=cookie)).status_code == 207
+    assert (await control.delete(f"{TUNNELS}/{tunnel['id']}", headers=world["alice_key"])).status_code == 204
+    assert (await control.get(f"{tunnel['origin']}/", headers=cookie)).status_code == 404
+    assert (await control.get(pending)).status_code == 404
+    remaining = await deps.db.fetchall(
+        "SELECT 1 FROM tunnel_sessions WHERE tunnel_id=? UNION ALL SELECT 1 FROM tunnel_tickets WHERE tunnel_id=?",
+        (tunnel["id"], tunnel["id"]),
+    )
+    assert remaining == []
+
+    # password change and disable end every tunnel session of the user
+    second = await make_tunnel(control, world, upstream_port)
+    cookie = {"Cookie": f"wh_tunnel={await tunnel_cookie(control, world, second)}"}
+    await identity.set_password(deps.db, world["alice"]["id"], "x" * 40, now=deps.clock())
+    assert (await control.get(f"{second['origin']}/", headers=cookie)).status_code == 401
+    cookie = {"Cookie": f"wh_tunnel={await tunnel_cookie(control, world, second)}"}
+    await identity.update_user(deps.db, world["alice"]["id"], display_name=None, disabled=True, is_admin=None, now=deps.clock())
+    assert (await control.get(f"{second['origin']}/", headers=cookie)).status_code == 401
+    assert await deps.db.fetchall("SELECT 1 FROM tunnel_sessions WHERE user_id=?", (world["alice"]["id"],)) == []
+
+
+def deps_now(control: httpx.AsyncClient) -> float:
+    return control_deps(control).clock()
+
+
+def control_deps(control: httpx.AsyncClient) -> Deps:
+    return control._transport.app.state.deps  # type: ignore[attr-defined]
+
+
+# ── WebSocket ─────────────────────────────────────────────────────────
+
+def ws_connect(control_port: int, tunnel_origin: str, path: str, **kwargs: Any) -> Any:
+    """Connect to the loopback listener with ``Host`` = the tunnel origin's host."""
+    url = f"ws://{host_of(tunnel_origin)}:{control_port}{path}"
+    return connect(url, host="127.0.0.1", port=control_port, **kwargs)
+
+
+async def test_websocket_echo_on_tunnel_origin(
     control: httpx.AsyncClient, identities: Identities, world: dict[str, Any],
     upstream_port: int, control_port: int,
 ) -> None:
     tunnel = await make_tunnel(control, world, upstream_port)
-    url = f"ws://127.0.0.1:{control_port}{TUNNELS}/{tunnel['id']}/proxy/ws/kernel?session=1"
+    other = await make_tunnel(control, world, upstream_port)
+    origin = tunnel["origin"]
+    path = "/ws/kernel?session=1"
 
-    async with connect(url, additional_headers={**world["alice_key"], "Cookie": "app=7; wh_session=x"}) as ws:
+    bearer_headers = {**world["alice_key"], "Cookie": "app=7; wh_session=x; wh_tunnel=y"}
+    async with ws_connect(control_port, origin, path, additional_headers=bearer_headers) as ws:
         hello = json.loads(await ws.recv())
         assert hello["path"] == "/ws/kernel" and hello["query"] == "session=1"
         assert "authorization" not in hello["headers"] and hello["headers"]["cookie"] == "app=7"
@@ -281,22 +523,43 @@ async def test_websocket_echo_through_proxy(
         await ws.send(b"\x00\x01binary")
         assert await ws.recv() == b"\x00\x01binary"
 
-    session = await identities.web_session(world["alice"])
-    cookie = {"Cookie": f"wh_session={session.cookie}"}
-    async with connect(url, additional_headers=cookie, origin=WEB_ORIGIN) as ws:  # type: ignore[arg-type]
-        json.loads(await ws.recv())
+    cookie = {"Cookie": f"wh_tunnel={await tunnel_cookie(control, world, tunnel)}"}
+    async with ws_connect(control_port, origin, path, additional_headers=cookie, origin=origin) as ws:
+        hello = json.loads(await ws.recv())
+        assert "cookie" not in hello["headers"]
         await ws.send("from-browser")
         assert await ws.recv() == "from-browser"
 
-    for kwargs in ({"origin": "https://evil.test"}, {}):
+    for kwargs in ({"origin": WEB_ORIGIN}, {"origin": other["origin"]}, {"origin": "https://evil.test"}, {}):
         with pytest.raises(InvalidStatus) as refused:
-            async with connect(url, additional_headers=cookie, **kwargs):
+            async with ws_connect(control_port, origin, path, additional_headers=cookie, **kwargs):
                 pass
         assert refused.value.response.status_code == 403
 
+    session = await identities.web_session(world["alice"])
+    for headers in (world["bob_key"], {"Cookie": f"wh_session={session.cookie}"}):
+        with pytest.raises(InvalidStatus):
+            async with ws_connect(control_port, origin, path, additional_headers=headers, origin=origin):
+                pass
+    # the cookie of tunnel A does not open tunnel B
     with pytest.raises(InvalidStatus):
-        async with connect(url, additional_headers=world["bob_key"]):
+        async with ws_connect(control_port, other["origin"], path, additional_headers=cookie, origin=other["origin"]):
             pass
+
+
+async def test_open_websocket_closes_when_tunnel_is_deleted(
+    control: httpx.AsyncClient, world: dict[str, Any], upstream_port: int, control_port: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(proxy, "WS_RECHECK_SECONDS", 0.05)
+    tunnel = await make_tunnel(control, world, upstream_port)
+    cookie = {"Cookie": f"wh_tunnel={await tunnel_cookie(control, world, tunnel)}"}
+    async with ws_connect(control_port, tunnel["origin"], "/ws", additional_headers=cookie, origin=tunnel["origin"]) as ws:
+        json.loads(await ws.recv())
+        assert (await control.delete(f"{TUNNELS}/{tunnel['id']}", headers=world["alice_key"])).status_code == 204
+        with pytest.raises(ConnectionClosed):
+            await asyncio.wait_for(ws.recv(), 5)
+        assert ws.close_code == 1008
 
 
 # ── Notebooks ─────────────────────────────────────────────────────────
@@ -333,9 +596,10 @@ async def test_notebook_lifecycle(
 
     job = await jobs_repo.get_job(deps.db, notebook["job_id"])
     assert job is not None and job["gpu_count"] == 0 and job["cwd"] == "/data/proj"
-    token = notebook["url"].split("access_token=", 1)[1]
-    assert len(token) >= 32
-    assert notebook["url"] == f"https://wh.test{TUNNELS}/{notebook['tunnel_id']}/proxy/?access_token={token}"
+    token = notebook["marimo_token"]
+    assert len(token) >= 32 and "url" not in notebook
+    label = notebook["tunnel_id"].replace("-", "")[:12]
+    assert notebook["origin"] == f"https://{label}.{TUNNEL_DOMAIN}"
     expected = (
         f"printf '%s\\n' {shlex.quote(token)} | marimo -q edit --headless --skip-update-check "
         "--host 127.0.0.1 --port 28000 --token --token-password-file - nb.py"

@@ -169,7 +169,8 @@ describe("username policy", () => {
 describe("safeHttpUrl", () => {
   const base = "https://wh.example";
   test("accepts relative and http(s) URLs", () => {
-    expect(safeHttpUrl("/api/v1/tunnels/t/proxy/", base)).toBe("https://wh.example/api/v1/tunnels/t/proxy/");
+    expect(safeHttpUrl("/jobs", base)).toBe("https://wh.example/jobs");
+    expect(safeHttpUrl("https://0123456789ab.t.example/__wh/auth?ticket=a", base)).toBe("https://0123456789ab.t.example/__wh/auth?ticket=a");
     expect(safeHttpUrl("https://wh.example/x?token=a", base)).toBe("https://wh.example/x?token=a");
   });
 

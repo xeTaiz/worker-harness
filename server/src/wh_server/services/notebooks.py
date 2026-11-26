@@ -8,11 +8,12 @@
 * Token: random; the job script pipes it to marimo's stdin
   (``--token-password-file -``) with the ``printf`` builtin, so it never shows
   in a process list. It lives in the owner's job command (others never see
-  commands) and reaches the owner as ``access_token`` in ``url``; marimo swaps it
-  for its own cookie (re-rooted under the tunnel by the proxy).
+  commands) and reaches the owner as ``marimo_token`` in NotebookView; marimo
+  accepts it as ``?access_token=`` (or its login form) and swaps it for its own
+  cookie on the tunnel origin.
 * marimo binds ``127.0.0.1``: the worker's userspace tailscaled delivers Tailnet
-  traffic for the port there. No ``--base-url``: the proxy strips the tunnel
-  prefix and marimo's frontend resolves everything relative to the page URL.
+  traffic for the port there. No ``--base-url``: the tunnel origin serves marimo
+  at ``/``.
 * State follows the job: queued/starting/waiting → ``starting``; running/stopping
   → ``running``; finished/stopped → ``stopped``; failed/lost → ``failed``. A
   terminal notebook's tunnel is closed. DELETE stops the job, closes the tunnel
@@ -40,7 +41,6 @@ from . import tunnels as tunnels_service
 from . import workers as workers_service
 
 NOTEBOOK_PORTS = range(28000, 29000)
-TOKEN_QUERY_PARAM = "access_token"
 JOB_TO_NOTEBOOK_STATE = {
     "waiting_for_worker": "starting",
     "queued": "starting",
@@ -82,15 +82,14 @@ def free_port(used: set[int]) -> int:
 
 def notebook_view(deps: Deps, row: Row) -> dict[str, Any]:
     tunnel_id = row["tunnel_id"]
-    url = None
-    if tunnel_id is not None:
-        url = f"{deps.config.public_url}{tunnels_service.proxy_path(tunnel_id)}/?{TOKEN_QUERY_PARAM}={row['url_token']}"
+    origin = deps.config.tunnel_origin(tunnels_service.label_of(tunnel_id)) if tunnel_id else None
     return {
         "id": row["id"],
         "worker_id": row["worker_id"],
         "job_id": row["job_id"],
         "tunnel_id": tunnel_id,
-        "url": url,
+        "origin": origin,
+        "marimo_token": row["url_token"],
         "state": row["state"],
     }
 

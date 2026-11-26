@@ -1,20 +1,18 @@
-"""Tunnels and their reverse proxy (CONTRACTS §4.7); rules in ``services/proxy.py``."""
+"""Tunnels and their browser tickets (CONTRACTS §4.7). Tunnel content is served only on
+the tunnel's own origin (``routers/tunnel_origin.py``), never under ``/api/v1``."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request, Response, WebSocket
+from fastapi import APIRouter, Depends, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..auth.principal import Principal, require_user
 from ..deps import Deps, get_deps
-from ..services import proxy
 from ..services import tunnels as tunnels_service
 
 router = APIRouter(prefix="/api/v1/tunnels", tags=["tunnels"])
-
-PROXY_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
 
 
 class TunnelCreate(BaseModel):
@@ -48,13 +46,8 @@ async def delete_tunnel(
     return Response(status_code=204)
 
 
-@router.api_route("/{tunnel_id}/proxy", methods=PROXY_METHODS, include_in_schema=False)
-@router.api_route("/{tunnel_id}/proxy/{path:path}", methods=PROXY_METHODS, include_in_schema=False)
-async def proxy_http(tunnel_id: str, request: Request, deps: Deps = Depends(get_deps)) -> Response:
-    return await proxy.proxy_http(deps, request, tunnel_id)
-
-
-@router.websocket("/{tunnel_id}/proxy")
-@router.websocket("/{tunnel_id}/proxy/{path:path}")
-async def proxy_websocket(websocket: WebSocket, tunnel_id: str) -> None:
-    await proxy.proxy_websocket(websocket.app.state.deps, websocket, tunnel_id)
+@router.post("/{tunnel_id}/ticket")
+async def create_ticket(
+    tunnel_id: str, principal: Principal = Depends(require_user), deps: Deps = Depends(get_deps)
+) -> dict[str, Any]:
+    return await tunnels_service.issue_ticket(deps, principal, tunnel_id)

@@ -150,7 +150,7 @@ export function jobOutcome(job) {
   return isTerminal(job) ? stateLabel(job.state) : "—";
 }
 
-/** Accepts only http(s) proxy URLs so a stored value can never become `javascript:`. */
+/** Accepts only http(s) URLs (tunnel tickets) so a server value can never become `javascript:`. */
 export function safeHttpUrl(url, base) {
   try {
     const parsed = new URL(url, base);

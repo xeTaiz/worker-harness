@@ -22,6 +22,7 @@ import type {
   QueuePreview,
   StorageView,
   TunnelCreate,
+  TunnelTicket,
   TunnelView,
   UsageReport,
   WorkerView,
@@ -207,6 +208,9 @@ export class WhApi {
   }
   deleteTunnel(id: string): Promise<void> {
     return this.request("DELETE", `/tunnels/${encodeURIComponent(id)}`);
+  }
+  createTunnelTicket(id: string): Promise<TunnelTicket> {
+    return this.request("POST", `/tunnels/${encodeURIComponent(id)}/ticket`);
   }
 
   createNotebook(body: NotebookCreate): Promise<NotebookView> {

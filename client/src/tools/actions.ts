@@ -37,6 +37,10 @@ const p = {
   memory_mb: { type: "integer", minimum: 1, description: "Memory for the ephemeral worker in MB" },
 } satisfies Record<string, JsonSchemaProperty>;
 
+const TUNNEL_ACCESS =
+  "Each tunnel is served at its own origin (https://<label>.<tunnel domain>/). Agents call <origin>/<path> directly with `Authorization: Bearer <WH API key>`; humans use open_tunnel to get a browser login URL.";
+const NOTEBOOK_ACCESS = `${TUNNEL_ACCESS} marimo additionally asks for its own password, marimo_token (without a header: append ?access_token=<marimo_token> to the URL).`;
+
 type Params = Record<string, unknown>;
 
 /** Validation already ran; these narrow the validated values for TypeScript. */
@@ -123,11 +127,11 @@ export function createToolRegistry(api: WhApi, localHash: string | null): ToolRe
     const leases = await api.listLeases();
     return { text: format.formatLeases(leases), details: leases };
   }));
-  read("list_tunnels", action("Your tunnels.", {}, [], async () => {
+  read("list_tunnels", action(`Your tunnels. ${TUNNEL_ACCESS}`, {}, [], async () => {
     const tunnels = await api.listTunnels();
     return { text: format.formatTunnels(tunnels), details: tunnels };
   }));
-  read("list_notebooks", action("Your marimo notebooks (URLs include their token).", {}, [], async () => {
+  read("list_notebooks", action(`Your marimo notebooks with their origin and marimo_token. ${NOTEBOOK_ACCESS}`, {}, [], async () => {
     const notebooks = await api.listNotebooks();
     return { text: format.formatNotebooks(notebooks), details: notebooks };
   }));
@@ -196,7 +200,7 @@ export function createToolRegistry(api: WhApi, localHash: string | null): ToolRe
     const board = await api.commitQueueMove(need(str(params, "worker_id"), "worker_id"), need(str(params, "preview_id"), "preview_id"));
     return { text: format.formatQueue(board), details: board };
   }));
-  dispatch("add_tunnel", action("Expose an HTTP/WebSocket service port of a worker through the orchestrator proxy.", { worker_id: p.worker_id, remote_port: p.remote_port, name: p.name }, ["worker_id", "remote_port", "name"], async (params) => {
+  dispatch("add_tunnel", action(`Expose an HTTP/WebSocket service port of a worker on its own isolated origin. ${TUNNEL_ACCESS}`, { worker_id: p.worker_id, remote_port: p.remote_port, name: p.name }, ["worker_id", "remote_port", "name"], async (params) => {
     const tunnel = await api.createTunnel({
       worker_id: need(str(params, "worker_id"), "worker_id"),
       remote_port: need(num(params, "remote_port"), "remote_port"),
@@ -209,7 +213,19 @@ export function createToolRegistry(api: WhApi, localHash: string | null): ToolRe
     await api.deleteTunnel(id);
     return { text: `Tunnel ${id} removed.`, details: { id } };
   }));
-  dispatch("start_notebook", action("Start marimo on a worker as a CPU job behind a tunnel; returns the tokenized URL.", { worker_id: p.worker_id, cwd: p.cwd, notebook_path: p.notebook_path }, ["worker_id", "cwd"], async (params) => {
+  dispatch(
+    "open_tunnel",
+    action(
+      "Create a one-time browser login URL (expires in 60 s) for one of your tunnels or notebooks. Give it to a human to open in a browser; do not fetch it yourself.",
+      { tunnel_id: p.tunnel_id },
+      ["tunnel_id"],
+      async (params) => {
+        const ticket = await api.createTunnelTicket(need(str(params, "tunnel_id"), "tunnel_id"));
+        return { text: `Open in a browser within 60 s (one-time): ${ticket.url}`, details: ticket };
+      },
+    ),
+  );
+  dispatch("start_notebook", action(`Start marimo on a worker as a CPU job behind its own tunnel origin. ${NOTEBOOK_ACCESS}`, { worker_id: p.worker_id, cwd: p.cwd, notebook_path: p.notebook_path }, ["worker_id", "cwd"], async (params) => {
     const notebook = await api.createNotebook({
       worker_id: need(str(params, "worker_id"), "worker_id"),
       cwd: need(str(params, "cwd"), "cwd"),

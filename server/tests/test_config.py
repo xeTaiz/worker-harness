@@ -53,3 +53,31 @@ def test_headscale_api_key_file(tmp_path: Path) -> None:
         config.read_headscale_api_key()
     key_file.write_text("  secret\n")
     assert config.read_headscale_api_key() == "secret"
+
+
+def test_tunnel_domain_default_and_origins() -> None:
+    config = Config.from_env(BASE)
+    assert config.tunnel_domain == "t.wh.example"
+    assert config.tunnel_origin("0123456789ab") == "https://0123456789ab.t.wh.example"
+    explicit = Config.from_env({**BASE, "WH_TUNNEL_DOMAIN": "T.Tunnels.Example."})
+    assert explicit.tunnel_domain == "t.tunnels.example"
+    local = Config.from_env({
+        **BASE, "WH_PUBLIC_URL": "http://127.0.0.1:8080", "WH_TUNNEL_DOMAIN": "t.localhost",
+    })
+    assert local.tunnel_origin("0123456789ab") == "http://0123456789ab.t.localhost:8080"
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"WH_PUBLIC_URL": "http://127.0.0.1:8080"},  # no DNS name to derive a default from
+        {"WH_TUNNEL_DOMAIN": "localhost"},
+        {"WH_TUNNEL_DOMAIN": "10.0.0.1"},
+        {"WH_TUNNEL_DOMAIN": "t.example:443"},
+        {"WH_TUNNEL_DOMAIN": "wh.example"},  # would swallow the control host
+        {"WH_TUNNEL_DOMAIN": "example"},
+    ],
+)
+def test_invalid_tunnel_domain_is_rejected(env: dict[str, str]) -> None:
+    with pytest.raises(ConfigError):
+        Config.from_env({**BASE, **env})

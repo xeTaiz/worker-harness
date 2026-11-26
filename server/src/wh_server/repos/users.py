@@ -192,4 +192,7 @@ async def delete_web_session(conn: Conn, session_id: str) -> None:
 
 
 async def delete_user_sessions(conn: Conn, user_id: str) -> None:
+    """End every browser session of the user: web sessions and tunnel cookies/tickets."""
     await conn.execute("DELETE FROM web_sessions WHERE user_id=?", (user_id,))
+    await conn.execute("DELETE FROM tunnel_sessions WHERE user_id=?", (user_id,))
+    await conn.execute("DELETE FROM tunnel_tickets WHERE user_id=?", (user_id,))

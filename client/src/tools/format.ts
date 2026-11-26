@@ -144,7 +144,7 @@ export function formatLeases(leases: LeaseView[]): string {
 }
 
 export function formatTunnel(tunnel: TunnelView): string {
-  return `${tunnel.name} id=${tunnel.id} worker=${tunnel.worker_id} port ${tunnel.remote_port} → ${tunnel.proxy_url} (requires your API key)`;
+  return `${tunnel.name} id=${tunnel.id} worker=${tunnel.worker_id} port ${tunnel.remote_port} → ${tunnel.origin} (agents: send Authorization: Bearer <WH API key>; browsers: open_tunnel)`;
 }
 
 export function formatTunnels(tunnels: TunnelView[]): string {
@@ -152,7 +152,8 @@ export function formatTunnels(tunnels: TunnelView[]): string {
 }
 
 export function formatNotebook(notebook: NotebookView): string {
-  return `notebook id=${notebook.id} ${notebook.state} worker=${notebook.worker_id} job=${notebook.job_id} url=${notebook.url}`;
+  const origin = notebook.origin ?? "none (tunnel gone)";
+  return `notebook id=${notebook.id} ${notebook.state} worker=${notebook.worker_id} job=${notebook.job_id} tunnel=${notebook.tunnel_id ?? "none"} origin=${origin} marimo_token=${notebook.marimo_token}`;
 }
 
 export function formatNotebooks(notebooks: NotebookView[]): string {

@@ -1,6 +1,6 @@
 // Public board and signed-in user pages.
 import { query } from "./lib/api.js";
-import { badge, button, copyBlock, field, form, h, muted, section, table } from "./lib/dom.js";
+import { badge, button, copyBlock, copyText, field, form, h, muted, section, showNotice, table } from "./lib/dom.js";
 import { formatDuration, formatTimestamp, nowSeconds, relativeTime } from "./lib/format.js";
 import {
   boardCards, installTokenView, isStoppable, jobOutcome, jobRuntime, jobTone,
@@ -158,9 +158,26 @@ function workerChoices(workers) {
   return [["", "Choose a worker"], ...workers.map((worker) => [worker.id, `${worker.name} (${worker.status})`])];
 }
 
-function openLink(url, label) {
-  const href = safeHttpUrl(url, location.origin);
-  return href ? h("a", { class: "btn", href, target: "_blank", rel: "noopener noreferrer", text: label }) : muted("link unavailable");
+/**
+ * Each tunnel lives on its own origin; the browser logs in there through a
+ * one-time ticket URL. The tab is opened synchronously inside the click so popup
+ * blockers allow it, then pointed at the ticket once the server answers.
+ */
+function openTunnelButton(api, tunnelId) {
+  return button("Open", async () => {
+    const win = window.open("", "_blank");
+    if (!win) throw new Error("The browser blocked the new tab; allow pop-ups for this site.");
+    win.opener = null;
+    try {
+      const ticket = await api(`/tunnels/${enc(tunnelId)}/ticket`, { method: "POST" });
+      const href = safeHttpUrl(ticket.url, location.origin);
+      if (!href) throw new Error("The server returned an invalid tunnel URL.");
+      win.location.href = href;
+    } catch (error) {
+      win.close();
+      throw error;
+    }
+  });
 }
 
 async function mountServices({ api, view, isCurrent }) {
@@ -172,26 +189,34 @@ async function mountServices({ api, view, isCurrent }) {
     const [tunnelList, notebookList] = await Promise.all([api("/tunnels"), api("/notebooks")]);
     if (!isCurrent()) return;
     const now = nowSeconds();
-    tunnels.replaceChildren(tunnelList.length ? table(["Name", "Worker", "Port", "Created", ""], tunnelList.map((tunnel) => [
-      tunnel.name, names.get(tunnel.worker_id) ?? tunnel.worker_id, String(tunnel.remote_port), relativeTime(tunnel.created_at, now),
-      h("div", { class: "row" }, openLink(tunnel.proxy_url, "Open"), button("Remove", async () => {
+    tunnels.replaceChildren(tunnelList.length ? table(["Name", "Worker", "Port", "Origin", "Created", ""], tunnelList.map((tunnel) => [
+      tunnel.name, names.get(tunnel.worker_id) ?? tunnel.worker_id, String(tunnel.remote_port), h("code", { text: tunnel.origin }),
+      relativeTime(tunnel.created_at, now),
+      h("div", { class: "row" }, openTunnelButton(api, tunnel.id), button("Remove", async () => {
         if (!confirm(`Remove tunnel "${tunnel.name}"?`)) return;
         await api(`/tunnels/${enc(tunnel.id)}`, { method: "DELETE" });
         await refresh();
       }, { kind: "danger" })),
     ])) : muted("No tunnels."));
-    notebooks.replaceChildren(notebookList.length ? table(["Notebook", "Worker", "State", ""], notebookList.map((notebook) => [
+    notebooks.replaceChildren(notebookList.length ? table(["Notebook", "Worker", "State", "Origin", ""], notebookList.map((notebook) => [
       notebook.id.slice(0, 8), names.get(notebook.worker_id) ?? notebook.worker_id, notebook.state,
-      h("div", { class: "row" }, openLink(notebook.url, "Open"), button("Stop", async () => {
-        if (!confirm("Stop this notebook?")) return;
-        await api(`/notebooks/${enc(notebook.id)}`, { method: "DELETE" });
-        await refresh();
-      }, { kind: "danger" })),
+      notebook.origin ? h("code", { text: notebook.origin }) : "tunnel gone",
+      h("div", { class: "row" },
+        notebook.tunnel_id ? openTunnelButton(api, notebook.tunnel_id) : null,
+        button("Copy token", async () => {
+          await copyText(notebook.marimo_token);
+          showNotice("marimo token copied.");
+        }),
+        button("Stop", async () => {
+          if (!confirm("Stop this notebook?")) return;
+          await api(`/notebooks/${enc(notebook.id)}`, { method: "DELETE" });
+          await refresh();
+        }, { kind: "danger" })),
     ])) : muted("No notebooks."));
   };
   view.append(
     section("Tunnels",
-      muted("HTTP/WebSocket proxy to a port on a worker. Only you can open it."),
+      muted("HTTP/WebSocket proxy to a port on a worker, served on its own origin. Only you can open it; agents call the origin with your API key as a Bearer token."),
       form([
         field("Worker", "worker_id", { required: true, choices: workerChoices(workers) }),
         field("Worker port", "remote_port", { type: "number", required: true, min: 1, max: 65535 }),
@@ -203,7 +228,7 @@ async function mountServices({ api, view, isCurrent }) {
       }),
       tunnels),
     section("Marimo notebooks",
-      muted("Runs marimo as a CPU job; the link carries its access token."),
+      muted("Runs marimo as a CPU job behind its own tunnel. marimo asks for its own password: use Copy token."),
       form([
         field("Worker", "worker_id", { required: true, choices: workerChoices(workers) }),
         field("Working directory", "cwd", { required: true }),

@@ -24,7 +24,7 @@ worker/image/build-sif.sh --push   # docker build + apptainer build + apptainer 
 | `compose.yml` | service `wh-orch` |
 | `env.example` | template for `wh.env` |
 | `headscale/policy.base.hujson` | base Headscale policy |
-| `proxy/swag-wh.subdomain.conf` | SWAG site for `worker-harness.d0me.xyz` |
+| `proxy/swag-wh.subdomain.conf` | SWAG sites for `worker-harness.d0me.xyz` (control origin) and `*.t.worker-harness.d0me.xyz` (tunnel origins) |
 
 ## Image layout and environment
 
@@ -145,10 +145,20 @@ WH_HEADSCALE_URL=https://wh-hs.d0me.xyz
 WH_HEADSCALE_USER=wh
 WH_WORKER_IMAGE=oras://docker.io/xetaiz/wh-worker:forreal-sif
 WH_TRUSTED_PROXY_HOPS=1
+WH_TUNNEL_DOMAIN=t.worker-harness.d0me.xyz
 ```
 
 `WH_TRUSTED_PROXY_HOPS=1` is correct when SWAG is the only proxy in front of the
 API. Add one for every additional proxy that appends to `X-Forwarded-For`.
+
+`WH_TUNNEL_DOMAIN` is the parent domain of the tunnel origins: every tunnel is
+served at its own origin `https://<label>.t.worker-harness.d0me.xyz/` (label =
+first 12 hex characters of the tunnel id), never under the control origin
+(CONTRACTS §4.7). A tunnelled app (marimo, Jupyter, a dev server) therefore runs
+in a different browser origin and cannot read or use the control session
+(review finding R4). Unset, the server uses `t.<host of WH_PUBLIC_URL>`, which is
+the same value here. It needs the wildcard DNS record and certificate from
+step 5.
 
 ## 5. Start the orchestrator
 
@@ -166,10 +176,35 @@ tagged `tag:wh-orchestrator`. Workers reach it as
 identity, and you may empty `deploy/secrets/ts_authkey`.
 
 Reverse proxy: copy `deploy/proxy/swag-wh.subdomain.conf` to SWAG's
-`/config/nginx/proxy-confs/worker-harness.subdomain.conf`. Make sure the
-certificate covers `worker-harness.d0me.xyz`, Authelia is configured
+`/config/nginx/proxy-confs/worker-harness.subdomain.conf`. It has two server
+blocks: the control origin `worker-harness.d0me.xyz`, and the tunnel origins
+`*.t.worker-harness.d0me.xyz`, which go to the same `wh-orch:12889` (wh-orch
+dispatches by Host header) with WebSocket upgrade, no buffering, 1 h timeouts
+and no Authelia (wh-orch authenticates tunnel traffic itself with one-time
+tickets, a per-origin cookie, or bearer API keys).
+
+Tunnel origins need, in addition to the usual control-domain setup:
+
+- DNS: a wildcard record `*.t.worker-harness.d0me.xyz` (A/AAAA to the SWAG host,
+  or a CNAME to its name).
+- Certificate: a wildcard for `*.t.worker-harness.d0me.xyz`. Wildcards require
+  the DNS challenge, and `SUBDOMAINS=wildcard` covers only one level
+  (`*.d0me.xyz`), so add the second level explicitly in SWAG's environment:
+
+  ```dotenv
+  VALIDATION=dns
+  DNSPLUGIN=<provider>   # e.g. cloudflare; credentials in /config/dns-conf/<provider>.ini
+  EXTRA_DOMAINS=*.t.worker-harness.d0me.xyz
+  ```
+
+  Recreate the SWAG container after changing its environment and check the
+  log for the new certificate.
+
+Make sure the certificate covers both `worker-harness.d0me.xyz` and
+`*.t.worker-harness.d0me.xyz`, Authelia is configured
 (`authelia-server.conf` / `authelia-location.conf`), and an Authelia access rule
 exists for `worker-harness.d0me.xyz` paths `^/admin/` and `^/api/v1/admin/`.
+Do not put an Authelia rule on `*.t.worker-harness.d0me.xyz`.
 Then restart SWAG:
 
 ```bash
@@ -178,7 +213,9 @@ curl -fsS https://worker-harness.d0me.xyz/api/v1/health
 ```
 
 If the reverse proxy runs directly on the host rather than in Docker, point it
-at `http://127.0.0.1:12889` (published by compose on loopback only).
+at `http://127.0.0.1:12889` (published by compose on loopback only), for the
+control domain and for `*.t.worker-harness.d0me.xyz`, and pass the original
+`Host` header through.
 
 ## 6. Bootstrap the first admin
 
