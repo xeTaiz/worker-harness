@@ -64,11 +64,27 @@ def test_compute_process_is_workload(daemon):
     assert gpu["utilization_percent"] == 87.0
 
 
-def test_unnamed_graphics_process_counts_as_workload(daemon):
-    # Names are hidden for other users' processes; unknown must never look idle.
-    (gpu,) = daemon.parse_nvidia_smi_xml(document(gpu_xml(processes=process(2643, "G", "", "17 MiB"))))
+def test_unnamed_graphics_processes_are_display_only(daemon):
+    # Seen on a real workstation: from the worker's PID namespace nvidia-smi
+    # shows host graphics contexts without names (523 MiB compositor included).
+    processes = (process(2643, "G", "", "523 MiB") + process(2700, "G", "", "139 MiB")
+                 + process(2800, "G", "", "17 MiB"))
+    (gpu,) = daemon.parse_nvidia_smi_xml(document(gpu_xml(used="1060 MiB", processes=processes)))
+    assert gpu["display_only"] is True
+    assert gpu["workload_process_count"] == 0
+    assert gpu["busy"] is False
+
+
+def test_unnamed_compute_process_is_workload(daemon):
+    (gpu,) = daemon.parse_nvidia_smi_xml(document(gpu_xml(used="600 MiB", processes=process(9000, "C", "", "40 MiB"))))
     assert gpu["display_only"] is False
     assert gpu["workload_process_count"] == 1
+
+
+def test_mixed_context_counts_as_compute(daemon):
+    (gpu,) = daemon.parse_nvidia_smi_xml(document(gpu_xml(used="2600 MiB", processes=process(9100, "C+G", "", "2000 MiB"))))
+    assert gpu["workload_process_count"] == 1
+    assert gpu["busy"] is True
 
 
 @pytest.mark.parametrize(

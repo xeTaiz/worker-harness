@@ -35,10 +35,12 @@ STOP_MARKER = "stop-requested"
 MACHINE_ID_PATHS = ("/etc/wh-host-machine-id", "/etc/machine-id")
 NVIDIA_SMI_COMMANDS = ("nvidia-smi", "/usr/bin/nvidia-smi", "/usr/local/nvidia/bin/nvidia-smi")
 
-# Availability thresholds (busy): small or display processes do not occupy a GPU.
+# Availability thresholds (busy): small or graphics-only processes do not occupy a GPU.
 GPU_PROCESS_IGNORE_MB = 512
 GPU_MOSTLY_FREE_FRACTION = 0.90
-DISPLAY_PROCESS_NAMES = frozenset({"xorg", "xwayland", "gnome-shell", "kwin_wayland"})
+# nvidia-smi process types: "G" graphics context only (compositor, browser
+# rendering), "C" compute (CUDA), "C+G" both. Only compute contexts are workload.
+GRAPHICS_ONLY_TYPE = "G"
 UNAVAILABLE_VALUES = frozenset({
     "n/a", "[n/a]", "[not supported]", "not supported", "unknown",
     "insufficient permissions", "[insufficient permissions]", "permission denied",
@@ -120,16 +122,16 @@ def parse_gpu(node: ET.Element) -> dict[str, Any]:
                 raise ValueError("invalid GPU process PID")
             process_type = _required_text(process, "type")
             memory_mb = _memory_mib(process, "used_memory")
-            # An unresolvable name (other users' processes, PID namespaces)
-            # counts as workload: unknown activity never looks idle.
-            executable = Path((process.findtext("process_name") or "").strip()).name.lower()
-            display = process_type == "G" and executable in DISPLAY_PROCESS_NAMES
-            if memory_mb < GPU_PROCESS_IGNORE_MB or executable in DISPLAY_PROCESS_NAMES:
+            # Classify by context type, not by name: from inside the worker's PID
+            # namespace nvidia-smi cannot resolve host process names at all.
+            if process_type == GRAPHICS_ONLY_TYPE:
+                ignored_mb += memory_mb
+                continue
+            workload_count += 1
+            if memory_mb < GPU_PROCESS_IGNORE_MB:
                 ignored_mb += memory_mb
             else:
                 significant = True
-            if not display:
-                workload_count += 1
         mostly_free_limit_mb = max(GPU_PROCESS_IGNORE_MB, round(total_mb * (1.0 - GPU_MOSTLY_FREE_FRACTION)))
         gpu["memory_used_mb"] = used_mb
         gpu["utilization_percent"] = percent
