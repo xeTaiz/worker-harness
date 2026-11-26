@@ -37,7 +37,7 @@ worker/image/build-sif.sh --push   # docker build + apptainer build + apptainer 
 | `WH_TAILSCALE_SOCKET=/var/run/tailscale/tailscaled.sock` | tailscaled socket used by WhoIs and `tailscale ssh` |
 | `WH_HEADSCALE_API_KEY_FILE=/run/secrets/headscale_api_key` | compose secret |
 | `TS_AUTHKEY_FILE=/run/secrets/ts_authkey` | compose secret, orchestrator pre-auth key |
-| `TS_LOGIN_SERVER`, `TS_HOSTNAME`, `TS_TAGS` | Tailnet join (from `wh.env`) |
+| `TS_LOGIN_SERVER`, `TS_HOSTNAME` | Tailnet join (from `wh.env`); the tag comes only from the tagged pre-auth key |
 
 tailscaled runs in kernel (TUN) mode, so the container needs `/dev/net/tun` and
 `NET_ADMIN`. The registration listener has to see real Tailnet peer addresses
@@ -138,7 +138,6 @@ $EDITOR deploy/secrets/headscale_api_key deploy/secrets/ts_authkey deploy/wh.env
 ```dotenv
 TS_LOGIN_SERVER=https://wh-hs.d0me.xyz
 TS_HOSTNAME=wh-orchestrator
-TS_TAGS=tag:wh-orchestrator
 WH_PUBLIC_URL=https://worker-harness.d0me.xyz
 WH_WEB_ORIGIN=https://worker-harness.d0me.xyz
 WH_HEADSCALE_URL=https://wh-hs.d0me.xyz

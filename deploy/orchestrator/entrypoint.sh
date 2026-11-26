@@ -18,7 +18,6 @@ log() { echo "[entrypoint] $*"; }
 TS_LOGIN_SERVER="${TS_LOGIN_SERVER:?TS_LOGIN_SERVER must name the Headscale URL}"
 TS_AUTHKEY_FILE="${TS_AUTHKEY_FILE:-/run/secrets/ts_authkey}"
 TS_HOSTNAME="${TS_HOSTNAME:-wh-orchestrator}"
-TS_TAGS="${TS_TAGS:-tag:wh-orchestrator}"
 TS_UP_TIMEOUT="${TS_UP_TIMEOUT:-30}"
 TS_STATE_DIR="${TS_STATE_DIR:-/var/lib/tailscale}"
 TS_STATE_FILE="$TS_STATE_DIR/tailscaled.state"
@@ -91,10 +90,11 @@ bootstrap_tailnet() {
   fi
   log "Tailnet login uses the pre-auth key: $use_authkey"
 
+  # No --advertise-tags: the tag comes from the tagged pre-auth key. Headscale
+  # >= 0.28 rejects any advertised tags on pre-auth-key registrations.
   local up_args=(
     --login-server="$TS_LOGIN_SERVER"
     --hostname="$TS_HOSTNAME"
-    --advertise-tags="$TS_TAGS"
     --accept-routes=false
   )
   while kill -0 "$TAILSCALED_PID" 2>/dev/null; do
