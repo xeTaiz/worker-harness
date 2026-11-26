@@ -23,7 +23,9 @@ ORCHESTRATOR_TO_WORKER_PORTS = "*"
 REGISTRATION_PORT = 12888
 # Headscale's ErrPolicyNotFound text (hscontrol/types/policy.go).
 POLICY_NOT_FOUND = "acl policy not found"
-SSH_USERS = ["autogroup:nonroot"]
+# Rootless workers run under fakeroot and log in as the image's root, which
+# autogroup:nonroot never matches (CONTRACTS §8, §9).
+SSH_USERS = ["autogroup:nonroot", "root"]
 
 
 def worker_tag_rules(tag: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -40,7 +42,9 @@ def add_worker_tag(policy: dict[str, Any], tag: str, owner: str) -> bool:
     """Add tag owners and rules for ``tag`` to ``policy`` in place; return whether it changed.
 
     Headscale rejects a policy whose rules name a tag missing from ``tagOwners``, so the
-    orchestrator tag the rules reference is owned too.
+    orchestrator tag the rules reference is owned too. An existing harness SSH rule for the
+    tag (orchestrator source, this tag as only destination) that lacks some of
+    ``SSH_USERS`` gets them added instead of a second rule.
     """
     changed = False
     owners = policy.setdefault("tagOwners", {})
@@ -49,12 +53,31 @@ def add_worker_tag(policy: dict[str, Any], tag: str, owner: str) -> bool:
             owners[owned] = [owner]
             changed = True
     acls, ssh = worker_tag_rules(tag)
-    for section, rules in (("acls", acls), ("ssh", ssh)):
-        existing = policy.setdefault(section, [])
-        for rule in rules:
-            if rule not in existing:
-                existing.append(rule)
-                changed = True
+    existing_acls = policy.setdefault("acls", [])
+    for rule in acls:
+        if rule not in existing_acls:
+            existing_acls.append(rule)
+            changed = True
+    existing_ssh = policy.setdefault("ssh", [])
+    for rule in ssh:
+        harness_rule = next(
+            (
+                old
+                for old in existing_ssh
+                if isinstance(old, dict)
+                and all(old.get(key) == rule[key] for key in ("action", "src", "dst"))
+                and isinstance(old.get("users"), list)
+            ),
+            None,
+        )
+        if harness_rule is None:
+            existing_ssh.append(rule)
+            changed = True
+            continue
+        missing = [user for user in rule["users"] if user not in harness_rule["users"]]
+        if missing:
+            harness_rule["users"].extend(missing)
+            changed = True
     return changed
 
 

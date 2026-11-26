@@ -96,6 +96,20 @@ Each new group (`tag:wh-worker-<group>`) and each personal worker
 (`tag:wh-personal-<user>`) gets its rules from the orchestrator's `ensure_tag`.
 The comment block in `policy.base.hujson` describes what it appends.
 
+SSH rules allow `autogroup:nonroot` and `root`: workers on rootless Apptainer
+run under `--fakeroot` and are reached as their in-container `root` (the
+unprivileged host user), which Tailscale SSH never matches by
+`autogroup:nonroot`. To bring an existing policy up to date (for example SSH
+rules without `root`, which make fakeroot workers answer `tailnet policy does
+not permit you to SSH as user`), run:
+
+```bash
+docker compose -f deploy/compose.yml exec wh-orch wh-server sync-policy
+```
+
+It re-runs `ensure_tag` for every group's tag and `tag:wh-ephemeral`; it only
+adds what is missing.
+
 ## 2. Create the two Headscale credentials
 
 ```bash

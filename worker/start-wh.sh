@@ -209,11 +209,13 @@ ssh_uid="$(id -u)"
 # Tailscale SSH switches credentials (setgroups/setgid/setuid) to the SSH
 # user. On a rootless runtime (no setuid starter) the container has no
 # CAP_SETGID, so every session fails with "operation not permitted".
-# --fakeroot gives tailscaled root inside a user namespace; the SSH user's
-# name is then mapped to uid/gid 0 in a generated /etc/passwd and /etc/group.
-# Container uid 0 is mapped to the invoking host uid (and gid 0 to its primary
-# gid), so files jobs write on bind mounts stay owned by the host user. SUID
-# installations need none of this and launch as the host user directly.
+# --fakeroot gives tailscaled root inside a user namespace, and the SSH user
+# is then the image's own root: Tailscale SSH refuses any uid-0 account for
+# autogroup:nonroot, so the host user's name cannot be mapped to uid 0, and
+# the worker tag's SSH rule also allows "root" (CONTRACTS §8). Container uid 0
+# is mapped to the invoking host uid (and gid 0 to its primary gid), so files
+# jobs write on bind mounts stay owned by the host user. SUID installations
+# need none of this and launch as the host user directly.
 #   WH_FAKEROOT=1|0 forces the choice; otherwise --fakeroot is used when the
 #   runtime is rootless and the user has subordinate UID and GID ranges.
 #   WH_SUBUID_FILE/WH_SUBGID_FILE default to /etc/subuid and /etc/subgid.
@@ -270,35 +272,15 @@ case "${WH_FAKEROOT:-}" in
   *) die "WH_FAKEROOT must be 1 or 0" ;;
 esac
 
+# The account Tailscale SSH logs in as, and its home in lease mode. Under
+# fakeroot that is root, whose home is /root (--fakeroot mounts the host home
+# there outside lease mode).
 if (( fakeroot )); then
-  # Lease mode binds the home explicitly; otherwise --fakeroot mounts the host
-  # home at /root.
-  if [ -n "$lease_settings" ]; then ssh_home="/home/$ssh_user"; else ssh_home=/root; fi
-  mkdir -p "$wh_dir/etc"
-  image_passwd="$("$runtime" exec --cleanenv "$image" cat /etc/passwd)" \
-    || die "cannot read /etc/passwd from $image"
-  image_group="$("$runtime" exec --cleanenv "$image" cat /etc/group)" \
-    || die "cannot read /etc/group from $image"
-  python3 - "$wh_dir/etc" "$ssh_user" "$ssh_home" "$image_passwd" "$image_group" <<'PY' \
-    || die "cannot generate passwd/group for fakeroot"
-import os
-import sys
-from pathlib import Path
-
-out, user, home, passwd, group = sys.argv[1:]
-
-def entries(text, extra):
-    lines = [line for line in text.splitlines() if line and line.split(":", 1)[0] != user]
-    return "\n".join(lines + [extra]) + "\n"
-
-for name, text, extra in (
-    ("passwd", passwd, f"{user}:x:0:0:Worker Harness User:{home}:/bin/bash"),
-    ("group", group, f"{user}:x:0:"),
-):
-    path = Path(out) / name
-    path.write_text(entries(text, extra))
-    os.chmod(path, 0o644)
-PY
+  container_user=root
+  container_home=/root
+else
+  container_user="$ssh_user"
+  container_home="/home/$ssh_user"
 fi
 
 # Env file instead of --env: values (GPU lists) may contain commas, which
@@ -312,7 +294,7 @@ env_file="$wh_dir/container.env"
   printf 'WH_REGISTRATION_URL=%q\n' "${cfg[REGISTRATION_URL]}"
   printf 'WH_LOGIN_SERVER=%q\n' "${cfg[LOGIN_SERVER]}"
   printf 'TS_AUTHKEY_FILE=%q\n' /etc/wh/authkey
-  printf 'SSH_USER=%q\nUSER=%q\nLOGNAME=%q\n' "$ssh_user" "$ssh_user" "$ssh_user"
+  printf 'SSH_USER=%q\nUSER=%q\nLOGNAME=%q\n' "$container_user" "$container_user" "$container_user"
   if [ -n "$lease_settings" ]; then
     printf 'WH_LEASE_ID=%q\n' "${cfg[LEASE_ID]}"
     printf 'WH_LEASE_TOKEN_FILE=%q\n' /etc/wh/lease.token
@@ -331,13 +313,11 @@ if [ -r /etc/machine-id ]; then
   args+=(--bind /etc/machine-id:/etc/wh-host-machine-id:ro)
 fi
 if (( fakeroot )); then
-  args=(--fakeroot "${args[@]}"
-    --bind "$wh_dir/etc/passwd:/etc/passwd:ro"
-    --bind "$wh_dir/etc/group:/etc/group:ro")
+  args=(--fakeroot "${args[@]}")
 fi
 if [ -n "$lease_settings" ]; then
   # Do not inherit the submit directory, host home or site-wide binds.
-  args+=(--contain --no-mount=cwd,hostfs,bind-paths --home "$wh_dir/home:/home/$ssh_user"
+  args+=(--contain --no-mount=cwd,hostfs,bind-paths --home "$wh_dir/home:$container_home"
     --bind "${cfg[LEASE_TOKEN_FILE]}:/etc/wh/lease.token:ro")
 fi
 [ "${cfg[NV]}" = 1 ] && args+=(--nv)

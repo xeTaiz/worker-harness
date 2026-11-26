@@ -306,11 +306,15 @@ writer and readers that saw the exact payload. Probes are left in place.
 | `tag:wh-ephemeral` | lease workers (ephemeral pre-auth keys) |
 
 ACL rules per worker tag: orchestrator → worker `*` (all ports: SSH plus the
-tunnel/notebook proxy targets) and Tailscale SSH as `autogroup:nonroot` (the
-installing user); worker → orchestrator `:12888`. `HeadscaleClient.ensure_tag`
-adds exactly these rules for a new tag, plus `tagOwners` entries for the tag and
-`tag:wh-orchestrator` when missing (Headscale 0.28 rejects a policy whose rules
-name a tag without an owner).
+tunnel/notebook proxy targets) and Tailscale SSH as `["autogroup:nonroot", "root"]`
+(the installing user, or `root` for a fakeroot worker, §9: Tailscale SSH maps
+`autogroup:nonroot` to any account except uid 0); worker → orchestrator `:12888`.
+`HeadscaleClient.ensure_tag` adds exactly these rules for a new tag, plus
+`tagOwners` entries for the tag and `tag:wh-orchestrator` when missing (Headscale
+0.28 rejects a policy whose rules name a tag without an owner), and adds missing
+users to an existing orchestrator → tag SSH rule; it never removes anything and
+writes nothing when the policy is up to date. `wh-server sync-policy` runs
+`ensure_tag` for every group's `tailnet_tag` and `tag:wh-ephemeral`.
 
 ## 9. Worker launcher and image
 
@@ -333,10 +337,12 @@ name a tag without an owner).
   `allow setuid = no`; not when invoked as root) and the user (name or uid) has
   ranges in `/etc/subuid` and `/etc/subgid`; `WH_FAKEROOT=0` disables it, SUID
   installations and an unreadable `buildcfg` launch without it. Under fakeroot
-  it binds read-only `/etc/passwd` and `/etc/group` generated from the image's
-  own files (`exec --cleanenv <sif> cat`) into `<WH_DIR>/etc`, mapping the SSH
-  user name to uid/gid 0; container root maps to the host user, so files jobs
-  write on bind mounts are owned by the host user. The chosen mode is logged.
+  the SSH user is the image's `root` (`SSH_USER`/`USER`/`LOGNAME=root`, so the
+  daemon reports `ssh_user: root`; home `/root`, which `--fakeroot` maps to the
+  host home and lease mode binds to the private home); container root maps to
+  the host user, so files jobs write on bind mounts are owned by the host user.
+  Without fakeroot the SSH user is the invoking host user. The chosen mode is
+  logged.
 - Persistent install: systemd user unit `wh-worker.service`. Ephemeral local
   install: `systemd-run --user --unit wh-ephemeral-<lease> --property=RuntimeMaxSec=<walltime>`.
 - Slurm: `worker/slurm/wh-allocation.sh` runs `start-wh.sh --lease` inside the

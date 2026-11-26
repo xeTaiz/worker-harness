@@ -11,16 +11,18 @@
 // How the server extends this policy:
 //   Creating a group calls HeadscaleClient.ensure_tag("tag:wh-worker-<group>"),
 //   and creating a user's personal worker installer ensures
-//   "tag:wh-personal-<username>". ensure_tag reads the current policy, and when
-//   the tag is missing it
+//   "tag:wh-personal-<username>". ensure_tag reads the current policy and, for
+//   anything missing,
 //     1. adds   "tag:<x>": ["wh@"]            to tagOwners,
 //     2. appends the two ACL rules below with the new tag in place of
 //        tag:wh-worker-shared (orchestrator -> worker, worker -> orchestrator:12888),
-//     3. appends the SSH rule below with the new tag as dst,
+//     3. appends the SSH rule below with the new tag as dst, or adds the
+//        missing users to an existing orchestrator -> tag SSH rule,
 //   and saves the policy back as plain JSON (these comments are dropped on the
-//   first save). Existing entries are never edited or removed, so hand-made
-//   additions survive, and a repeated ensure_tag for a tag already in
-//   tagOwners changes nothing (e.g. tag:wh-worker-shared at bootstrap).
+//   first save). Nothing is removed, so hand-made additions survive, and a
+//   repeated ensure_tag for an up-to-date tag changes nothing (e.g.
+//   tag:wh-worker-shared at bootstrap). `wh-server sync-policy` runs ensure_tag
+//   for every group's tag and tag:wh-ephemeral.
 //
 // Ports (CONTRACTS §8): orchestrator -> worker tags on all ports, because the
 // control API reverse-proxies tunnels and Marimo notebooks (CONTRACTS §4.7) to
@@ -43,19 +45,22 @@
     {"action": "accept", "src": ["tag:wh-ephemeral"], "dst": ["tag:wh-orchestrator:12888"]},
   ],
 
-  // Tailscale SSH: the orchestrator logs in as the worker's (non-root) SSH user.
+  // Tailscale SSH: the orchestrator logs in as the worker's SSH user: the
+  // installing (non-root) user, or "root" on rootless Apptainer, where the
+  // worker runs under --fakeroot and its root is the unprivileged host user
+  // (Tailscale SSH never matches a uid-0 account by autogroup:nonroot).
   "ssh": [
     {
       "action": "accept",
       "src": ["tag:wh-orchestrator"],
       "dst": ["tag:wh-worker-shared"],
-      "users": ["autogroup:nonroot"],
+      "users": ["autogroup:nonroot", "root"],
     },
     {
       "action": "accept",
       "src": ["tag:wh-orchestrator"],
       "dst": ["tag:wh-ephemeral"],
-      "users": ["autogroup:nonroot"],
+      "users": ["autogroup:nonroot", "root"],
     },
   ],
 }

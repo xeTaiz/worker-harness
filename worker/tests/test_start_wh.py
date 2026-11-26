@@ -109,6 +109,9 @@ def test_persistent_instance_uses_pid_namespace_and_core_binds(world):
     assert not any("TAGS" in key for key in container_env)
     assert container_env["TS_AUTHKEY_FILE"] == "/etc/wh/authkey"
     assert "WH_LEASE_ID" not in container_env
+    # Without fakeroot the SSH user is the invoking host user.
+    user = pwd.getpwuid(os.getuid()).pw_name
+    assert [container_env[key] for key in ("SSH_USER", "USER", "LOGNAME")] == [user] * 3
 
 
 def test_exit_zero_only_when_orchestrator_requested_stop(world):
@@ -208,6 +211,9 @@ def test_lease_mode_isolates_state_and_passes_lease_identity(world):
     (argv,) = runtime_calls(world, "start")
     assert argv[-1] == "wh-ephemeral-l42"
     assert "--contain" in argv and "--nv" not in argv
+    user = pwd.getpwuid(os.getuid()).pw_name
+    assert argv[argv.index("--home") + 1] == f"{run_dir / 'runtime' / 'home'}:/home/{user}"
+    assert env_file(argv)["SSH_USER"] == user
     binds = bind_args(argv)
     assert binds[0] == f"{run_dir / 'runtime'}:/var/lib/wh"
     assert f"{run_dir / 'authkey'}:/etc/wh/authkey:ro" in binds
@@ -345,7 +351,7 @@ def test_auto_mode_skips_fakeroot(world, host):
     assert not started_with_fakeroot(world, result)
     assert "fakeroot: off" in result.stderr
     (argv,) = runtime_calls(world, "start")
-    assert not any(bind.endswith(":/etc/passwd:ro") for bind in bind_args(argv))
+    assert env_file(argv)["SSH_USER"] == pwd.getpwuid(os.getuid()).pw_name
 
 
 def test_suid_build_without_setuid_starter_is_rootless(world):
@@ -384,40 +390,37 @@ def test_invalid_wh_fakeroot_is_rejected(world):
     assert runtime_calls(world, "start") == []
 
 
-def test_fakeroot_maps_ssh_user_to_root(world):
-    user = pwd.getpwuid(os.getuid()).pw_name
+def test_fakeroot_logs_in_as_image_root(world):
     result = run_start(world, WH_FAKEROOT="1")
     assert result.returncode == 1, result.stderr
     (argv,) = runtime_calls(world, "start")
     wh_dir = Path(world["env"]["HOME"]) / f".local/share/wh-worker/state/{HOST}"
-    binds = bind_args(argv)
-    assert binds[0] == f"{wh_dir}:/var/lib/wh"
-    assert f"{wh_dir}/etc/passwd:/etc/passwd:ro" in binds
-    assert f"{wh_dir}/etc/group:/etc/group:ro" in binds
-    reads = [call[1:] for call in read_calls(world["tmp"] / "calls.jsonl") if call[1] == "exec"]
-    assert reads == [["exec", "--cleanenv", str(world["image"]), "cat", f]
-                     for f in ("/etc/passwd", "/etc/group")]
-    passwd = (wh_dir / "etc/passwd").read_text().splitlines()
-    assert "root:x:0:0:root:/root:/bin/bash" in passwd
-    assert f"{user}:x:0:0:Worker Harness User:/root:/bin/bash" in passwd
-    assert [line for line in passwd if line.startswith(f"{user}:")] == [passwd[-1]]
-    group = (wh_dir / "etc/group").read_text().splitlines()
-    assert group[-1] == f"{user}:x:0:" and "root:x:0:" in group
-    assert env_file(argv)["SSH_USER"] == user
+    # Tailscale SSH rejects uid-0 accounts under autogroup:nonroot, so the SSH user
+    # is the image's root (allowed explicitly by the tag's SSH rule), not a mapped
+    # host user name; no passwd/group is generated or bound.
+    assert bind_args(argv) == [
+        f"{wh_dir}:/var/lib/wh",
+        f"{world['config'] / 'authkey'}:/etc/wh/authkey:ro",
+        "/etc/machine-id:/etc/wh-host-machine-id:ro",
+    ]
+    assert not (wh_dir / "etc").exists()
+    assert [call for call in read_calls(world["tmp"] / "calls.jsonl") if call[1] == "exec"] == []
+    container_env = env_file(argv)
+    assert [container_env[key] for key in ("SSH_USER", "USER", "LOGNAME")] == ["root"] * 3
 
 
 def test_lease_mode_with_fakeroot(world):
-    user = pwd.getpwuid(os.getuid()).pw_name
     settings = make_lease(world)
     runtime_dir = settings.parent / "runtime"
     result = run_start(world, "--lease", str(settings), **fakeroot_host(world))
     assert result.returncode == 1, result.stderr
     (argv,) = runtime_calls(world, "start")
     assert "--fakeroot" in argv and "--contain" in argv
-    assert argv[argv.index("--home") + 1] == f"{runtime_dir / 'home'}:/home/{user}"
+    assert argv[argv.index("--home") + 1] == f"{runtime_dir / 'home'}:/root"
     binds = bind_args(argv)
     assert binds[0] == f"{runtime_dir}:/var/lib/wh"
-    assert f"{runtime_dir}/etc/passwd:/etc/passwd:ro" in binds
+    assert not any(":/etc/passwd" in bind or ":/etc/group" in bind for bind in binds)
     assert f"{settings.parent / 'lease.token'}:/etc/wh/lease.token:ro" in binds
-    assert f"{user}:x:0:0:Worker Harness User:/home/{user}:/bin/bash" in (runtime_dir / "etc/passwd").read_text()
-    assert env_file(argv)["WH_LEASE_ID"] == "L42"
+    container_env = env_file(argv)
+    assert container_env["SSH_USER"] == "root"
+    assert container_env["WH_LEASE_ID"] == "L42"

@@ -8,7 +8,6 @@
 #   FAKE_SUID_INSTALL=0|1  `buildcfg` reports this SUID build (unset: buildcfg fails)
 #   FAKE_LIBEXEC           LIBEXECDIR reported by `buildcfg`
 #   FAKE_CONF              APPTAINER_CONF_FILE reported by `buildcfg`
-# `exec ... cat /etc/passwd|/etc/group` prints a minimal image file.
 set -euo pipefail
 python3 -c 'import json, os, sys; open(os.environ["FAKE_LOG"], "a").write(json.dumps([os.path.basename(sys.argv[1])] + sys.argv[2:]) + "\n")' "$0" "$@"
 if [ "${1:-}" = inspect ]; then
@@ -19,13 +18,6 @@ if [ "${1:-}" = buildcfg ]; then
   [ -n "${FAKE_SUID_INSTALL:-}" ] || exit 1
   printf 'PACKAGE_NAME=apptainer\nLIBEXECDIR=%s\nAPPTAINER_CONF_FILE=%s\nAPPTAINER_SUID_INSTALL=%s\n' \
     "${FAKE_LIBEXEC:-/nonexistent}" "${FAKE_CONF:-/nonexistent/apptainer.conf}" "$FAKE_SUID_INSTALL"
-  exit 0
-fi
-if [ "${1:-}" = exec ]; then
-  case "${!#}" in
-    /etc/passwd) printf 'root:x:0:0:root:/root:/bin/bash\nnobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\ntester:x:1000:1000::/home/tester:/bin/sh\n' ;;
-    /etc/group) printf 'root:x:0:\nnogroup:x:65534:\n' ;;
-  esac
   exit 0
 fi
 state="${FAKE_STATE:?}"

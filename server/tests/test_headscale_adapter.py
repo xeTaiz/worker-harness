@@ -83,7 +83,7 @@ async def test_ensure_tag_adds_owner_acls_and_ssh_rules(
             "action": "accept",
             "src": ["tag:wh-orchestrator"],
             "dst": ["tag:wh-worker-gpu"],
-            "users": ["autogroup:nonroot"],
+            "users": ["autogroup:nonroot", "root"],
         }
     ]
 
@@ -108,6 +108,50 @@ async def test_ensure_tag_completes_partially_present_rules(server: FakeHeadscal
     policy = json.loads(server.policy)
     assert policy["tagOwners"]["tag:wh-personal-bob"] == ["admin@"]  # existing entry untouched
     assert len(policy["acls"]) == 2 and len(policy["ssh"]) == 1
+    await http.aclose()
+
+
+async def test_ensure_tag_adds_root_to_existing_ssh_rule_once(server: FakeHeadscale) -> None:
+    tag = "tag:wh-personal-dome"
+    other = {"action": "accept", "src": ["autogroup:member"], "dst": [tag], "users": ["dome"]}
+    server.policy = json.dumps(
+        {
+            "tagOwners": {"tag:wh-orchestrator": ["wh@"], tag: ["wh@"]},
+            "acls": [
+                {"action": "accept", "src": ["tag:wh-orchestrator"], "dst": [f"{tag}:*"]},
+                {"action": "accept", "src": [tag], "dst": ["tag:wh-orchestrator:12888"]},
+            ],
+            "ssh": [
+                other,
+                {
+                    "action": "accept",
+                    "src": ["tag:wh-orchestrator"],
+                    "dst": [tag],
+                    "users": ["autogroup:nonroot"],
+                },
+            ],
+        }
+    )
+    http = httpx.AsyncClient(
+        base_url=BASE, headers={"Authorization": "Bearer hs-api-key"},
+        transport=httpx.MockTransport(server.handler),
+    )
+    client = HeadscaleHttpClient(http, user="wh")
+    await client.ensure_tag(tag)
+    policy = json.loads(server.policy)
+    assert policy["ssh"] == [
+        other,
+        {
+            "action": "accept",
+            "src": ["tag:wh-orchestrator"],
+            "dst": [tag],
+            "users": ["autogroup:nonroot", "root"],
+        },
+    ]
+    upgraded = server.policy
+    await client.ensure_tag(tag)
+    assert server.policy == upgraded
+    assert len(server.puts()) == 1
     await http.aclose()
 
 

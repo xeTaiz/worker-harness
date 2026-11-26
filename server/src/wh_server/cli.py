@@ -1,4 +1,4 @@
-"""``wh-server serve`` and ``wh-server bootstrap-admin --username NAME``."""
+"""``wh-server serve``, ``wh-server bootstrap-admin --username NAME`` and ``wh-server sync-policy``."""
 
 from __future__ import annotations
 
@@ -20,7 +20,10 @@ from .clock import system_clock
 from .config import Config, ConfigError, db_path_from_env
 from .database import Database, Row
 from .deps import Deps
+from .errors import HeadscaleError
+from .repos import groups as groups_repo
 from .services import identity
+from .tailnet_tags import EPHEMERAL_TAG
 
 
 async def serve(config: Config) -> None:
@@ -86,22 +89,50 @@ async def bootstrap_admin(db_path: str, username: str, password: str) -> Row:
         await db.close()
 
 
+async def sync_policy(config: Config) -> list[str]:
+    """Re-run ``ensure_tag`` for every group's tag and the ephemeral tag; return the tags."""
+    db = await Database.open(config.db_path)
+    headscale = HeadscaleHttpClient.create(
+        config.headscale_admin_url, config.read_headscale_api_key(), user=config.headscale_user
+    )
+    try:
+        tags = [group["tailnet_tag"] for group in await groups_repo.list_groups(db)]
+        tags = list(dict.fromkeys([*tags, EPHEMERAL_TAG]))
+        for tag in tags:
+            await headscale.ensure_tag(tag)
+        return tags
+    finally:
+        await headscale.aclose()
+        await db.close()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="wh-server")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("serve", help="run the control API and registration listeners")
+    commands.add_parser(
+        "sync-policy", help="bring the Headscale policy rules of every worker tag up to date"
+    )
     bootstrap = commands.add_parser("bootstrap-admin", help="create the first administrator")
     bootstrap.add_argument("--username", required=True)
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
-    if args.command == "serve":
+    if args.command in ("serve", "sync-policy"):
         try:
             config = Config.from_env()
         except ConfigError as exc:
             print(f"wh-server: {exc}", file=sys.stderr)
             return 2
-        asyncio.run(serve(config))
+        if args.command == "serve":
+            asyncio.run(serve(config))
+            return 0
+        try:
+            tags = asyncio.run(sync_policy(config))
+        except (ConfigError, HeadscaleError) as exc:
+            print(f"wh-server: {exc}", file=sys.stderr)
+            return 1
+        print(f"Headscale policy up to date for {', '.join(tags)}")
         return 0
 
     try:
