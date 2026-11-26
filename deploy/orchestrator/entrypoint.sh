@@ -92,10 +92,14 @@ bootstrap_tailnet() {
 
   # No --advertise-tags: the tag comes from the tagged pre-auth key. Headscale
   # >= 0.28 rejects any advertised tags on pre-auth-key registrations.
+  # --accept-dns=false keeps Docker's resolver: the orchestrator needs Docker
+  # service names (wh-headscale) and never resolves MagicDNS names itself
+  # (`tailscale ssh` resolves through tailscaled; proxies dial Tailnet IPs).
   local up_args=(
     --login-server="$TS_LOGIN_SERVER"
     --hostname="$TS_HOSTNAME"
     --accept-routes=false
+    --accept-dns=false
   )
   while kill -0 "$TAILSCALED_PID" 2>/dev/null; do
     local args=("${up_args[@]}")

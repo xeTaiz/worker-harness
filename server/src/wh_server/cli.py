@@ -26,7 +26,7 @@ from .services import identity
 async def serve(config: Config) -> None:
     db = await Database.open(config.db_path)
     headscale = HeadscaleHttpClient.create(
-        config.headscale_url, config.read_headscale_api_key(), user=config.headscale_user
+        config.headscale_admin_url, config.read_headscale_api_key(), user=config.headscale_user
     )
     deps = Deps(
         db=db,

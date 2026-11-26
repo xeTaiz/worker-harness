@@ -88,7 +88,7 @@ class HeadscaleHttpClient:
         try:
             response = await self._client.request(method, path, **kwargs)
         except httpx.HTTPError as exc:
-            raise HeadscaleError(f"{method} {path}: {exc}") from exc
+            raise HeadscaleError(f"{method} {path}: {type(exc).__name__}: {exc}".rstrip(": ")) from exc
         if response.status_code >= 400:
             raise HeadscaleError(f"{method} {path}: HTTP {response.status_code}: {response.text[:500]}")
         if not response.content:

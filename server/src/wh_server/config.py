@@ -40,6 +40,14 @@ class Config:
     # ``WH_REGISTRATION_URL``: base URL workers POST ``<base>/register`` to over the
     # Tailnet (CONTRACTS §4.3 ``orchestrator_registration_url``).
     registration_url: str = "http://wh-orchestrator:12888"
+    # ``WH_HEADSCALE_API_URL``: where the orchestrator reaches the Headscale admin
+    # API (e.g. ``http://wh-headscale:8080`` on a shared Docker network). Empty:
+    # ``headscale_url``, which stays the login server handed to workers.
+    headscale_api_url: str = ""
+
+    @property
+    def headscale_admin_url(self) -> str:
+        return self.headscale_api_url or self.headscale_url
 
     @property
     def web_origin_is_loopback(self) -> bool:
@@ -91,6 +99,9 @@ class Config:
                 or f"http://wh-orchestrator:{registration_port}",
                 "WH_REGISTRATION_URL",
             ),
+            headscale_api_url=_base_url(api_url, "WH_HEADSCALE_API_URL")
+            if (api_url := env.get("WH_HEADSCALE_API_URL", "").strip())
+            else "",
         )
 
 
