@@ -204,6 +204,102 @@ fi
 mkdir -p "$wh_dir/home"
 rm -f "$wh_dir/stop-requested"
 ssh_user="$(id -un)"
+ssh_uid="$(id -u)"
+
+# Tailscale SSH switches credentials (setgroups/setgid/setuid) to the SSH
+# user. On a rootless runtime (no setuid starter) the container has no
+# CAP_SETGID, so every session fails with "operation not permitted".
+# --fakeroot gives tailscaled root inside a user namespace; the SSH user's
+# name is then mapped to uid/gid 0 in a generated /etc/passwd and /etc/group.
+# Container uid 0 is mapped to the invoking host uid (and gid 0 to its primary
+# gid), so files jobs write on bind mounts stay owned by the host user. SUID
+# installations need none of this and launch as the host user directly.
+#   WH_FAKEROOT=1|0 forces the choice; otherwise --fakeroot is used when the
+#   runtime is rootless and the user has subordinate UID and GID ranges.
+#   WH_SUBUID_FILE/WH_SUBGID_FILE default to /etc/subuid and /etc/subgid.
+
+# Prints "root", "suid", "rootless" or "unknown".
+runtime_privilege() {
+  local buildcfg suid_install libexec conf dir
+  [ "$ssh_uid" -ne 0 ] || { echo root; return; }
+  buildcfg="$("$runtime" buildcfg 2>/dev/null)" || { echo unknown; return; }
+  suid_install="$(sed -n 's/^[A-Z]*_SUID_INSTALL=//p' <<<"$buildcfg" | head -n1)"
+  libexec="$(sed -n 's/^LIBEXECDIR=//p' <<<"$buildcfg" | head -n1)"
+  conf="$(sed -n 's/^[A-Z]*_CONF_FILE=//p' <<<"$buildcfg" | head -n1)"
+  case "$suid_install" in
+    0) ;;
+    1)
+      for dir in apptainer singularity; do
+        if [ -u "$libexec/$dir/bin/starter-suid" ]; then
+          # An administrator can disable the setuid starter at run time.
+          if [ -n "$conf" ] && [ -r "$conf" ] \
+            && grep -Eiq '^[[:space:]]*allow setuid[[:space:]]*=[[:space:]]*no' "$conf"; then
+            echo rootless; return
+          fi
+          echo suid; return
+        fi
+      done
+      ;;
+    *) echo unknown; return ;;
+  esac
+  echo rootless
+}
+
+# True when the user (by name or uid) has a non-empty range in the file.
+has_subordinate_range() {
+  [ -r "$1" ] && awk -F: -v name="$ssh_user" -v uid="$ssh_uid" \
+    '($1 == name || $1 == uid) && $3 > 0 { found = 1 } END { exit !found }' "$1"
+}
+
+fakeroot=0
+case "${WH_FAKEROOT:-}" in
+  1|true|yes|on) fakeroot=1; log "fakeroot: on (WH_FAKEROOT=$WH_FAKEROOT)" ;;
+  0|false|no|off) log "fakeroot: off (WH_FAKEROOT=$WH_FAKEROOT)" ;;
+  "")
+    privilege="$(runtime_privilege)"
+    if [ "$privilege" != rootless ]; then
+      log "fakeroot: off ($runtime runtime is $privilege)"
+    elif has_subordinate_range "${WH_SUBUID_FILE:-/etc/subuid}" \
+      && has_subordinate_range "${WH_SUBGID_FILE:-/etc/subgid}"; then
+      fakeroot=1
+      log "fakeroot: on ($runtime runtime is rootless; $ssh_user has subordinate UID/GID ranges)"
+    else
+      log "fakeroot: off ($runtime runtime is rootless but $ssh_user has no subordinate UID/GID ranges; Tailscale SSH may fail, set WH_FAKEROOT=1 to force)"
+    fi
+    ;;
+  *) die "WH_FAKEROOT must be 1 or 0" ;;
+esac
+
+if (( fakeroot )); then
+  # Lease mode binds the home explicitly; otherwise --fakeroot mounts the host
+  # home at /root.
+  if [ -n "$lease_settings" ]; then ssh_home="/home/$ssh_user"; else ssh_home=/root; fi
+  mkdir -p "$wh_dir/etc"
+  image_passwd="$("$runtime" exec --cleanenv "$image" cat /etc/passwd)" \
+    || die "cannot read /etc/passwd from $image"
+  image_group="$("$runtime" exec --cleanenv "$image" cat /etc/group)" \
+    || die "cannot read /etc/group from $image"
+  python3 - "$wh_dir/etc" "$ssh_user" "$ssh_home" "$image_passwd" "$image_group" <<'PY' \
+    || die "cannot generate passwd/group for fakeroot"
+import os
+import sys
+from pathlib import Path
+
+out, user, home, passwd, group = sys.argv[1:]
+
+def entries(text, extra):
+    lines = [line for line in text.splitlines() if line and line.split(":", 1)[0] != user]
+    return "\n".join(lines + [extra]) + "\n"
+
+for name, text, extra in (
+    ("passwd", passwd, f"{user}:x:0:0:Worker Harness User:{home}:/bin/bash"),
+    ("group", group, f"{user}:x:0:"),
+):
+    path = Path(out) / name
+    path.write_text(entries(text, extra))
+    os.chmod(path, 0o644)
+PY
+fi
 
 # Env file instead of --env: values (GPU lists) may contain commas, which
 # --env would split.
@@ -233,6 +329,11 @@ args=(--cleanenv --env-file "$env_file"
   --bind "${cfg[AUTHKEY_FILE]}:/etc/wh/authkey:ro")
 if [ -r /etc/machine-id ]; then
   args+=(--bind /etc/machine-id:/etc/wh-host-machine-id:ro)
+fi
+if (( fakeroot )); then
+  args=(--fakeroot "${args[@]}"
+    --bind "$wh_dir/etc/passwd:/etc/passwd:ro"
+    --bind "$wh_dir/etc/group:/etc/group:ro")
 fi
 if [ -n "$lease_settings" ]; then
   # Do not inherit the submit directory, host home or site-wide binds.

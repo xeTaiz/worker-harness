@@ -325,6 +325,18 @@ name a tag without an owner).
   `instance start` (PID namespace is implied; never pass `--no-init`) so stopping
   it ends every process; unique instance names allow parallel instances; binds
   storage host paths to `/data/<name>` from `~/.config/wh-worker/storages.json`.
+- Fakeroot: Tailscale SSH needs CAP_SETGID to switch to the SSH user, which a
+  rootless runtime lacks. `start-wh.sh` adds `--fakeroot` when
+  `WH_FAKEROOT=1`, or, with `WH_FAKEROOT` unset, when the runtime is rootless
+  (`<runtime> buildcfg` reports `*_SUID_INSTALL=0`, or `=1` without a setuid
+  `LIBEXECDIR/{apptainer,singularity}/bin/starter-suid`, or the config file has
+  `allow setuid = no`; not when invoked as root) and the user (name or uid) has
+  ranges in `/etc/subuid` and `/etc/subgid`; `WH_FAKEROOT=0` disables it, SUID
+  installations and an unreadable `buildcfg` launch without it. Under fakeroot
+  it binds read-only `/etc/passwd` and `/etc/group` generated from the image's
+  own files (`exec --cleanenv <sif> cat`) into `<WH_DIR>/etc`, mapping the SSH
+  user name to uid/gid 0; container root maps to the host user, so files jobs
+  write on bind mounts are owned by the host user. The chosen mode is logged.
 - Persistent install: systemd user unit `wh-worker.service`. Ephemeral local
   install: `systemd-run --user --unit wh-ephemeral-<lease> --property=RuntimeMaxSec=<walltime>`.
 - Slurm: `worker/slurm/wh-allocation.sh` runs `start-wh.sh --lease` inside the

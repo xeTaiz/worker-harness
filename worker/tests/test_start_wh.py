@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import pwd
 import shutil
 import subprocess
 from pathlib import Path
@@ -298,3 +300,124 @@ def test_signal_stops_instance(world):
         process.kill()
     assert runtime_calls(world, "stop")[-1][-1] == HOST
     assert not (world["tmp"] / "instances" / HOST).exists()
+
+
+def fakeroot_host(world, *, suid: str = "0", subuid: bool = True, subgid: bool = True, setuid_starter: bool = False) -> dict[str, str]:
+    """Env for a host whose runtime reports SUID build `suid` and the given subordinate ranges."""
+    user = pwd.getpwuid(os.getuid()).pw_name
+    libexec = world["tmp"] / "libexec"
+    starter = libexec / "apptainer" / "bin" / "starter-suid"
+    starter.parent.mkdir(parents=True, exist_ok=True)
+    starter.write_text("")
+    starter.chmod(0o4755 if setuid_starter else 0o755)
+    subuid_file = world["tmp"] / "subuid"
+    subgid_file = world["tmp"] / "subgid"
+    subuid_file.write_text(f"other:100000:65536\n{user}:165536:65536\n" if subuid else "other:100000:65536\n")
+    subgid_file.write_text(f"{os.getuid()}:165536:65536\n" if subgid else "")
+    return {
+        "FAKE_SUID_INSTALL": suid,
+        "FAKE_LIBEXEC": str(libexec),
+        "WH_SUBUID_FILE": str(subuid_file),
+        "WH_SUBGID_FILE": str(subgid_file),
+    }
+
+
+def started_with_fakeroot(world, result) -> bool:
+    (argv,) = runtime_calls(world, "start")
+    return "--fakeroot" in argv
+
+
+def test_rootless_runtime_with_subordinate_ranges_uses_fakeroot(world):
+    result = run_start(world, **fakeroot_host(world))
+    assert result.returncode == 1, result.stderr
+    assert started_with_fakeroot(world, result)
+    assert "fakeroot: on (apptainer runtime is rootless" in result.stderr
+
+
+@pytest.mark.parametrize("host", [
+    {"suid": "1", "setuid_starter": True},
+    {"subuid": False},
+    {"subgid": False},
+])
+def test_auto_mode_skips_fakeroot(world, host):
+    result = run_start(world, **fakeroot_host(world, **host))
+    assert result.returncode == 1, result.stderr
+    assert not started_with_fakeroot(world, result)
+    assert "fakeroot: off" in result.stderr
+    (argv,) = runtime_calls(world, "start")
+    assert not any(bind.endswith(":/etc/passwd:ro") for bind in bind_args(argv))
+
+
+def test_suid_build_without_setuid_starter_is_rootless(world):
+    result = run_start(world, **fakeroot_host(world, suid="1", setuid_starter=False))
+    assert started_with_fakeroot(world, result)
+
+
+def test_setuid_disabled_in_config_is_rootless(world):
+    conf = world["tmp"] / "apptainer.conf"
+    conf.write_text("allow setuid = no\n")
+    host = fakeroot_host(world, suid="1", setuid_starter=True)
+    result = run_start(world, FAKE_CONF=str(conf), **host)
+    assert started_with_fakeroot(world, result)
+
+
+def test_unknown_runtime_privilege_skips_fakeroot(world):
+    host = fakeroot_host(world)
+    del host["FAKE_SUID_INSTALL"]
+    result = run_start(world, **host)
+    assert not started_with_fakeroot(world, result)
+    assert "runtime is unknown" in result.stderr
+
+
+@pytest.mark.parametrize(("value", "expected"), [("1", True), ("0", False)])
+def test_wh_fakeroot_overrides_detection(world, value, expected):
+    host = fakeroot_host(world, suid="1", setuid_starter=True) if expected else fakeroot_host(world)
+    result = run_start(world, WH_FAKEROOT=value, **host)
+    assert result.returncode == 1, result.stderr
+    assert started_with_fakeroot(world, result) is expected
+    assert f"(WH_FAKEROOT={value})" in result.stderr
+
+
+def test_invalid_wh_fakeroot_is_rejected(world):
+    result = run_start(world, WH_FAKEROOT="maybe")
+    assert result.returncode != 0
+    assert runtime_calls(world, "start") == []
+
+
+def test_fakeroot_maps_ssh_user_to_root(world):
+    user = pwd.getpwuid(os.getuid()).pw_name
+    result = run_start(world, WH_FAKEROOT="1")
+    assert result.returncode == 1, result.stderr
+    (argv,) = runtime_calls(world, "start")
+    wh_dir = Path(world["env"]["HOME"]) / f".local/share/wh-worker/state/{HOST}"
+    binds = bind_args(argv)
+    assert binds[0] == f"{wh_dir}:/var/lib/wh"
+    assert f"{wh_dir}/etc/passwd:/etc/passwd:ro" in binds
+    assert f"{wh_dir}/etc/group:/etc/group:ro" in binds
+    reads = [call[1:] for call in read_calls(world["tmp"] / "calls.jsonl") if call[1] == "exec"]
+    assert reads == [["exec", "--cleanenv", str(world["image"]), "cat", f]
+                     for f in ("/etc/passwd", "/etc/group")]
+    passwd = (wh_dir / "etc/passwd").read_text().splitlines()
+    assert "root:x:0:0:root:/root:/bin/bash" in passwd
+    assert f"{user}:x:0:0:Worker Harness User:/root:/bin/bash" in passwd
+    assert [line for line in passwd if line.startswith(f"{user}:")] == [passwd[-1]]
+    group = (wh_dir / "etc/group").read_text().splitlines()
+    assert group[-1] == f"{user}:x:0:" and "root:x:0:" in group
+    assert env_file(argv)["SSH_USER"] == user
+
+
+def test_lease_mode_with_fakeroot(world):
+    user = pwd.getpwuid(os.getuid()).pw_name
+    settings = make_lease(world)
+    runtime_dir = settings.parent / "runtime"
+    result = run_start(world, "--lease", str(settings), **fakeroot_host(world))
+    assert result.returncode == 1, result.stderr
+    (argv,) = runtime_calls(world, "start")
+    assert "--fakeroot" in argv and "--contain" in argv
+    assert argv[argv.index("--home") + 1] == f"{runtime_dir / 'home'}:/home/{user}"
+    binds = bind_args(argv)
+    assert binds[0] == f"{runtime_dir}:/var/lib/wh"
+    assert f"{runtime_dir}/etc/passwd:/etc/passwd:ro" in binds
+    assert f"{settings.parent / 'lease.token'}:/etc/wh/lease.token:ro" in binds
+    assert f"{user}:x:0:0:Worker Harness User:/home/{user}:/bin/bash" in (runtime_dir / "etc/passwd").read_text()
+    assert env_file(argv)["WH_LEASE_ID"] == "L42"
