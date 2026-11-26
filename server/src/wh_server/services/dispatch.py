@@ -4,8 +4,13 @@ Every state change goes through a guarded ``repos.jobs.transition`` in one
 transaction with its event, so a lost race (a concurrent stop, a reconcile
 pass) never double-applies. GPU claims are serialized per worker by an
 in-process lock; the FIFO head blocks every later queued job until enough of
-the worker's reported GPUs are free (reported indices minus those held by
-``starting``/``running``/``stopping`` jobs).
+the worker's GPUs are usable (``gpu_eligibility``: known idle, not claimed by a
+``starting``/``running``/``stopping`` job). Jobs see their GPUs by device UUID.
+
+A launch whose outcome is unknown (transport error, no runner reply) keeps
+the job ``starting`` with its GPU claim; the reconciler probes the job
+directory by job id and only positive evidence (``launch_failed``, a lost
+supervisor, or a launch that was never sent) fails it.
 """
 
 from __future__ import annotations
@@ -24,7 +29,7 @@ from ..ports import WorkerRecord
 from ..repos import events as events_repo
 from ..repos import jobs as jobs_repo
 from ..repos import queue as queue_repo
-from . import runner_staging
+from . import gpu_eligibility, runner_staging
 from . import workers as workers_service
 
 STOP_GRACE_SECONDS = 30
@@ -163,13 +168,26 @@ def job_script(cwd: str | None, command: str) -> str:
         change = f"cd {shlex.quote(cwd)}"
     return f"#!/bin/bash\n{change} || exit 97\n{command}\n"
 
-def job_env(job: Row) -> dict[str, str]:
+def job_env(job: Row, gpu_uuids: list[str]) -> dict[str, str]:
+    """``CUDA_VISIBLE_DEVICES`` lists the claimed GPUs' UUIDs (never ordinals: inside a
+    constrained allocation an ordinal does not name the same device as the reported index)."""
     return {
-        "CUDA_VISIBLE_DEVICES": ",".join(str(index) for index in job["gpu_indices"]),
+        "CUDA_VISIBLE_DEVICES": ",".join(gpu_uuids),
         "WH_JOB_ID": job["id"],
         "WH_JOB_NAME": job["name"],
         "WH_WORKER_ID": job["worker_id"],
     }
+
+async def _claimed_gpu_uuids(deps: Deps, job: Row) -> list[str] | str:
+    """Device UUIDs of the job's claimed GPUs, or an error when one is no longer reported."""
+    if not job["gpu_indices"]:
+        return []
+    worker_row = await queue_repo.get_worker_row(deps.db, job["worker_id"])
+    uuids = gpu_eligibility.uuid_by_index(worker_row) if worker_row is not None else {}
+    missing = [index for index in job["gpu_indices"] if index not in uuids]
+    if missing:
+        return f"claimed GPUs {missing} are no longer reported with a device UUID"
+    return [uuids[index] for index in job["gpu_indices"]]
 
 async def launch(deps: Deps, worker: WorkerRecord, job: Row) -> None:
     """Write the job directory and ``launch`` it; the job is in ``starting`` (claimed) already."""
@@ -178,12 +196,16 @@ async def launch(deps: Deps, worker: WorkerRecord, job: Row) -> None:
         return
     state.launching.add(job["id"])
     try:
+        gpu_uuids = await _claimed_gpu_uuids(deps, job)
+        if isinstance(gpu_uuids, str):
+            await fail_launch(deps, job, gpu_uuids)
+            return
         error = await runner_staging.write_job_dir(deps, worker, job["id"], {
             "script.sh": (job_script(job["cwd"], job["command"]), 0o700),
-            "env.json": (json.dumps(job_env(job)), 0o600),
+            "env.json": (json.dumps(job_env(job, gpu_uuids)), 0o600),
         })
         if error is not None:
-            await fail_launch(deps, job, error)
+            await fail_launch(deps, job, error)  # nothing was launched
             return
         reply = await runner_staging.run_runner(
             deps, worker, ["launch", runner_staging.job_dir(worker, job["id"])],
@@ -194,6 +216,10 @@ async def launch(deps: Deps, worker: WorkerRecord, job: Row) -> None:
         state.launching.discard(job["id"])
 
 async def apply_launch_reply(deps: Deps, job: Row, reply: runner_staging.RunnerReply) -> None:
+    """Apply a ``launch`` reply; anything short of positive evidence leaves the job ``starting``."""
+    if not reply.sent:
+        await fail_launch(deps, job, reply.error or "the runner could not be staged")
+        return
     view = reply.view or {}
     probe_state = view.get("state")
     if probe_state == "running":
@@ -206,19 +232,16 @@ async def apply_launch_reply(deps: Deps, job: Row, reply: runner_staging.RunnerR
     elif probe_state == "launch_failed":
         launch_error = view.get("launch_error") or {}
         await fail_launch(deps, job, str(launch_error.get("error") or "launch failed"))
-    elif probe_state == "starting":
-        return  # still coming up; the reconciler picks it up
-    else:
-        await fail_launch(deps, job, reply.error or f"unexpected runner state {probe_state!r}")
+    elif probe_state == "lost":
+        await mark_lost(deps, job, "runner supervisor is gone without a result")
+    # Otherwise (``starting``, a runner error, a dropped connection, no reply) the
+    # job may be running: keep the claim; the reconciler probes it by job id.
 
 # ── Dispatch ──────────────────────────────────────────────────────────
 
-def reported_gpu_indices(worker_row: Row) -> list[int]:
-    return sorted({gpu["index"] for gpu in worker_row["gpus"] if isinstance(gpu.get("index"), int)})
-
-async def free_gpu_indices(conn: Conn, worker_row: Row) -> list[int]:
+async def usable_gpu_indices(conn: Conn, worker_row: Row) -> list[int]:
     allocated = await jobs_repo.allocated_gpus(conn, worker_row["id"])
-    return [index for index in reported_gpu_indices(worker_row) if index not in allocated]
+    return gpu_eligibility.usable_indices(worker_row, allocated)
 
 async def _claim_heads(deps: Deps, worker_id: str) -> list[Row]:
     """Move FIFO heads that fit into ``starting`` with their GPU indices, in one transaction."""
@@ -227,7 +250,7 @@ async def _claim_heads(deps: Deps, worker_id: str) -> list[Row]:
         worker_row = await queue_repo.get_worker_row(tx, worker_id)
         if worker_row is None or worker_row["status"] == "offline":
             return []
-        free = await free_gpu_indices(tx, worker_row)
+        free = await usable_gpu_indices(tx, worker_row)
         queued = await jobs_repo.list_worker_jobs(tx, worker_id, ("queued",))
         for job in queued:
             if job["gpu_count"] > len(free):

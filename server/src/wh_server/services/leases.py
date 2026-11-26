@@ -25,14 +25,17 @@ from ..errors import ApiError, not_found
 from ..repos import events as events_repo
 from ..repos import groups as groups_repo
 from ..repos import leases as leases_repo
+from ..repos import workers as workers_repo
 from ..tailnet_tags import EPHEMERAL_TAG
 from . import jobs as jobs_service
 
 log = logging.getLogger(__name__)
 
-LEASE_SLACK_SECONDS = 3600
+# Execution deadline slack after ``ready``: ``expires_at = ready_at + walltime_seconds + slack``.
+READY_SLACK_SECONDS = 300
 EXPIRY_INTERVAL_SECONDS = 30.0
 MAX_WALLTIME_SECONDS = 30 * 24 * 3600
+DEFAULT_MAX_PENDING_SECONDS = 86400
 
 LeaseState = Literal[
     "reserved", "submitted", "pending", "starting", "ready", "ending", "ended", "failed", "cancelled"
@@ -61,6 +64,8 @@ class LeaseSpec(_Strict):
     cpus: int | None = Field(default=None, ge=1)
     memory_mb: int | None = Field(default=None, ge=1)
     walltime_seconds: int = Field(ge=60, le=MAX_WALLTIME_SECONDS)
+    # Scheduler wait budget before ``ready``; also the lifetime of the join key.
+    max_pending_seconds: int = Field(default=DEFAULT_MAX_PENDING_SECONDS, ge=60, le=MAX_WALLTIME_SECONDS)
     slurm: SlurmSpec | None = None
 
 
@@ -111,6 +116,7 @@ def _grant(deps: Deps, row: Row) -> dict[str, Any]:
     return {
         "lease": lease_view(row),
         "worker_id": row["worker_id"],
+        "hostname": workers_repo.worker_hostname("ephemeral", row["worker_id"]),
         "authkey": row["authkey"],
         "tags": [EPHEMERAL_TAG],
         "login_server": deps.config.headscale_url,
@@ -133,6 +139,8 @@ async def _same_request(conn: Conn, row: Row, req: LeaseCreate) -> bool:
 async def _replay(deps: Deps, row: Row, req: LeaseCreate) -> tuple[dict[str, Any], bool]:
     if not await _same_request(deps.db, row, req):
         raise ApiError(409, "IDEMPOTENCY_CONFLICT", "request_id was used with a different request")
+    if row["state"] == "reserved" and row["authkey"] == leases_repo.MINTING:
+        raise ApiError(409, "LEASE_REQUEST_IN_PROGRESS", "this request is still being processed; retry")
     if row["state"] != "reserved" or row["authkey"] is None:
         raise ApiError(409, "LEASE_ALREADY_STARTED", "the lease has progressed past reserved")
     return _grant(deps, row), False
@@ -168,22 +176,22 @@ async def _reserve(
         token_hash=token_hash,
         authkey=authkey,
         now=now,
-        expires_at=now + spec.walltime_seconds + LEASE_SLACK_SECONDS,
+        expires_at=now + spec.max_pending_seconds,
     )
     return lease_id, worker_id
 
 
 async def create_lease(deps: Deps, principal: Principal, req: LeaseCreate) -> tuple[dict[str, Any], bool]:
-    """Reserve a lease for the principal; returns (LeaseGrant, created). Replays by request_id."""
+    """Reserve a lease for the principal; returns (LeaseGrant, created). Replays by request_id.
+
+    The request is claimed first (lease row with ``authkey = MINTING``, unique per owner and
+    request id), so concurrent duplicates lose at the database before any key exists; only the
+    winner mints the Headscale key and completes the claim once. A Headscale failure removes
+    the claim (502 ``HEADSCALE_UNAVAILABLE``, nothing reserved).
+    """
     existing = await leases_repo.get_lease_by_request(deps.db, principal.user_id, req.request_id)
     if existing is not None:
         return await _replay(deps, existing, req)
-    authkey = await deps.headscale.create_preauth_key(
-        tags=[EPHEMERAL_TAG],
-        ephemeral=True,
-        reusable=False,
-        expires_in_seconds=req.spec.walltime_seconds + LEASE_SLACK_SECONDS,
-    )
     now = deps.clock()
     try:
         async with deps.db.transaction() as tx:
@@ -193,7 +201,7 @@ async def create_lease(deps: Deps, principal: Principal, req: LeaseCreate) -> tu
                 request_id=req.request_id,
                 spec=req.spec,
                 token_hash=req.token_hash,
-                authkey=authkey,
+                authkey=leases_repo.MINTING,
                 now=now,
             )
             if req.initial_job is not None:
@@ -207,13 +215,29 @@ async def create_lease(deps: Deps, principal: Principal, req: LeaseCreate) -> tu
                     now=now,
                 )
                 await leases_repo.set_initial_job(tx, lease_id, job_id)
-            row = await leases_repo.get_lease(tx, lease_id)
     except IntegrityError:
         existing = await leases_repo.get_lease_by_request(deps.db, principal.user_id, req.request_id)
         if existing is not None:
             return await _replay(deps, existing, req)
         raise ApiError(409, "LEASE_TOKEN_REUSED", "token_hash is already bound to another lease") from None
-    assert row is not None
+    try:
+        await deps.headscale.ensure_tag(EPHEMERAL_TAG)
+        authkey = await deps.headscale.create_preauth_key(
+            tags=[EPHEMERAL_TAG],
+            ephemeral=True,
+            reusable=False,
+            expires_in_seconds=req.spec.max_pending_seconds,
+        )
+    except BaseException:
+        async with deps.db.transaction() as tx:
+            await leases_repo.delete_claim(tx, lease_id)
+        raise
+    async with deps.db.transaction() as tx:
+        completed = await leases_repo.complete_claim(tx, lease_id, authkey)
+        row = await leases_repo.get_lease(tx, lease_id)
+    if not completed or row is None:
+        # The claim was expired as interrupted meanwhile; the unused key just expires.
+        raise ApiError(409, "LEASE_ALREADY_STARTED", "the lease request was abandoned; use a new request_id")
     return _grant(deps, row), True
 
 
@@ -261,7 +285,7 @@ async def authenticate_lease(conn: Conn, *, token: str, now: float) -> Row | Non
 
 async def mark_lease_ready(tx: Transaction, *, lease_id: str, worker_id: str, now: float) -> None:
     """First registration of the lease worker: ready + ``worker_ready`` event; no-op otherwise."""
-    if not await leases_repo.mark_ready(tx, lease_id, worker_id, now=now):
+    if not await leases_repo.mark_ready(tx, lease_id, worker_id, now=now, slack_seconds=READY_SLACK_SECONDS):
         return
     row = await leases_repo.get_lease(tx, lease_id)
     assert row is not None
@@ -328,7 +352,7 @@ async def observe_lease(
             )
             terminal = False
         elif target in TERMINAL_STATES:
-            await _finish_in_tx(
+            await finish_lease_in_tx(
                 tx, row, state=target, scheduler_job_id=obs.scheduler_job_id,
                 reason=obs.reason, observed_at=obs.observed_at, now=now,
             )
@@ -338,11 +362,11 @@ async def observe_lease(
         updated = await leases_repo.get_lease(tx, lease_id)
     assert updated is not None
     if terminal:
-        await _after_finish(deps, updated)
+        await after_finish(deps, updated)
     return lease_view(updated)
 
 
-async def _finish_in_tx(
+async def finish_lease_in_tx(
     tx: Transaction,
     row: Row,
     *,
@@ -368,7 +392,7 @@ async def _finish_in_tx(
     )
 
 
-async def _after_finish(deps: Deps, row: Row) -> None:
+async def after_finish(deps: Deps, row: Row) -> None:
     """Post-commit effects of a terminal lease: stop jobs, and drop the Tailnet node of a worker
     that is already offline. An online worker keeps its node until it has seen ``stop_requested``
     on its next registration and gone offline (``release_finished_lease_nodes``); deleting it now
@@ -398,20 +422,28 @@ async def release_finished_lease_nodes(deps: Deps, *, worker_id: str | None = No
 
 
 async def expire_leases(deps: Deps) -> int:
-    """One expiry pass: non-terminal leases past ``expires_at`` end with reason ``expired``."""
+    """One expiry pass: non-terminal leases past ``expires_at`` end with reason ``expired`` (before
+    ``ready`` that is the ``max_pending_seconds`` admission deadline, after it the execution
+    deadline). Claims whose key minting was interrupted end the same way."""
     count = 0
     for lease_id in await leases_repo.list_expired_ids(deps.db, now=deps.clock()):
         now = deps.clock()
         async with deps.db.transaction() as tx:
             row = await leases_repo.get_lease(tx, lease_id)
-            if row is None or row["state"] in TERMINAL_STATES or row["expires_at"] > now:
+            if row is None or row["state"] in TERMINAL_STATES:
                 continue
-            await _finish_in_tx(
+            interrupted = (
+                row["state"] == "reserved" and row["authkey"] == leases_repo.MINTING
+                and row["created_at"] <= now - leases_repo.MINTING_STALE_SECONDS
+            )
+            if row["expires_at"] > now and not interrupted:
+                continue
+            await finish_lease_in_tx(
                 tx, row, state="ended", scheduler_job_id=None, reason="expired", observed_at=None, now=now
             )
             updated = await leases_repo.get_lease(tx, lease_id)
         assert updated is not None
-        await _after_finish(deps, updated)
+        await after_finish(deps, updated)
         count += 1
     return count
 

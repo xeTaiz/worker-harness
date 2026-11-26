@@ -57,20 +57,16 @@ export function buildLeaseCreate(requestId: string, token: string, profile: Clus
 
 const LEASE_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 
-/** Server identities become path components and scheduler names; never trust their shape. */
+/** Server identities become path components, scheduler names and hostnames; never trust their shape. */
 export function assertGrantShape(grant: LeaseGrant): void {
   if (!LEASE_ID.test(grant.lease?.id ?? "") || !LEASE_ID.test(grant.worker_id ?? "")) throw new SlurmClientError("INVALID_LEASE_GRANT", "server returned an invalid lease or worker identity");
+  if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(grant.hostname ?? "")) throw new SlurmClientError("INVALID_LEASE_GRANT", "server returned an invalid worker hostname");
   if (typeof grant.authkey !== "string" || !grant.authkey || /[\u0000-\u001f\u007f]/.test(grant.authkey)) throw new SlurmClientError("INVALID_LEASE_GRANT", "server returned no usable Tailnet authkey");
   for (const url of [grant.login_server, grant.orchestrator_registration_url]) {
     let parsed: URL;
     try { parsed = new URL(url); } catch { throw new SlurmClientError("INVALID_LEASE_GRANT", "server returned an invalid login or registration URL"); }
     if (!["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password) throw new SlurmClientError("INVALID_LEASE_GRANT", "server returned an invalid login or registration URL");
   }
-}
-
-/** Lease run directories live on the profile's first storage, visible to login and compute nodes. */
-export function leaseRunDirectory(profile: ClusterProfile, leaseId: string): string {
-  return posix.join(profile.storages[0]!.shared_root, ".wh-leases", leaseId);
 }
 
 export const RUN_FILES = {
@@ -107,7 +103,7 @@ export function buildLeaseSettings(profile: ClusterProfile, grant: LeaseGrant, r
     version: 1,
     lease_id: grant.lease.id,
     worker_id: grant.worker_id,
-    worker_name: grant.lease.spec.name,
+    worker_name: grant.hostname,
     registration_url: grant.orchestrator_registration_url,
     login_server: grant.login_server,
     ts_tags: grant.tags,

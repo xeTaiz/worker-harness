@@ -40,7 +40,7 @@ export function leaseView(overrides: Partial<LeaseView> = {}): LeaseView {
 
 export function grant(overrides: Partial<LeaseGrant> = {}): LeaseGrant {
   return {
-    lease: leaseView(), worker_id: "worker-1", authkey: "hskey-ephemeral-1", tags: ["tag:wh-ephemeral"],
+    lease: leaseView(), worker_id: "worker-1", hostname: "wh-ephemeral-0a1b2c3d", authkey: "hskey-ephemeral-1", tags: ["tag:wh-ephemeral"],
     login_server: "https://wh-hs.example", orchestrator_registration_url: "http://100.64.0.1:12888", initial_job_id: "job-1",
     ...overrides,
   };
@@ -48,7 +48,7 @@ export function grant(overrides: Partial<LeaseGrant> = {}): LeaseGrant {
 
 export function personalWorker(storages: { storage_id: string; path: string }[], overrides: Partial<WorkerView> = {}): WorkerView {
   return {
-    id: "pw-1", name: "laptop", kind: "personal", group: { id: "g", name: "personal-alice", kind: "personal" },
+    id: "pw-1", name: "laptop", hostname: "wh-personal-0a1b2c3d", kind: "personal", group: { id: "g", name: "personal-alice", kind: "personal" },
     status: "online", health_reasons: [], machine_id_hash: null, gpus: [], cpu: { cores: 8, load1: 0, used_percent: 0 },
     ram: { total_gb: 16, used_gb: 1 }, storages: storages.map((storage) => ({ ...storage, name: storage.storage_id, write_verified_at: null })),
     missing_storages: [], lease: null, last_heartbeat: 1,

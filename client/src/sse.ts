@@ -132,30 +132,42 @@ export interface LogStreamOptions extends ReconnectOptions {
 }
 
 /**
- * Streams `/jobs/{id}/logs/stream` until the server ends it (job finished) or
- * the signal aborts. Transport errors reconnect with `after=<last id>` (also
- * sent as `Last-Event-ID`) when the server numbers its frames.
+ * Streams `/jobs/{id}/logs/stream` until the server sends `event: end` (job
+ * terminal) or the signal aborts. Each `log` frame carries `id: <byte offset
+ * after the line>` (CONTRACTS §4.4); a dropped connection — including a clean
+ * close without `end` — resumes with `after=<last offset>` (also sent as
+ * `Last-Event-ID`), and frames at or before that offset are not redelivered.
+ * Keepalive comments are ignored by `readSse`.
  */
 export async function followJobLogs(api: WhApi, jobId: string, options: LogStreamOptions): Promise<void> {
   const { signal } = options;
   const base = options.reconnectMs ?? 1000;
   let delay = base;
-  let lastId: string | undefined;
+  let offset: number | undefined;
   while (!signal.aborted) {
+    let ended = false;
     try {
+      const cursor = offset === undefined ? undefined : String(offset);
       const response = await api.fetchRaw(`/jobs/${encodeURIComponent(jobId)}/logs/stream`, {
-        query: { after: lastId },
-        headers: lastId === undefined ? { Accept: "text/event-stream" } : { Accept: "text/event-stream", "Last-Event-ID": lastId },
+        query: { after: cursor },
+        headers: cursor === undefined ? { Accept: "text/event-stream" } : { Accept: "text/event-stream", "Last-Event-ID": cursor },
         signal,
       });
       if (!response.body) throw new Error("Log stream has no body");
       await readSse(response.body, async (frame) => {
+        if (frame.event === "end") {
+          ended = true;
+          return;
+        }
         if (frame.event !== "log") return;
+        const id = frame.id !== undefined && /^\d+$/.test(frame.id) ? Number(frame.id) : undefined;
+        if (id !== undefined && offset !== undefined && id <= offset) return;
         await options.onLine(frame.data);
-        if (frame.id !== undefined) lastId = frame.id;
+        if (id !== undefined) offset = id;
         delay = base;
       });
-      return;
+      if (ended) return;
+      throw new Error("Log stream closed before the job ended");
     } catch (error) {
       if (signal.aborted) return;
       if (isPermanent(error)) throw error;

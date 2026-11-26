@@ -154,3 +154,43 @@ async def test_sse_delivers_new_events(deps: Deps, alice: tuple[Row, str]) -> No
     blocks = await _read_sse(deps, token, "", until=1, settings=settings)
     await task
     assert json.loads(blocks[0].split("\n")[2].removeprefix("data: "))["job_id"] == "late"
+
+
+@pytest.mark.parametrize("revoke", ["api_key", "user"])
+async def test_sse_stream_ends_when_credential_is_revoked(
+    deps: Deps, alice: tuple[Row, str], revoke: str
+) -> None:
+    """R17: an open stream re-validates its credential every keepalive tick and then ends."""
+    user, token = alice
+    settings = StreamSettings(poll_seconds=0.01, keepalive_seconds=0.05)
+
+    async def revoke_later() -> None:
+        await asyncio.sleep(0.1)
+        if revoke == "api_key":
+            await deps.db.execute("UPDATE api_keys SET revoked_at=1 WHERE user_id=?", (user["id"],))
+        else:
+            await deps.db.execute("UPDATE users SET disabled=1 WHERE id=?", (user["id"],))
+        await emit(deps, user["id"], job_id="after-revocation")
+
+    task = asyncio.create_task(revoke_later())
+    blocks = await _read_sse(deps, token, "", until=10_000, settings=settings)
+    await task
+    assert all(block.startswith(":") for block in blocks)  # keepalives only; no later event leaked
+
+
+async def test_credential_valid_follows_session_expiry(
+    deps: Deps, identities: Identities, alice: tuple[Row, str]
+) -> None:
+    from wh_server.auth.principal import authenticate, credential_valid
+
+    user, _ = alice
+    session = await identities.web_session(user)
+
+    class Conn:
+        headers: dict[str, str] = {}
+        cookies = {"wh_session": session.cookie}
+
+    principal = await authenticate(Conn(), deps)  # type: ignore[arg-type]
+    assert await credential_valid(deps, principal)
+    await deps.db.execute("UPDATE web_sessions SET expires_at=? WHERE id=?", (deps.clock(), principal.web_session_id))
+    assert not await credential_valid(deps, principal)

@@ -242,18 +242,23 @@ async def _owned_job(conn: Conn, principal: Principal, job_id: str) -> Row:
 async def get_job(deps: Deps, principal: Principal, job_id: str) -> dict[str, Any]:
     return job_view(await readable_job(deps.db, principal, job_id))
 
+# Queued-job fields that feed the queue forecast; changing one invalidates reorder previews.
+FORECAST_FIELDS = frozenset({"expected_seconds"})
+
 async def update_job(deps: Deps, principal: Principal, job_id: str, req: JobUpdate) -> dict[str, Any]:
     await _owned_job(deps.db, principal, job_id)
     fields = req.model_dump(exclude_unset=True)
     if any(value is None for value in fields.values()):
         raise ApiError(422, "INVALID_UPDATE", "fields cannot be cleared")
-    if fields and not await jobs_repo.transition(deps.db, job_id, from_states=("queued",), fields=fields):
-        raise ApiError(409, "JOB_NOT_QUEUED", "only queued jobs can be edited")
-    if not fields:
-        row = await jobs_repo.get_job(deps.db, job_id)
+    async with deps.db.transaction() as tx:
+        row = await jobs_repo.get_job(tx, job_id)
         assert row is not None
         if row["state"] != "queued":
             raise ApiError(409, "JOB_NOT_QUEUED", "only queued jobs can be edited")
+        if fields:
+            await jobs_repo.update_job(tx, job_id, fields)
+        if any(row[name] != fields[name] for name in FORECAST_FIELDS & fields.keys()):
+            await queue_repo.bump_revision(tx, row["worker_id"])
     return await _view(deps.db, job_id)
 
 async def stop_job(deps: Deps, principal: Principal, job_id: str, reason: str | None) -> dict[str, Any]:

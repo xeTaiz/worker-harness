@@ -10,6 +10,10 @@ LEASE_COLUMNS = """l.id, l.worker_id, l.owner_user_id, u.username AS owner_usern
     l.expires_at"""
 LEASE_FROM = "leases AS l JOIN users AS u ON u.id = l.owner_user_id"
 TERMINAL_STATES = ("ended", "failed", "cancelled")
+# ``authkey`` of a claimed lease request whose Headscale key is still being minted.
+MINTING = ""
+# A claim still minting after this long was interrupted (server restart) and is failed.
+MINTING_STALE_SECONDS = 300
 _TERMINAL_SQL = "('ended', 'failed', 'cancelled')"
 
 
@@ -47,6 +51,25 @@ async def insert_lease(
     )
 
 
+async def complete_claim(tx: Transaction, lease_id: str, authkey: str) -> bool:
+    """Store the minted pre-auth key of a claimed lease request, exactly once."""
+    changed = await tx.execute(
+        "UPDATE leases SET authkey=? WHERE id=? AND state='reserved' AND authkey=?",
+        (authkey, lease_id, MINTING),
+    )
+    return changed > 0
+
+
+async def delete_claim(tx: Transaction, lease_id: str) -> None:
+    """Undo a claimed lease request whose key could not be minted (lease, worker, initial job)."""
+    row = await tx.fetchone("SELECT worker_id FROM leases WHERE id=? AND authkey=?", (lease_id, MINTING))
+    if row is None:
+        return
+    await tx.execute("DELETE FROM jobs WHERE lease_id=?", (lease_id,))
+    await tx.execute("DELETE FROM leases WHERE id=?", (lease_id,))
+    await tx.execute("DELETE FROM workers WHERE id=?", (row["worker_id"],))
+
+
 async def set_initial_job(tx: Transaction, lease_id: str, job_id: str) -> None:
     await tx.execute("UPDATE leases SET initial_job_id=? WHERE id=?", (job_id, lease_id))
 
@@ -82,9 +105,12 @@ async def list_owner_leases(conn: Conn, owner_user_id: str) -> list[Row]:
 
 
 async def list_expired_ids(conn: Conn, *, now: float) -> list[str]:
+    """Non-terminal leases past their deadline, and claims whose minting was interrupted."""
     rows = await conn.fetchall(
-        f"SELECT id FROM leases WHERE state NOT IN {_TERMINAL_SQL} AND expires_at<=? ORDER BY expires_at",
-        (now,),
+        f"""SELECT id FROM leases WHERE state NOT IN {_TERMINAL_SQL}
+               AND (expires_at<=? OR (state='reserved' AND authkey=? AND created_at<=?))
+            ORDER BY expires_at""",
+        (now, MINTING, now - MINTING_STALE_SECONDS),
     )
     return [row["id"] for row in rows]
 
@@ -133,12 +159,16 @@ async def finish_lease(
     )
 
 
-async def mark_ready(tx: Transaction, lease_id: str, worker_id: str, *, now: float) -> bool:
-    """reserved…starting → ready (single-use pre-auth key is spent); False if not applicable."""
+async def mark_ready(
+    tx: Transaction, lease_id: str, worker_id: str, *, now: float, slack_seconds: float
+) -> bool:
+    """reserved…starting → ready (single-use pre-auth key is spent); the execution deadline starts
+    now: ``expires_at = ready_at + walltime_seconds + slack``. False if not applicable."""
     changed = await tx.execute(
-        """UPDATE leases SET state='ready', ready_at=?, authkey=NULL, updated_at=?
+        """UPDATE leases SET state='ready', ready_at=?, authkey=NULL, updated_at=?,
+               expires_at=? + json_extract(spec, '$.walltime_seconds') + ?
            WHERE id=? AND worker_id=? AND state IN ('reserved', 'submitted', 'pending', 'starting')""",
-        (now, now, lease_id, worker_id),
+        (now, now, now, slack_seconds, lease_id, worker_id),
     )
     return changed > 0
 

@@ -17,6 +17,7 @@ from ..deps import Deps
 from ..errors import ApiError
 from ..ports import TailnetIdentity
 from ..repos import groups as groups_repo
+from ..repos import leases as leases_repo
 from ..repos import storages as storages_repo
 from ..repos import users as users_repo
 from ..repos import workers as workers_repo
@@ -71,6 +72,8 @@ class WorkerReport(_Report):
     disk: ReportSpace = Field(default_factory=ReportSpace)
     storages: list[ReportStorage] = Field(default_factory=list, max_length=256)
     lease_id: str | None = None
+    # The daemon refuses to start (e.g. lease GPUs do not match): never ready, lease fails.
+    startup_error: str | None = Field(default=None, max_length=2000)
 
 class RegisterResponse(BaseModel):
     worker_id: str
@@ -161,9 +164,30 @@ async def register(
             stop_requested=True,
         )
 
+async def _bind_node(tx: Transaction, identity: TailnetIdentity, placement: Placement, worker_id: str) -> None:
+    """One Tailnet node, one schedulable worker (CONTRACTS §5).
+
+    A node already bound to another worker row re-registers under a new worker id when the
+    daemon lost its id file but kept its Tailnet state. That rebind is accepted only for the
+    same kind, group and owner and only while the old row has no starting/running/stopping
+    job: the old row is superseded (node binding dropped, offline) in this transaction and
+    nothing is moved; its queued jobs stay with it. Anything else is 409 ``IDENTITY_CONFLICT``.
+    """
+    bound = await workers_repo.get_worker_by_node(tx, identity.node_id)
+    if bound is None or bound["id"] == worker_id:
+        return
+    if (bound["kind"], bound["group_id"], bound["owner_user_id"]) != (
+        placement.kind, placement.group_id, placement.owner_user_id,
+    ):
+        raise ApiError(409, "IDENTITY_CONFLICT", "the Tailnet node is bound to a worker of another group or owner")
+    if await workers_repo.count_active_jobs(tx, bound["id"]):
+        raise ApiError(409, "IDENTITY_CONFLICT", "the Tailnet node is bound to another worker with running jobs")
+    await workers_repo.supersede(tx, bound["id"], by_worker_id=worker_id)
+
 async def _register(
     deps: Deps, identity: TailnetIdentity, report: WorkerReport, lease_token: str | None, now: float
 ) -> RegisterResponse:
+    failed_lease: Row | None = None
     async with deps.db.transaction() as tx:
         placement = await _placement(deps, tx, identity, report, lease_token)
         existing = await workers_repo.get_worker(tx, report.worker_id)
@@ -174,7 +198,8 @@ async def _register(
                 placement.kind, placement.group_id, placement.owner_user_id,
             ):
                 raise ApiError(409, "IDENTITY_CONFLICT", "worker_id belongs to another group or owner")
-        else:
+        await _bind_node(tx, identity, placement, report.worker_id)
+        if existing is None:
             await workers_repo.insert_worker(
                 tx,
                 worker_id=report.worker_id,
@@ -185,6 +210,9 @@ async def _register(
                 now=now,
             )
         status, reasons, observed = await _health(tx, placement.group_id, report)
+        if report.startup_error:
+            status = "degraded"
+            reasons = [f"startup failed: {report.startup_error}", *reasons]
         fields: dict[str, Any] = {
             "tailnet_node_id": identity.node_id,
             "tailnet_hostname": identity.hostname,
@@ -207,12 +235,24 @@ async def _register(
             fields["name"] = report.name
         await workers_repo.record_registration(tx, report.worker_id, fields=fields, now=now)
         await workers_repo.replace_worker_storages(tx, report.worker_id, observed, now=now)
-        if placement.lease is not None:
+        if placement.lease is not None and report.startup_error:
+            await leases_service.finish_lease_in_tx(
+                tx, placement.lease, state="failed", scheduler_job_id=None,
+                reason=f"worker startup failed: {report.startup_error}", observed_at=None, now=now,
+            )
+            failed_lease = await leases_repo.get_lease(tx, placement.lease["id"])
+        elif placement.lease is not None:
             await leases_service.mark_lease_ready(
                 tx, lease_id=placement.lease["id"], worker_id=report.worker_id, now=now
             )
         worker = await workers_repo.get_worker(tx, report.worker_id)
         assert worker is not None
+    if failed_lease is not None:
+        await leases_service.after_finish(deps, failed_lease)
+        return RegisterResponse(
+            worker_id=worker["id"], kind=worker["kind"], group_id=worker["group_id"],
+            status=worker["status"], stop_requested=True,
+        )
     try:
         await jobs_service.on_worker_online(deps, report.worker_id)
     except Exception:

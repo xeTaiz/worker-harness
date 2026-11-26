@@ -1,9 +1,10 @@
 """Marimo notebooks: a CPU job running ``marimo edit`` plus a tunnel to it (CONTRACTS §4.7).
 
 * Port: the lowest port of ``NOTEBOOK_PORTS`` without an active tunnel on that
-  worker (any owner: the worker's loopback is shared). Concurrent creations may
-  race for one port; the loser's marimo fails to bind and its notebook turns
-  ``failed``.
+  worker (any owner: the worker's loopback is shared). The port is reserved by
+  inserting the notebook's tunnel in the same transaction that picks it, before
+  marimo is launched, so concurrent creations never pick the same port; if the
+  job cannot be submitted the reservation is released (tunnel closed).
 * Token: random; the job script pipes it to marimo's stdin
   (``--token-password-file -``) with the ``printf`` builtin, so it never shows
   in a process list. It lives in the owner's job command (others never see
@@ -115,25 +116,29 @@ async def _sync(deps: Deps, row: Row) -> Row:
 async def create_notebook(deps: Deps, principal: Principal, req: NotebookCreate) -> dict[str, Any]:
     if await workers_service.visible_worker(deps.db, principal, req.worker_id) is None:
         raise not_found("worker")
-    port = free_port(await tunnels_repo.active_ports_on_worker(deps.db, req.worker_id))
-    token = secrets.token_urlsafe(32)
-    job, _ = await jobs_service.submit_job(deps, principal, jobs_service.JobCreate(
-        worker_id=req.worker_id,
-        name=f"marimo {req.notebook_path or req.cwd}"[:200],
-        command=marimo_command(port=port, token=token, notebook_path=req.notebook_path),
-        cwd=req.cwd,
-    ))
     notebook_id = str(uuid.uuid4())
-    now = deps.clock()
-    async with deps.db.transaction() as tx:
+    async with deps.db.transaction() as tx:  # pick and reserve the port atomically
+        port = free_port(await tunnels_repo.active_ports_on_worker(tx, req.worker_id))
         tunnel = await tunnels_service.insert_tunnel(
             tx, owner_user_id=principal.user_id, worker_id=req.worker_id,
-            name=f"notebook {notebook_id}", remote_port=port, now=now,
+            name=f"notebook {notebook_id}", remote_port=port, now=deps.clock(),
         )
+    token = secrets.token_urlsafe(32)
+    try:
+        job, _ = await jobs_service.submit_job(deps, principal, jobs_service.JobCreate(
+            worker_id=req.worker_id,
+            name=f"marimo {req.notebook_path or req.cwd}"[:200],
+            command=marimo_command(port=port, token=token, notebook_path=req.notebook_path),
+            cwd=req.cwd,
+        ))
+    except BaseException:
+        await tunnels_repo.close_tunnel(deps.db, tunnel["id"], now=deps.clock())
+        raise
+    async with deps.db.transaction() as tx:
         await notebooks_repo.insert_notebook(
             tx, notebook_id=notebook_id, owner_user_id=principal.user_id, worker_id=req.worker_id,
             job_id=job["id"], tunnel_id=tunnel["id"], cwd=req.cwd, notebook_path=req.notebook_path,
-            url_token=token, now=now,
+            url_token=token, now=deps.clock(),
         )
         row = await notebooks_repo.get_owned_notebook(tx, notebook_id, principal.user_id)
     assert row is not None

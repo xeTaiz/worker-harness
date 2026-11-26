@@ -35,6 +35,20 @@ async def _http_exception_handler(request: Request, exc: StarletteHTTPException)
     return JSONResponse({"detail": detail}, status_code=exc.status_code, headers=exc.headers)
 
 
+class HeadscaleError(RuntimeError):
+    """Headscale was unreachable, rejected a request or returned an unexpected payload.
+
+    Callers make Headscale calls before committing anything, so the API maps it to
+    502 ``HEADSCALE_UNAVAILABLE`` and no partial state remains (CONTRACTS §3).
+    """
+
+
+async def _headscale_error_handler(request: Request, exc: Exception) -> JSONResponse:
+    detail = {"code": "HEADSCALE_UNAVAILABLE", "message": f"Headscale is unavailable: {exc}"}
+    return JSONResponse({"detail": detail}, status_code=502)
+
+
 def install_error_handlers(app: FastAPI) -> None:
-    """Give framework-raised HTTP errors (404 route, 405, …) the contract shape."""
+    """Give framework-raised HTTP errors (404 route, 405, …) the contract shape; Headscale → 502."""
     app.add_exception_handler(StarletteHTTPException, _http_exception_handler)
+    app.add_exception_handler(HeadscaleError, _headscale_error_handler)

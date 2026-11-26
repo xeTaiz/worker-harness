@@ -6,12 +6,21 @@ with Authelia as the HTTPS front at `https://worker-harness.d0me.xyz`
 (`WH_PUBLIC_URL` and `WH_WEB_ORIGIN`).
 
 Images: the orchestrator is `xetaiz/wh-orch:forreal` (compose default; override
-with `WH_ORCH_IMAGE`). Workers run `docker://xetaiz/wh-worker:forreal`
-(`WH_WORKER_IMAGE`, which installers pull and convert to SIF).
+with `WH_ORCH_IMAGE`). Workers run the SIF
+`oras://docker.io/xetaiz/wh-worker:forreal-sif` (`WH_WORKER_IMAGE`, pulled by
+installers as-is). It is built from `worker/image/Singularity.def` on top of the
+OCI build base `xetaiz/wh-worker:forreal` and must keep its `%startscript`:
+`apptainer instance start` runs only the startscript, so an image converted
+from `docker://` would start an instance that never registers (installers and
+`start-wh.sh` refuse such images). Build and push both with:
+
+```bash
+worker/image/build-sif.sh --push   # docker build + apptainer build + apptainer push oras://…
+```
 
 | File | Purpose |
 | --- | --- |
-| `orchestrator/Dockerfile`, `orchestrator/entrypoint.sh` | orchestrator image: `wh-server`, tailscaled, web UI, worker/runner assets |
+| `orchestrator/Dockerfile`, `orchestrator/entrypoint.sh`, `orchestrator/healthcheck.sh` | orchestrator image: `wh-server`, tailscaled, web UI, worker/runner assets |
 | `compose.yml` | service `wh-orch` |
 | `env.example` | template for `wh.env` |
 | `headscale/policy.base.hujson` | base Headscale policy |
@@ -36,6 +45,12 @@ for WhoIs, and userspace networking would hide them. On start the entrypoint
 restores the saved identity. It passes the pre-auth key to `tailscale up` only
 when the backend state is `NeedsLogin`, so restarting with a spent single-use
 key never logs the node out.
+
+The entrypoint supervises the Tailnet join: if it fails permanently (saved
+identity rejected and no pre-auth key, or tailscaled gone) the container exits
+non-zero instead of serving an API no worker can reach. The container
+HEALTHCHECK (`wh-healthcheck ready`) requires both API liveness and a completed
+join with tailscaled `Running`; `wh-healthcheck live` checks only the API.
 
 ## Secrets the operator creates
 
@@ -128,7 +143,7 @@ WH_PUBLIC_URL=https://worker-harness.d0me.xyz
 WH_WEB_ORIGIN=https://worker-harness.d0me.xyz
 WH_HEADSCALE_URL=https://wh-hs.d0me.xyz
 WH_HEADSCALE_USER=wh
-WH_WORKER_IMAGE=docker://xetaiz/wh-worker:forreal
+WH_WORKER_IMAGE=oras://docker.io/xetaiz/wh-worker:forreal-sif
 WH_TRUSTED_PROXY_HOPS=1
 ```
 
@@ -142,7 +157,7 @@ docker compose -f deploy/compose.yml config >/dev/null   # validates env + secre
 docker compose -f deploy/compose.yml pull                # xetaiz/wh-orch:forreal
 docker compose -f deploy/compose.yml up -d               # or `up -d --build` to build from this checkout
 docker compose -f deploy/compose.yml logs -f wh-orch     # wait for "Tailnet ready"
-docker compose -f deploy/compose.yml ps                  # wh-orch becomes "healthy"
+docker compose -f deploy/compose.yml ps                  # wh-orch becomes "healthy" once the API is up AND the Tailnet join completed
 ```
 
 On the Headscale host, `headscale nodes list` should show `wh-orchestrator`
@@ -202,9 +217,13 @@ curl -fsSL https://worker-harness.d0me.xyz/install/<token> | bash
 ```
 
 Run it on the worker host as the user that should own jobs, not as root. The
-installer downloads `WH_WORKER_IMAGE`, writes the config, installs the systemd
+installer first checks the host (curl, python3, apptainer/singularity, a
+running systemd user instance) and only then redeems the one-time token. It
+downloads `WH_WORKER_IMAGE`, writes the config, installs the systemd
 user unit `wh-worker.service`, and joins the Tailnet with a short-lived
-single-use pre-auth key for the group tag. It also lists the group's required
+single-use pre-auth key for the group tag. The Tailnet hostname is the
+server-generated `wh-<kind>-<8 hex of the worker id>`; the host's own name
+is only the display name. It also lists the group's required
 storages and the markers it sees. Add storage host paths to
 `~/.config/wh-worker/storages.json` if the installer asks for them. Enable
 lingering so the unit survives logout:

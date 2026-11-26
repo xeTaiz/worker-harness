@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import sqlite3
 import uuid
 from typing import Any
 
 import httpx
+import pytest
 
 from conftest import Identities, bearer
 from wh_server.auth.principal import Principal
@@ -123,7 +125,7 @@ async def test_finished_lease_tells_its_worker_to_stop(
     first = await registration.post("/register", json=body, headers=bearer(token))
     assert first.status_code == 200 and first.json()["stop_requested"] is False
     async with deps.db.transaction() as tx:
-        await leases_service._finish_in_tx(
+        await leases_service.finish_lease_in_tx(
             tx, await leases_service.find_lease_by_token(tx, token=token), state="ended",
             scheduler_job_id=None, reason=None, observed_at=None, now=clock(),
         )
@@ -141,7 +143,7 @@ async def test_finished_lease_tells_its_worker_to_stop(
     assert other.status_code == 409
     # Expired leases end the same way.
     lease2, token2 = await _local_lease(deps, alice)
-    clock.advance(10 * 3600)
+    clock.advance(86400)  # past the default max_pending_seconds admission deadline
     expired = await registration.post("/register", json=report(lease2["worker_id"]), headers=bearer(token2))
     assert expired.status_code == 200 and expired.json()["stop_requested"] is True
 
@@ -286,3 +288,94 @@ async def _principal(deps: Deps, user: dict[str, Any]) -> Principal:
         user_id=user["id"], username=user["username"], display_name=user["display_name"],
         is_admin=user["is_admin"], credential_kind="api_key", actor_id="api_key:test",
     )
+
+
+async def test_node_rebinding_under_new_worker_id_supersedes_idle_row(
+    deps: Deps, registration: httpx.AsyncClient, identities: Identities
+) -> None:
+    """R6: a node that lost its worker id keeps one schedulable worker row."""
+    await identities.admin()
+    deps.tailnet.identities[PEER] = node("tag:wh-worker-shared", node_id="node-1")
+    old = report()
+    assert (await registration.post("/register", json=old)).status_code == 200
+    new = report()
+    response = await registration.post("/register", json=new)
+    assert response.status_code == 200, response.text
+    old_row = await workers_repo.get_worker(deps.db, old["worker_id"])
+    new_row = await workers_repo.get_worker(deps.db, new["worker_id"])
+    assert old_row["tailnet_node_id"] is None and old_row["status"] == "offline"
+    assert old_row["health_reasons"] == [f"superseded by worker {new['worker_id']}"]
+    assert new_row["tailnet_node_id"] == "node-1" and new_row["status"] == "online"
+    bound = await deps.db.fetchall("SELECT id FROM workers WHERE tailnet_node_id='node-1'")
+    assert [row["id"] for row in bound] == [new["worker_id"]]
+    # Rebinding back works the same way: the node is never bound to two rows at once.
+    back = await registration.post("/register", json=old)
+    assert back.status_code == 200
+    assert (await workers_repo.get_worker(deps.db, new["worker_id"]))["tailnet_node_id"] is None
+
+
+async def test_node_rebinding_with_active_job_or_other_owner_conflicts(
+    deps: Deps, registration: httpx.AsyncClient, identities: Identities
+) -> None:
+    await identities.admin()
+    alice = await identities.user("alice")
+    deps.tailnet.identities[PEER] = node("tag:wh-worker-shared", node_id="node-1")
+    old = report()
+    assert (await registration.post("/register", json=old)).status_code == 200
+    await deps.db.execute(
+        """INSERT INTO jobs (id, owner_user_id, actor_id, worker_id, worker_name, name, command,
+               gpu_count, gpu_indices, state, priority, created_at)
+           VALUES ('j1', ?, 'test', ?, 'gpu1', 'j', 'true', 0, '[]', 'running', 'normal', 1)""",
+        (alice["id"], old["worker_id"]),
+    )
+    busy = await registration.post("/register", json=report())
+    assert busy.status_code == 409 and busy.json()["detail"]["code"] == "IDENTITY_CONFLICT"
+    await deps.db.execute("UPDATE jobs SET state='finished' WHERE id='j1'")
+    deps.tailnet.identities[PEER] = node("tag:wh-personal-alice", node_id="node-1")
+    retagged = await registration.post("/register", json=report())
+    assert retagged.status_code == 409 and retagged.json()["detail"]["code"] == "IDENTITY_CONFLICT"
+    assert (await workers_repo.get_worker(deps.db, old["worker_id"]))["tailnet_node_id"] == "node-1"
+
+
+async def test_schema_rejects_two_rows_on_one_node(deps: Deps, identities: Identities) -> None:
+    await identities.admin()
+    shared = await groups_repo.get_group_by_tag(deps.db, "tag:wh-worker-shared")
+    for worker_id in ("w1", "w2"):
+        await deps.db.execute(
+            "INSERT INTO workers (id, name, kind, group_id, created_at) VALUES (?, ?, 'shared', ?, 1)",
+            (worker_id, worker_id, shared["id"]),
+        )
+    await deps.db.execute("UPDATE workers SET tailnet_node_id='n' WHERE id='w1'")
+    with pytest.raises(sqlite3.IntegrityError):
+        await deps.db.execute("UPDATE workers SET tailnet_node_id='n' WHERE id='w2'")
+    await deps.db.execute("UPDATE workers SET tailnet_node_id=NULL WHERE id='w1'")  # NULLs never collide
+
+
+async def test_lease_startup_error_fails_lease_instead_of_ready(
+    deps: Deps, registration: httpx.AsyncClient, identities: Identities
+) -> None:
+    alice = await identities.user("alice")
+    lease, token = await _local_lease(deps, alice)
+    deps.tailnet.identities[PEER] = node("tag:wh-ephemeral")
+    body = report(lease["worker_id"], startup_error="lease requires 1 GPU, 0 visible")
+    response = await registration.post("/register", json=body, headers=bearer(token))
+    assert response.status_code == 200, response.text
+    assert response.json()["stop_requested"] is True
+    view = await leases_service.lease_view_for_worker(deps.db, lease["worker_id"])
+    assert view["state"] == "failed" and view["ready_at"] is None
+    assert view["reason"] == "worker startup failed: lease requires 1 GPU, 0 visible"
+    events = await deps.db.fetchall("SELECT type FROM events WHERE user_id=?", (alice["id"],))
+    assert [e["type"] for e in events] == ["lease_failed"]
+
+
+async def test_worker_view_hostname_and_null_telemetry_before_heartbeat(
+    deps: Deps, identities: Identities
+) -> None:
+    """R11/R8: a reserved lease worker has a generated hostname and null cpu/ram."""
+    alice = await identities.user("alice")
+    lease, _ = await _local_lease(deps, alice)
+    _, token = await identities.api_key(alice)
+    view = (await identities.control.get(f"/api/v1/workers/{lease['worker_id']}", headers=bearer(token))).json()
+    assert view["name"] == "eph"
+    assert view["hostname"] == "wh-ephemeral-" + lease["worker_id"].replace("-", "")[:8]
+    assert view["cpu"] is None and view["ram"] is None

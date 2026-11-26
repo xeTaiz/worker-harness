@@ -3,7 +3,7 @@
 // editors and drafts survive.
 import { badge, button, copyBlock, field, form, h, muted, section, showNotice, table } from "../lib/dom.js";
 import { nowSeconds, relativeTime } from "../lib/format.js";
-import { installTokenView, inviteView, storageMarkerCommand, verificationSummary } from "../lib/models.js";
+import { installTokenView, inviteView, storageMarkerCommand, USERNAME_MAX_LENGTH, USERNAME_PATTERN, verificationSummary } from "../lib/models.js";
 import { startShell } from "../lib/shell.js";
 
 const enc = encodeURIComponent;
@@ -66,7 +66,7 @@ function mountUsers({ api, view, session, isCurrent }) {
   };
   view.append(section("Users",
     form([
-      field("Username", "username", { required: true, maxlength: 64, pattern: "[a-z0-9][a-z0-9_-]{1,63}", autocomplete: "off" }),
+      field("Username", "username", { required: true, maxlength: USERNAME_MAX_LENGTH, pattern: USERNAME_PATTERN, autocomplete: "off" }),
       field("Display name", "display_name", { required: true, maxlength: 100 }),
       field("Initial password (optional; use an invite otherwise)", "password", { type: "password", minlength: 12, maxlength: 1024, autocomplete: "new-password" }),
       field("Administrator", "is_admin", { type: "checkbox" }),

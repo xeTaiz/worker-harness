@@ -4,8 +4,11 @@
 #   start-wh.sh <sif> [--instance NAME] [--lease SETTINGS_JSON]
 #
 # Persistent mode reads ~/.config/wh-worker/worker.json
-#   {worker_name, registration_url, login_server, tags: [..], authkey_file}
+#   {worker_id, worker_name, display_name?, registration_url, login_server,
+#    tags: [..], authkey_file}
 # and storages from ~/.config/wh-worker/storages.json [{name, host_path}].
+# `worker_name` is the server-generated DNS-safe hostname: it becomes the
+# Tailnet hostname and the default instance name; `display_name` is only shown.
 # Lease mode reads SETTINGS_JSON (see read_settings below); its state lives in
 # <dir of SETTINGS_JSON>/runtime so every lease is isolated.
 #
@@ -131,6 +134,7 @@ if lease_settings:
     print(f"WORKER_NAME\t{text(s, 'worker_name', source, HOSTNAME)}")
     if s.get("worker_id") is not None:
         print(f"WORKER_ID\t{text(s, 'worker_id', source, WORKER_ID)}")
+    print(f"GPU_COUNT\t{gpu_count}")
     print(f"REGISTRATION_URL\t{text(s, 'registration_url', source, URL)}")
     print(f"LOGIN_SERVER\t{text(s, 'login_server', source, URL)}")
     print(f"TAGS\t{tags(s.get('ts_tags', ['tag:wh-ephemeral']), source)}")
@@ -160,7 +164,10 @@ else:
     c = load(source, source)
     if not isinstance(c, dict):
         fail(f"{source}: must be an object")
+    print(f"WORKER_ID\t{text(c, 'worker_id', source, WORKER_ID)}")
     print(f"WORKER_NAME\t{text(c, 'worker_name', source, HOSTNAME)}")
+    if c.get("display_name") is not None:
+        print(f"DISPLAY_NAME\t{text(c, 'display_name', source)}")
     print(f"REGISTRATION_URL\t{text(c, 'registration_url', source, URL)}")
     print(f"LOGIN_SERVER\t{text(c, 'login_server', source, URL)}")
     print(f"TAGS\t{tags(c.get('tags'), source)}")
@@ -178,11 +185,10 @@ while IFS=$'\t' read -r key value; do
   if [ "$key" = BIND ]; then binds+=("$value"); else cfg["$key"]="$value"; fi
 done <<<"$plan"
 
+instance="${instance:-${cfg[WORKER_NAME]}}"
 if [ -n "$lease_settings" ]; then
-  instance="${instance:-wh-lease-${cfg[LEASE_ID]}}"
   wh_dir="${cfg[WH_DIR]}"
 else
-  instance="${instance:-wh-worker}"
   wh_dir="$state_root/$instance"
 fi
 [[ "$instance" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ ]] || die "invalid instance name: $instance"
@@ -195,6 +201,15 @@ if [ -z "$runtime" ]; then
 fi
 command -v "$runtime" >/dev/null 2>&1 || die "runtime not found: $runtime"
 
+# `instance start` runs the image's %startscript, not its runscript. An image
+# converted from the OCI image (docker://...) has an empty startscript: the
+# instance would sit there without ever joining the Tailnet or registering.
+startscript="$("$runtime" inspect --startscript "$image" 2>/dev/null)" \
+  || die "cannot inspect $image with $runtime"
+if ! grep -q 'wh-entrypoint' <<<"$startscript"; then
+  die "$image has no startscript that runs wh-entrypoint; build the worker SIF from worker/image/Singularity.def (worker/image/build-sif.sh) or set WH_WORKER_IMAGE to its oras:// reference"
+fi
+
 mkdir -p "$wh_dir/home"
 rm -f "$wh_dir/stop-requested"
 ssh_user="$(id -un)"
@@ -205,6 +220,8 @@ env_file="$wh_dir/container.env"
 {
   printf 'WH_DIR=%q\n' "$container_wh_dir"
   printf 'WH_WORKER_NAME=%q\n' "${cfg[WORKER_NAME]}"
+  [ -z "${cfg[WORKER_ID]:-}" ] || printf 'WH_WORKER_ID=%q\n' "${cfg[WORKER_ID]}"
+  [ -z "${cfg[DISPLAY_NAME]:-}" ] || printf 'WH_DISPLAY_NAME=%q\n' "${cfg[DISPLAY_NAME]}"
   printf 'WH_REGISTRATION_URL=%q\n' "${cfg[REGISTRATION_URL]}"
   printf 'WH_LOGIN_SERVER=%q\n' "${cfg[LOGIN_SERVER]}"
   printf 'WH_TS_TAGS=%q\n' "${cfg[TAGS]}"
@@ -213,9 +230,11 @@ env_file="$wh_dir/container.env"
   if [ -n "$lease_settings" ]; then
     printf 'WH_LEASE_ID=%q\n' "${cfg[LEASE_ID]}"
     printf 'WH_LEASE_TOKEN_FILE=%q\n' /etc/wh/lease.token
+    printf 'WH_LEASE_GPU_COUNT=%q\n' "${cfg[GPU_COUNT]}"
     printf 'WH_VISIBLE_GPUS=%q\n' "${cfg[VISIBLE_GPUS]}"
     printf 'CUDA_VISIBLE_DEVICES=%q\n' "${cfg[VISIBLE_GPUS]}"
-    [ -z "${cfg[WORKER_ID]:-}" ] || printf 'WH_WORKER_ID=%q\n' "${cfg[WORKER_ID]}"
+    # Slurm and the installer number devices in PCI bus order (NVML order).
+    printf 'CUDA_DEVICE_ORDER=PCI_BUS_ID\n'
   fi
 } >"$env_file"
 

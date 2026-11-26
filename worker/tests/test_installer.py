@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import subprocess
 import threading
 import uuid
@@ -29,8 +30,10 @@ def bundle(**overrides):
         "orchestrator_registration_url": "http://100.64.0.1:12888",
         "worker_kind": "shared",
         "group_id": "g1",
+        "worker_id": "0a1b2c3d-0000-4000-8000-000000000001",
         "worker_name": "box-1",
-        "image": "xetaiz/wh-worker:forreal",
+        "hostname": "wh-shared-0a1b2c3d",
+        "image": "oras://docker.io/xetaiz/wh-worker:forreal-sif",
         "required_storages": [
             {"id": STORAGE_ID, "name": "datasets", "description": "", "marker": ".wh-storage"},
             {"id": str(uuid.uuid4()), "name": "archive", "description": "", "marker": ".wh-storage"},
@@ -68,9 +71,16 @@ class FakeOrchestrator:
 @pytest.fixture
 def host(tmp_path, fake_bin):
     for name in ("systemctl", "systemd-run"):
-        write_executable(fake_bin / name, "#!/bin/bash\n" + RECORD_ARGV)
-    # `apptainer pull --force DEST SRC` writes DEST.
-    write_executable(fake_bin / "apptainer", "#!/bin/bash\n" + RECORD_ARGV + 'echo sif >"$3"\n')
+        write_executable(fake_bin / name, "#!/bin/bash\n" + RECORD_ARGV + '[ "${FAKE_NO_USER_SYSTEMD:-0}" = 1 ] && exit 1\nexit 0\n')
+    # `apptainer pull --force DEST SRC` writes DEST; `inspect --startscript` shows the def's startscript.
+    write_executable(
+        fake_bin / "apptainer",
+        "#!/bin/bash\n" + RECORD_ARGV
+        + 'case "$1" in\n'
+        + '  pull) echo sif >"$3" ;;\n'
+        + '  inspect) [ "${FAKE_NO_STARTSCRIPT:-0}" = 1 ] || echo \'exec /usr/local/bin/wh-entrypoint "$@"\' ;;\n'
+        + "esac\n",
+    )
     write_executable(fake_bin / "nvidia-smi", "#!/bin/sh\nprintf 'GPU 0: A\\nGPU 1: B\\nGPU 2: C\\n'\n")
     env = hermetic_env(tmp_path, fake_bin)
     servers: list[FakeOrchestrator] = []
@@ -129,15 +139,20 @@ def test_persistent_install_redeems_writes_files_and_starts_unit(host):
     assert (config / "authkey").stat().st_mode & 0o077 == 0
     worker = json.loads((config / "worker.json").read_text())
     assert worker == {
-        "worker_name": "box-1", "registration_url": "http://100.64.0.1:12888",
+        "worker_id": "0a1b2c3d-0000-4000-8000-000000000001",
+        "worker_name": "wh-shared-0a1b2c3d", "display_name": "box-1",
+        "registration_url": "http://100.64.0.1:12888",
         "login_server": "https://hs.example", "tags": ["tag:wh-worker-shared"],
         "authkey_file": str(config / "authkey"),
     }
     unit = host["home"] / ".config" / "systemd" / "user" / "wh-worker.service"
     assert unit.read_text() == SERVICE.read_text()
 
-    ((pull),) = calls(host, "apptainer")
-    assert pull == ["pull", "--force", str(share_dir / "images" / "wh-worker.sif.tmp"), "docker://xetaiz/wh-worker:forreal"]
+    (pull, inspect) = calls(host, "apptainer")
+    # oras:// (the SIF with a startscript) is pulled as-is.
+    assert pull == ["pull", "--force", str(share_dir / "images" / "wh-worker.sif.tmp"),
+                    "oras://docker.io/xetaiz/wh-worker:forreal-sif"]
+    assert inspect == ["inspect", "--startscript", str(share_dir / "images" / "wh-worker.sif.tmp")]
     assert (share_dir / "images" / "wh-worker.sif").exists()
     systemctl = calls(host, "systemctl")
     assert ["--user", "enable", "wh-worker.service"] in systemctl
@@ -150,7 +165,8 @@ def test_persistent_install_redeems_writes_files_and_starts_unit(host):
 
 def test_ephemeral_install_launches_transient_unit_with_walltime(host):
     lease = {"id": "L7", "worker_id": "wid-7", "spec": {"name": "x", "launcher": "local", "gpu_count": 2, "walltime_seconds": 7200}}
-    payload = bundle(tags=["tag:wh-ephemeral"], worker_kind="ephemeral", worker_name="eph-l7",
+    payload = bundle(tags=["tag:wh-ephemeral"], worker_kind="ephemeral", worker_name="my lease",
+                     worker_id="wid-7", hostname="wh-ephemeral-0b1c2d3e",
                      lease_token="whl_secret", lease=lease, required_storages=[])
     server, result = install(host, 201, payload)
     assert result.returncode == 0, result.stderr
@@ -159,7 +175,7 @@ def test_ephemeral_install_launches_transient_unit_with_walltime(host):
     run_dir = share_dir / "leases" / "L7"
     settings = json.loads((run_dir / "settings.json").read_text())
     assert settings == {
-        "lease_id": "L7", "worker_id": "wid-7", "worker_name": "eph-l7",
+        "lease_id": "L7", "worker_id": "wid-7", "worker_name": "wh-ephemeral-0b1c2d3e",
         "registration_url": "http://100.64.0.1:12888", "login_server": "https://hs.example",
         "ts_tags": ["tag:wh-ephemeral"], "authkey_file": str(run_dir / "authkey"),
         "lease_token_file": str(run_dir / "lease.token"), "gpu_count": 2,
@@ -174,7 +190,8 @@ def test_ephemeral_install_launches_transient_unit_with_walltime(host):
         str(share_dir / "start-wh.sh"), str(share_dir / "images" / "wh-worker.sif"),
         "--lease", str(run_dir / "settings.json"),
     ]
-    assert calls(host, "systemctl") == []
+    assert ["--user", "show-environment"] in calls(host, "systemctl")
+    assert [call for call in calls(host, "systemctl") if call != ["--user", "show-environment"]] == []
 
 
 def test_ephemeral_gpu_lease_larger_than_host_fails(host):
@@ -188,7 +205,7 @@ def test_unreachable_sif_url_aborts_before_starting_worker(host):
     _, result = install(host, 200, bundle(image="http://127.0.0.1:9/missing.sif"))
     assert result.returncode != 0
     assert calls(host, "apptainer") == []
-    assert calls(host, "systemctl") == []
+    assert calls(host, "systemctl") == [["--user", "show-environment"]]
 
 
 def test_rejected_token_stops_before_any_change(host):
@@ -196,13 +213,47 @@ def test_rejected_token_stops_before_any_change(host):
     assert result.returncode != 0
     assert "TOKEN_USED" in result.stderr
     assert not (host["home"] / ".local").exists()
-    assert calls(host, "apptainer") == [] and calls(host, "systemctl") == []
+    assert calls(host, "apptainer") == [] and calls(host, "systemctl") == [["--user", "show-environment"]]
 
 
-def test_incomplete_bundle_is_rejected(host):
+@pytest.mark.parametrize("field", ["login_server", "worker_id", "hostname"])
+def test_incomplete_bundle_is_rejected(host, field):
     payload = bundle()
-    del payload["login_server"]
+    del payload[field]
     _, result = install(host, 200, payload)
     assert result.returncode != 0
-    assert "login_server" in result.stderr
-    assert calls(host, "systemctl") == []
+    assert field in result.stderr
+    assert ["--user", "enable", "wh-worker.service"] not in calls(host, "systemctl")
+
+
+@pytest.mark.parametrize("missing", ["apptainer", "systemd-user"])
+def test_host_prerequisites_are_checked_before_the_token_is_redeemed(host, missing):
+    env = {}
+    if missing == "apptainer":
+        # PATH with only the tools the installer needs before redeeming, so a
+        # real apptainer on this host cannot satisfy the check.
+        isolated = host["tmp"] / "isolated-bin"
+        isolated.mkdir()
+        for tool in ("bash", "curl", "python3", "mktemp", "rm", "tr", "id", "hostname", "head", "cat"):
+            found = shutil.which(tool)
+            if found:
+                (isolated / tool).symlink_to(found)
+        for tool in ("systemctl", "systemd-run"):
+            (isolated / tool).symlink_to(host["tmp"] / "bin" / tool)
+        env["PATH"] = str(isolated)
+    else:
+        env["FAKE_NO_USER_SYSTEMD"] = "1"
+    server, result = install(host, 200, bundle(), **env)
+    assert result.returncode != 0
+    assert server.requests == []  # the token was never redeemed
+    assert ("apptainer" if missing == "apptainer" else "systemd user instance") in result.stderr
+
+
+def test_image_without_startscript_is_not_installed(host):
+    _, result = install(host, 200, bundle(image="xetaiz/wh-worker:forreal"), FAKE_NO_STARTSCRIPT="1")
+    assert result.returncode != 0
+    assert "startscript" in result.stderr
+    share_dir = host["home"] / ".local" / "share" / "wh-worker"
+    assert not (share_dir / "images" / "wh-worker.sif").exists()
+    assert not (share_dir / "images" / "wh-worker.sif.tmp").exists()
+    assert ["--user", "restart", "wh-worker.service"] not in calls(host, "systemctl")

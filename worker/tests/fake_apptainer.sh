@@ -4,8 +4,13 @@
 #   FAKE_LIST_BEFORE_EXIT  number of `instance list` calls a started instance survives
 #   FAKE_STOP_REQUESTED=1  the "container" leaves WH_DIR/stop-requested when it exits
 #   FAKE_START_FAIL=1      `instance start` fails
+#   FAKE_NO_STARTSCRIPT=1  `inspect --startscript` prints nothing (image converted from OCI)
 set -euo pipefail
 python3 -c 'import json, os, sys; open(os.environ["FAKE_LOG"], "a").write(json.dumps([os.path.basename(sys.argv[1])] + sys.argv[2:]) + "\n")' "$0" "$@"
+if [ "${1:-}" = inspect ]; then
+  [ "${FAKE_NO_STARTSCRIPT:-0}" = 1 ] || echo 'exec /usr/local/bin/wh-entrypoint "$@"'
+  exit 0
+fi
 state="${FAKE_STATE:?}"
 mkdir -p "$state"
 [ "${1:-}" = instance ] || exit 0

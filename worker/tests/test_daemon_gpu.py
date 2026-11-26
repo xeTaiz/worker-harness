@@ -137,10 +137,35 @@ def test_malformed_output_after_success_fails_closed(daemon):
     assert len(gpus) == 1 and gpus[0]["activity_valid"] is False
 
 
+# ── lease allocation: CUDA mask → physical GPUs by UUID ──────────────
+
+
+def test_constrained_allocation_ordinal_maps_to_physical_gpu(daemon):
+    # Inside an allocation of physical GPU 3 only, CUDA ordinal 0 is that GPU
+    # (nvidia-smi still reports its minor number 3).
+    gpus = daemon.parse_nvidia_smi_xml(document(gpu_xml(3)))
+    assert daemon.resolve_visible_gpus(gpus, "0") == ["GPU-3aaa"]
+    (gpu,) = daemon.allocated_gpus(gpus, ["GPU-3aaa"])
+    assert gpu["index"] == 3 and gpu["uuid"] == "GPU-3aaa"
+
+
 @pytest.mark.parametrize(
     ("visible", "expected"),
-    [(None, [0, 1, 2]), ("", []), ("1", [1]), ("GPU-2aaa,0", [0, 2])],
+    [("", []), ("1", ["GPU-1aaa"]), ("GPU-2aaa,0", ["GPU-2aaa", "GPU-0aaa"]), ("2, 1", ["GPU-2aaa", "GPU-1aaa"])],
 )
-def test_lease_visibility_restricts_inventory(daemon, visible, expected):
+def test_mask_entries_resolve_to_uuids_in_mask_order(daemon, visible, expected):
     gpus = daemon.parse_nvidia_smi_xml(document(gpu_xml(0), gpu_xml(1), gpu_xml(2)))
-    assert [gpu["index"] for gpu in daemon.filter_visible_gpus(gpus, visible)] == expected
+    assert daemon.resolve_visible_gpus(gpus, visible) == expected
+    assert [gpu["uuid"] for gpu in daemon.allocated_gpus(gpus, expected)] == expected
+
+
+@pytest.mark.parametrize("visible", ["3", "GPU-9zzz", "0,GPU-0aaa"])
+def test_unresolvable_mask_is_an_error(daemon, visible):
+    gpus = daemon.parse_nvidia_smi_xml(document(gpu_xml(0), gpu_xml(1), gpu_xml(2)))
+    with pytest.raises(ValueError):
+        daemon.resolve_visible_gpus(gpus, visible)
+
+
+def test_unrestricted_worker_reports_every_gpu(daemon):
+    gpus = daemon.parse_nvidia_smi_xml(document(gpu_xml(0), gpu_xml(1)))
+    assert daemon.allocated_gpus(gpus, None) == gpus

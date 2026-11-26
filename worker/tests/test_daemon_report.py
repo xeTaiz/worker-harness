@@ -302,3 +302,74 @@ def test_external_stop_ends_loop_without_stop_marker(daemon, tmp_path, orchestra
     thread.join(timeout=10)
     assert result["code"] == 0
     assert not (tmp_path / "wh" / "stop-requested").exists()
+
+
+def test_display_name_is_reported_and_hostname_is_the_fallback(daemon):
+    base = {"WH_REGISTRATION_URL": "u", "WH_WORKER_NAME": "wh-shared-0a1b2c3d"}
+    assert daemon.Config.from_env(base).name == "wh-shared-0a1b2c3d"
+    assert daemon.Config.from_env({**base, "WH_DISPLAY_NAME": "GPU lab box"}).name == "GPU lab box"
+    assert daemon.Config.from_env({**base, "WH_LEASE_GPU_COUNT": "2"}).gpu_count == 2
+    with pytest.raises(ValueError):
+        daemon.Config.from_env({**base, "WH_LEASE_GPU_COUNT": "two"})
+
+
+def test_persistent_worker_uses_the_bundle_worker_id(daemon, tmp_path, orchestrator, quiet_hardware):
+    server = orchestrator((200, {"stop_requested": True}))
+    config = make_config(daemon, tmp_path, registration_url=server.url, worker_id="bundle-worker-id")
+    stop, thread, result = run_in_thread(daemon, config)
+    thread.join(timeout=30)
+    stop.set()
+    assert result["code"] == 0
+    assert server.requests[0][2]["worker_id"] == "bundle-worker-id"
+    assert not (tmp_path / "wh" / "worker-id").exists()
+
+
+GPU_DOC = (
+    '<?xml version="1.0" ?><nvidia_smi_log><attached_gpus>1</attached_gpus>'
+    '<gpu id="00000000:41:00.0"><product_name>NVIDIA A100</product_name><uuid>GPU-phys3</uuid>'
+    "<minor_number>3</minor_number><mig_mode><current_mig>Disabled</current_mig></mig_mode>"
+    "<fb_memory_usage><total>40960 MiB</total><used>4 MiB</used></fb_memory_usage>"
+    "<utilization><gpu_util>0 %</gpu_util></utilization><processes></processes></gpu></nvidia_smi_log>"
+).encode()
+
+
+@pytest.fixture
+def one_allocated_gpu(daemon, monkeypatch):
+    """The container of a Slurm allocation that holds only physical GPU 3."""
+    monkeypatch.setattr(daemon, "collect_gpus", lambda previous: daemon.parse_nvidia_smi_xml(GPU_DOC))
+    monkeypatch.setattr(daemon, "machine_id_hash", lambda: "host-hash")
+    monkeypatch.setattr(daemon, "STARTUP_GPU_RETRY_SECONDS", 0)
+
+
+def lease_config(daemon, tmp_path, server, **overrides):
+    token = tmp_path / "lease.token"
+    token.write_text("whl_token\n")
+    return make_config(daemon, tmp_path, registration_url=server.url, lease_id="L1",
+                       lease_token_file=token, worker_id="w1", **overrides)
+
+
+def test_lease_reports_allocated_gpu_by_uuid_for_cuda_ordinal(daemon, tmp_path, orchestrator, one_allocated_gpu):
+    server = orchestrator((200, {"stop_requested": True}))
+    config = lease_config(daemon, tmp_path, server, visible_gpus="0", gpu_count=1)
+    stop, thread, result = run_in_thread(daemon, config)
+    thread.join(timeout=30)
+    stop.set()
+    assert result["code"] == 0
+    body = server.requests[0][2]
+    assert [(gpu["uuid"], gpu["index"]) for gpu in body["gpus"]] == [("GPU-phys3", 3)]
+    assert "startup_error" not in body
+
+
+@pytest.mark.parametrize(("visible", "gpu_count"), [("0", 2), ("1", 1), ("0", 0)])
+def test_gpu_mismatch_refuses_readiness(daemon, tmp_path, orchestrator, one_allocated_gpu, visible, gpu_count):
+    server = orchestrator((200, {"stop_requested": True}))
+    config = lease_config(daemon, tmp_path, server, visible_gpus=visible, gpu_count=gpu_count)
+    stop, thread, result = run_in_thread(daemon, config)
+    thread.join(timeout=30)
+    stop.set()
+    assert result["code"] == daemon.STARTUP_ERROR_EXIT
+    ((_, headers, body),) = server.requests
+    assert headers["Authorization"] == "Bearer whl_token"
+    assert body["startup_error"]
+    assert body["gpus"] == []  # an unresolved allocation claims no GPU
+    assert not (tmp_path / "wh" / "stop-requested").exists()

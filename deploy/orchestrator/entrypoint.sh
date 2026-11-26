@@ -2,6 +2,12 @@
 # Orchestrator container entrypoint: kernel-mode tailscaled with persisted
 # identity, Tailnet join in the background, then `wh-server serve`.
 #
+# Supervision: the container exits when wh-server or tailscaled exits, and
+# also when the Tailnet bootstrap fails permanently (identity rejected with no
+# pre-auth key, tailscaled gone): an API without a Tailnet cannot register any
+# worker. A successful join writes $WH_TAILNET_READY_FILE, which the
+# HEALTHCHECK (wh-healthcheck ready) requires in addition to API liveness.
+#
 # Kernel (TUN) mode is required, not userspace networking: the registration
 # listener resolves workers with WhoIs(peer IP), and userspace tailscaled
 # delivers inbound connections from 127.0.0.1, which would hide the peer.
@@ -14,9 +20,10 @@ TS_AUTHKEY_FILE="${TS_AUTHKEY_FILE:-/run/secrets/ts_authkey}"
 TS_HOSTNAME="${TS_HOSTNAME:-wh-orchestrator}"
 TS_TAGS="${TS_TAGS:-tag:wh-orchestrator}"
 TS_UP_TIMEOUT="${TS_UP_TIMEOUT:-30}"
-TS_STATE_DIR=/var/lib/tailscale
+TS_STATE_DIR="${TS_STATE_DIR:-/var/lib/tailscale}"
 TS_STATE_FILE="$TS_STATE_DIR/tailscaled.state"
 TS_SOCKET="${WH_TAILSCALE_SOCKET:-/var/run/tailscale/tailscaled.sock}"
+WH_TAILNET_READY_FILE="${WH_TAILNET_READY_FILE:-/run/wh/tailnet-ready}"
 
 TS_AUTHKEY=""
 if [ -s "$TS_AUTHKEY_FILE" ]; then
@@ -28,7 +35,10 @@ if [ -z "$TS_AUTHKEY" ] && [ ! -s "$TS_STATE_FILE" ]; then
   exit 1
 fi
 
-mkdir -p "$TS_STATE_DIR" "$(dirname "$TS_SOCKET")" "$(dirname "${WH_DB_PATH:-/var/lib/wh/wh.sqlite}")"
+mkdir -p "$TS_STATE_DIR" "$(dirname "$TS_SOCKET")" "$(dirname "${WH_DB_PATH:-/var/lib/wh/wh.sqlite}")" \
+  "$(dirname "$WH_TAILNET_READY_FILE")"
+# Readiness is earned per container start, never inherited.
+rm -f "$WH_TAILNET_READY_FILE"
 
 log "starting tailscaled (kernel mode)"
 tailscaled --state="$TS_STATE_FILE" --socket="$TS_SOCKET" &
@@ -102,6 +112,7 @@ bootstrap_tailnet() {
         ip="$(ts ip -4 2>/dev/null | head -n1 || true)"
         if [ -n "$ip" ]; then
           log "Tailnet ready: $TS_HOSTNAME at $ip"
+          echo "$ip" >"$WH_TAILNET_READY_FILE"
           return 0
         fi
         sleep 1
@@ -161,13 +172,27 @@ log "starting wh-server serve"
 wh-server serve &
 SERVER_PID=$!
 
-set +e
-wait -n -p EXITED_PID "$SERVER_PID" "$TAILSCALED_PID"
-status=$?
-set -e
+watched=("$SERVER_PID" "$TAILSCALED_PID" "$BOOTSTRAP_PID")
+while :; do
+  set +e
+  wait -n -p EXITED_PID "${watched[@]}"
+  status=$?
+  set -e
+  if [ "$EXITED_PID" = "$BOOTSTRAP_PID" ]; then
+    BOOTSTRAP_PID=""
+    if [ "$status" -eq 0 ]; then
+      watched=("$SERVER_PID" "$TAILSCALED_PID")
+      continue
+    fi
+    log "ERROR: Tailnet bootstrap failed (status $status); stopping wh-server"
+    exit 1
+  fi
+  break
+done
 
 if [ "$EXITED_PID" = "$TAILSCALED_PID" ]; then
   log "ERROR: tailscaled exited (status $status); stopping wh-server"
+  [ "$status" -ne 0 ] || status=1
 else
   log "wh-server exited with status $status"
 fi

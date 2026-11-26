@@ -42,6 +42,24 @@ class Principal:
     csrf_token: str | None = None
 
 
+async def credential_valid(deps: Deps, principal: Principal) -> bool:
+    """Whether the principal's credential still authenticates now: the API key is unrevoked or
+    the web session unexpired, and the user is enabled. Long-lived responses (event streams)
+    call this periodically because they authenticated only once."""
+    kind, _, credential_id = principal.actor_id.partition(":")
+    if kind == "api_key":
+        sql = """SELECT 1 FROM api_keys AS k JOIN users AS u ON u.id = k.user_id
+                 WHERE k.id=? AND k.user_id=? AND k.revoked_at IS NULL AND u.disabled=0"""
+        params: tuple[object, ...] = (credential_id, principal.user_id)
+    elif kind == "web_session":
+        sql = """SELECT 1 FROM web_sessions AS s JOIN users AS u ON u.id = s.user_id
+                 WHERE s.id=? AND s.user_id=? AND s.expires_at > ? AND u.disabled=0"""
+        params = (credential_id, principal.user_id, deps.clock())
+    else:
+        return False
+    return await deps.db.fetchone(sql, params) is not None
+
+
 def unauthenticated(message: str = "authentication required") -> ApiError:
     return ApiError(401, "UNAUTHENTICATED", message, headers={"WWW-Authenticate": "Bearer"})
 

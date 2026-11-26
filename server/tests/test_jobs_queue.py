@@ -22,6 +22,7 @@ from wh_server.services import reconcile, runner_staging
 from wh_server.services import usage as usage_service
 from wh_server.services import workers as workers_service
 from wh_server.services.queue import PendingRequest, Resources, RunningClaim, estimate_starts
+from wh_server.ports import TransportResult
 from wh_server.testing.fakes import FakeClock, FakeWorkerTransport
 
 HARNESS = "/home/wh/.wh"
@@ -34,10 +35,11 @@ def runner_asset(deps: Deps) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(RUNNER_SOURCE)
 
-def gpu(index: int, *, util: float | None = 0.0, procs: int | None = 0, valid: bool = True) -> dict[str, Any]:
+def gpu(index: int, *, util: float | None = 0.0, procs: int | None = 0, valid: bool = True,
+        busy: bool | None = False) -> dict[str, Any]:
     return {
         "index": index, "uuid": f"GPU-{index}", "name": "A100", "memory_total_mb": 81920,
-        "memory_used_mb": 10, "utilization_percent": util, "busy": False,
+        "memory_used_mb": 10, "utilization_percent": util, "busy": busy if valid else None,
         "workload_process_count": procs, "display_only": False, "activity_valid": valid,
     }
 
@@ -203,7 +205,7 @@ async def test_gpu_fifo_head_of_line_blocking_and_indices(deps: Deps, setup: dic
 
     writes = [c for c in deps.transport.calls if "python3 -c" in c.command]  # type: ignore[attr-defined]
     env = json.loads(json.loads(writes[0].stdin)["env.json"]["content"])
-    assert env["CUDA_VISIBLE_DEVICES"] == "0"
+    assert env["CUDA_VISIBLE_DEVICES"] == "GPU-0"  # device UUIDs, never ordinals
 
     script_runner(deps, "probe", finished(0), a["id"])
     await reconcile.reconcile_once(deps)
@@ -295,7 +297,7 @@ async def test_log_stream_emits_lines_until_finished(deps: Deps, control: httpx.
     deps.transport.script("if [ -f", stdout=base64.b64encode(b"a\nb\n").decode())  # type: ignore[attr-defined]
     _, token = await identities.api_key(setup["alice"])
     response = await control.get(f"{JOBS}/{job['id']}/logs/stream", headers=bearer(token))
-    assert response.text.startswith("event: log\ndata: a\n\nevent: log\ndata: b\n\n")
+    assert response.text == "event: log\nid: 2\ndata: a\n\nevent: log\nid: 4\ndata: b\n\nevent: end\ndata: finished\n\n"
 
 # ── Reconcile ─────────────────────────────────────────────────────────
 
@@ -611,3 +613,196 @@ async def test_public_board_lists_only_shared_without_commands(
     assert cards[0]["worker"]["group"]["name"] == "shared"
     (entry,) = cards[0]["queue"]["entries"]
     assert "command" not in entry and entry["mine"] is False and entry["owner"] == {"username": "alice"}
+
+# ── Review fixes: ambiguous launches (R2) ─────────────────────────────
+
+async def test_ambiguous_launch_keeps_gpu_claim_until_probe_proves_outcome(
+    deps: Deps, setup: dict[str, Any]
+) -> None:
+    worker = await add_worker(deps, group_id=setup["shared"], gpus=1)
+    transport: FakeWorkerTransport = deps.transport  # type: ignore[assignment]
+    transport.script(runner_prefix(deps, "launch"), exit_code=255, stderr="connection reset")  # no reply
+    a = await submit(deps, setup["alice"], worker, gpu_count=1)
+    assert a["state"] == "starting" and a["gpu_indices"] == [0]  # may be running: claim kept
+    b = await submit(deps, setup["bob"], worker, gpu_count=1)
+    assert b["state"] == "queued"  # GPU 0 is not handed out again
+
+    transport.script(runner_prefix(deps, "probe", a["id"]), exit_code=255, stderr="timeout")
+    await reconcile.reconcile_once(deps)  # an unanswered probe is no evidence either
+    assert (await jobs_repo.get_job(deps.db, a["id"]))["state"] == "starting"
+    assert (await jobs_repo.get_job(deps.db, b["id"]))["state"] == "queued"
+
+    script_runner(deps, "probe", RUNNING, a["id"])  # reconciled by job id
+    await reconcile.reconcile_once(deps)
+    assert (await jobs_repo.get_job(deps.db, a["id"]))["state"] == "running"
+    assert (await jobs_repo.get_job(deps.db, b["id"]))["state"] == "queued"
+
+async def test_ambiguous_launch_fails_only_on_positive_evidence(deps: Deps, setup: dict[str, Any]) -> None:
+    worker = await add_worker(deps, group_id=setup["shared"], gpus=1)
+    script_runner(deps, "launch", {"error": "something odd"})
+    a = await submit(deps, setup["alice"], worker, gpu_count=1)
+    assert a["state"] == "starting"
+    script_runner(deps, "probe", {"state": "launch_failed", "launch_error": {"error": "boom", "at": 1}}, a["id"])
+    script_runner(deps, "launch", RUNNING)
+    b = await submit(deps, setup["bob"], worker, gpu_count=1)
+    assert b["state"] == "queued"
+    await reconcile.reconcile_once(deps)
+    row = await jobs_repo.get_job(deps.db, a["id"])
+    assert row["state"] == "failed" and row["launch_error"] == "boom"
+    assert (await jobs_repo.get_job(deps.db, b["id"]))["state"] == "running"  # GPU released only now
+
+async def test_launch_never_sent_fails_at_once(deps: Deps, setup: dict[str, Any]) -> None:
+    worker = await add_worker(deps, group_id=setup["shared"], gpus=1)
+    deps.transport.script("mkdir -p /home/wh/.wh/bin", exit_code=1, stderr="disk full")  # type: ignore[attr-defined]
+    job = await submit(deps, setup["alice"], worker, gpu_count=1)
+    row = await jobs_repo.get_job(deps.db, job["id"])
+    assert row["state"] == "failed" and "staging the runner failed" in row["launch_error"]
+
+# ── Review fixes: one GPU eligibility rule (R3) ───────────────────────
+
+async def test_dispatch_forecast_and_view_share_gpu_eligibility(
+    deps: Deps, control: httpx.AsyncClient, identities: Identities, setup: dict[str, Any]
+) -> None:
+    worker = await add_worker(deps, group_id=setup["shared"], gpus=2)
+    await set_gpus(deps, worker, [gpu(0, busy=True, procs=1), gpu(1, util=None, procs=None, valid=False)])
+    script_runner(deps, "launch", RUNNING)
+    job = await submit(deps, setup["alice"], worker, gpu_count=1, expected_seconds=60)
+    assert job["state"] == "queued"  # externally busy and unknown-activity GPUs are never free
+
+    _, token = await identities.api_key(setup["alice"])
+    view = (await control.get(f"/api/v1/workers/{worker}", headers=bearer(token))).json()
+    assert [g["usable"] for g in view["gpus"]] == [False, False]
+    board = (await control.get(f"/api/v1/workers/{worker}/queue", headers=bearer(token))).json()
+    assert board["entries"][0]["eta_start"] is None  # forecast agrees with dispatch
+
+    await set_gpus(deps, worker, [gpu(0, busy=True, procs=1), gpu(1)])
+    view = (await control.get(f"/api/v1/workers/{worker}", headers=bearer(token))).json()
+    assert [g["usable"] for g in view["gpus"]] == [False, True]
+    await reconcile.reconcile_once(deps)
+    row = await jobs_repo.get_job(deps.db, job["id"])
+    assert row["state"] == "running" and row["gpu_indices"] == [1]
+    view = (await control.get(f"/api/v1/workers/{worker}", headers=bearer(token))).json()
+    assert view["gpus"][1]["usable"] is False and view["gpus"][1]["allocated_job_id"] == job["id"]
+
+# ── Review fixes: CUDA UUID masks (R7) ────────────────────────────────
+
+async def test_job_env_uses_reported_device_uuids(deps: Deps, setup: dict[str, Any]) -> None:
+    worker = await add_worker(deps, group_id=setup["shared"])
+    await set_gpus(deps, worker, [{**gpu(3), "uuid": "GPU-8f1e"}, {**gpu(5), "uuid": "GPU-77aa"}])
+    script_runner(deps, "launch", RUNNING)
+    job = await submit(deps, setup["alice"], worker, gpu_count=2)
+    assert job["gpu_indices"] == [3, 5]
+    writes = [c for c in deps.transport.calls if "python3 -c" in c.command]  # type: ignore[attr-defined]
+    env = json.loads(json.loads(writes[-1].stdin)["env.json"]["content"])
+    assert env["CUDA_VISIBLE_DEVICES"] == "GPU-8f1e,GPU-77aa"
+
+# ── Review fixes: runner staging (R5) ─────────────────────────────────
+
+async def test_concurrent_first_launches_stage_runner_once(deps: Deps, setup: dict[str, Any]) -> None:
+    import asyncio
+
+    worker = await add_worker(deps, group_id=setup["shared"])
+    transport: FakeWorkerTransport = deps.transport  # type: ignore[assignment]
+    original = transport.run
+
+    async def slow_run(record: Any, command: str, **kwargs: Any) -> Any:
+        await asyncio.sleep(0.01)
+        return await original(record, command, **kwargs)
+
+    transport.run = slow_run  # type: ignore[method-assign]
+    record = await workers_service.get_worker_record(deps.db, worker)
+    await asyncio.gather(*(runner_staging.run_runner(deps, record, ["probe", f"/x{i}"]) for i in range(3)))
+    assert len([c for c in transport.calls if "base64 -d" in c.command]) == 1
+
+    # forced re-uploads never share a temporary pathname
+    await runner_staging.ensure_runner(deps, record, force=True)
+    await runner_staging.ensure_runner(deps, record, force=True)
+    stages = [c.command for c in transport.calls if "base64 -d" in c.command]
+    temporaries = {command.split("base64 -d > ", 1)[1].split(" ", 1)[0] for command in stages}
+    assert len(temporaries) == len(stages) == 3
+
+# ── Review fixes: resumable log stream (R13) ──────────────────────────
+
+def serve_log(deps: Deps, content: list[bytes]) -> None:
+    """Answer log reads from ``content[0]`` honoring the requested byte offset."""
+    import base64
+    import re
+
+    transport: FakeWorkerTransport = deps.transport  # type: ignore[assignment]
+    original = transport.run
+
+    async def run(record: Any, command: str, **kwargs: Any) -> Any:
+        match = re.search(r"tail -c \+(\d+) .* \| head -c (\d+)", command)
+        if match is None:
+            return await original(record, command, **kwargs)
+        start, size = int(match.group(1)) - 1, int(match.group(2))
+        return TransportResult(exit_code=0, stdout=base64.b64encode(content[0][start:start + size]).decode(),
+                               stderr="")
+
+    transport.run = run  # type: ignore[method-assign]
+
+async def test_log_stream_cursor_resume(deps: Deps, control: httpx.AsyncClient,
+                                        identities: Identities, setup: dict[str, Any]) -> None:
+    worker = await add_worker(deps, group_id=setup["shared"])
+    script_runner(deps, "launch", RUNNING)
+    job = await submit(deps, setup["alice"], worker)
+    script_runner(deps, "probe", finished(0), job["id"])
+    await reconcile.reconcile_once(deps)
+    serve_log(deps, [b"a\nbb\nccc\ntail"])
+    _, token = await identities.api_key(setup["alice"])
+    url = f"{JOBS}/{job['id']}/logs/stream"
+    full = (await control.get(url, headers=bearer(token))).text
+    assert full == ("event: log\nid: 2\ndata: a\n\nevent: log\nid: 5\ndata: bb\n\n"
+                    "event: log\nid: 9\ndata: ccc\n\nevent: log\nid: 13\ndata: tail\n\n"
+                    "event: end\ndata: finished\n\n")
+    resumed = (await control.get(url, headers=bearer(token), params={"after": 5})).text
+    assert resumed.startswith("event: log\nid: 9\ndata: ccc\n\n")
+    reconnect = (await control.get(url, headers={**bearer(token), "Last-Event-ID": "9"}, params={"after": 0})).text
+    assert reconnect == "event: log\nid: 13\ndata: tail\n\nevent: end\ndata: finished\n\n"
+    bad = await control.get(url, headers={**bearer(token), "Last-Event-ID": "x"})
+    assert bad.status_code == 422
+
+async def test_log_stream_keepalive_and_complete_lines_only(deps: Deps, setup: dict[str, Any]) -> None:
+    from wh_server.routers.jobs import LogStreamSettings, _log_stream
+
+    worker = await add_worker(deps, group_id=setup["shared"])
+    script_runner(deps, "launch", RUNNING)
+    job = await submit(deps, setup["alice"], worker)
+    content = [b"one\npart"]
+    serve_log(deps, content)
+    ticks = iter(range(0, 10_000, 5))
+    settings = LogStreamSettings(poll_seconds=0, keepalive_seconds=15, monotonic=lambda: float(next(ticks)))
+    stream = _log_stream(deps, job["id"], settings)
+    assert await anext(stream) == "event: log\nid: 4\ndata: one\n\n"
+    assert await anext(stream) == ": keepalive\n\n"  # quiet live job; the partial line is held back
+    content[0] = b"one\npartial\n"
+    assert await anext(stream) == "event: log\nid: 12\ndata: partial\n\n"
+    await stream.aclose()
+
+# ── Review fixes: forecast-affecting edits bump the revision (R19) ────
+
+async def test_expected_seconds_change_invalidates_preview(
+    deps: Deps, control: httpx.AsyncClient, identities: Identities, setup: dict[str, Any]
+) -> None:
+    worker, _, a, b = await _busy_queue(deps, setup)
+    url = f"/api/v1/workers/{worker}/queue"
+    _, bob_token = await identities.api_key(setup["bob"])
+    _, alice_token = await identities.api_key(setup["alice"])
+
+    async def preview() -> str:
+        r = await control.post(f"{url}/preview", headers=bearer(bob_token), json={"job_id": b["id"], "to_position": 1})
+        return r.json()["preview_id"]
+
+    pid = await preview()
+    renamed = await control.patch(f"{JOBS}/{a['id']}", headers=bearer(alice_token), json={"name": "a2"})
+    assert renamed.status_code == 200  # no forecast change: the preview stays valid
+    ok = await control.post(f"{url}/commit", headers=bearer(bob_token), json={"preview_id": pid})
+    assert ok.status_code == 200, ok.text
+
+    # bob (now first) back behind alice: the impacts depend on alice's duration
+    pid = (await control.post(f"{url}/preview", headers=bearer(bob_token),
+                              json={"job_id": b["id"], "to_position": 2})).json()["preview_id"]
+    edited = await control.patch(f"{JOBS}/{a['id']}", headers=bearer(alice_token), json={"expected_seconds": 900})
+    assert edited.status_code == 200
+    stale = await control.post(f"{url}/commit", headers=bearer(bob_token), json={"preview_id": pid})
+    assert stale.status_code == 409 and stale.json()["detail"]["code"] == "QUEUE_CHANGED"

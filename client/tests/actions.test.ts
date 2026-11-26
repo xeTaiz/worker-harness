@@ -205,7 +205,7 @@ test("get_job_logs with follow_seconds streams until the job's stream ends", asy
   fake = startFakeApi({
     "GET /jobs/j-1/logs/stream": () => {
       const stream = sseResponse();
-      stream.send("event: log\ndata: epoch 1\n\nevent: log\ndata: epoch 2\n\n");
+      stream.send(": keepalive\n\nid: 8\nevent: log\ndata: epoch 1\n\nid: 16\nevent: log\ndata: epoch 2\n\nevent: end\ndata: finished\n\n");
       stream.close();
       return stream.response;
     },

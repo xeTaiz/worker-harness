@@ -143,7 +143,7 @@ for (const ssh_host of ["-oProxyCommand=bad", "user@ibex", "ibex:22", "ibex othe
 for (const [field, value] of [
   ["account", "acct\n#SBATCH --exclusive"], ["partition", "gpu --exclusive"], ["qos", ""], ["runtime", "docker"],
   ["runtime_setup", "echo\0x"], ["sif_path", "relative.sif"], ["ssh_config_file", "relative/config"],
-  ["warning_seconds", -1], ["termination_grace_seconds", 0.5], ["poll_seconds", 0], ["max_walltime_seconds", "60"],
+  ["warning_seconds", -1], ["termination_grace_seconds", 0.5], ["termination_grace_seconds", 0], ["poll_seconds", 0], ["max_walltime_seconds", "60"],
 ] as const) {
   test(`invalid value fails: ${field}=${JSON.stringify(value)}`, async () => {
     await save([gpu({ [field]: value })]);

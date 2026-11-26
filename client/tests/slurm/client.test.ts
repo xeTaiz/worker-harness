@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { SlurmClient, type SlurmApi } from "../../src/slurm/client.ts";
 import { hashLeaseToken } from "../../src/slurm/lease.ts";
@@ -81,7 +81,8 @@ test("submit reserves, stages a private run directory, sbatches once and reports
 
   expect(leases).toHaveLength(1);
   expect(leases[0]).toMatchObject({ request_id: "req-1", spec: { launcher: "slurm", gpu_count: 1, walltime_seconds: 3600, slurm: { cluster: "ibex", partition: "gpu" } }, initial_job: { command: "python train.py", gpu_count: 1 } });
-  const runDir = join(research, ".wh-leases", "lease-1");
+  const parent = join(research, ".wh-leases", userInfo().username);
+  const runDir = join(parent, "lease-1");
   expect(result).toEqual({ request_id: "req-1", lease_id: "lease-1", worker_id: "worker-1", initial_job_id: "job-1", scheduler_job_id: "4242", state: "submitted", run_dir: runDir });
 
   const token = await readFile(join(runDir, "lease.token"), "utf8");
@@ -90,7 +91,11 @@ test("submit reserves, stages a private run directory, sbatches once and reports
   expect((await readdir(runDir)).sort()).toEqual(["authkey", "batch.sh", "lease.token", "runtime", "settings.json", "start-wh.sh", "submission-started", "submit.lock", "submitted.json", "wh-allocation.sh"]);
   for (const name of ["authkey", "lease.token", "settings.json"]) expect((await stat(join(runDir, name))).mode & 0o777).toBe(0o600);
   expect((await stat(runDir)).mode & 0o777).toBe(0o700);
+  // Private per-user parent; the shared parent is sticky and open so other cluster accounts can add theirs.
+  expect((await stat(parent)).mode & 0o777).toBe(0o700);
+  expect((await stat(join(research, ".wh-leases"))).mode & 0o7777).toBe(0o1777);
   const settings = JSON.parse(await readFile(join(runDir, "settings.json"), "utf8"));
+  expect(settings.worker_name).toBe("wh-ephemeral-0a1b2c3d");
   expect(settings.storages).toEqual([{ name: "research", host_path: research }, { name: "archive", host_path: archive }]);
 
   const calls = await sbatchCalls();
@@ -98,6 +103,19 @@ test("submit reserves, stages a private run directory, sbatches once and reports
   expect(calls[0]).toContain("--job-name=wh-lease-1");
   expect(calls[0]).toEndWith(`${runDir}/batch.sh`);
   expect(patches).toEqual([{ state: "submitted", scheduler_job_id: "4242", observed_at: 1000 }]);
+});
+
+test("an existing shared .wh-leases parent is used as-is: never chmodded, staging goes into the caller's own child", async () => {
+  // Another cluster account (or the admin) created the shared parent; we must not need to chmod it.
+  const shared = join(research, ".wh-leases");
+  await mkdir(shared);
+  await chmod(shared, 0o755);
+  await mkdir(join(shared, "someone-else"), { mode: 0o700 });
+  const { api } = fakeApi();
+  const result = await new SlurmClient({ api, transport, env, assets, now: () => 1000 }).submit(request, "req-1");
+  expect(result.run_dir).toBe(join(shared, userInfo().username, "lease-1"));
+  expect((await stat(shared)).mode & 0o7777).toBe(0o755);
+  expect((await readdir(shared)).sort()).toEqual(["someone-else", userInfo().username].sort());
 });
 
 test("replaying a completed request_id never reserves or submits again", async () => {

@@ -11,7 +11,7 @@ const assets = { "start-wh.sh": "#!/bin/bash\necho start\n", "wh-allocation.sh":
 const p = profile();
 const resources = sizeResources(p, parseInventory(p, { ...INVENTORY_OUTPUT, observed_at: "2026-11-25T00:00:00Z" }), { gpu_count: 2, walltime_seconds: 7200 });
 const request = { profile: p.id, name: "train", command: "python train.py", gpu_count: 2, walltime_seconds: 7200, cwd: "/data/research/proj" };
-const runDir = "/cluster/research/.wh-leases/lease-1";
+const runDir = "/cluster/research/.wh-leases/alice/lease-1";
 
 test("lease token is 32 random bytes; only its sha256 hex is sent", () => {
   const token = createLeaseToken();
@@ -37,6 +37,13 @@ test("lease creation body follows LeaseCreate with sized resources and the slurm
   expect(buildLeaseCreate("r", "t", bare, { ...request, cwd: undefined }, resources).spec.slurm).toEqual({ cluster: "ibex", partition: "gpu" });
 });
 
+test("settings stage the server hostname as worker_name, never the display name", () => {
+  const display = grant({ lease: { ...grant().lease, spec: { ...grant().lease.spec, name: "gpu_train run #1" } } });
+  const settings = JSON.parse(buildStagingFiles(p, display, "t", resources, runDir, assets)["settings.json"]!);
+  expect(settings.worker_name).toBe("wh-ephemeral-0a1b2c3d");
+  expect(JSON.stringify(settings)).not.toContain("gpu_train");
+});
+
 test("staging writes exactly settings, token, authkey, launcher assets and batch script", () => {
   const files = buildStagingFiles(p, grant(), "the-token", resources, runDir, assets);
   expect(Object.keys(files).sort()).toEqual(["authkey", "batch.sh", "lease.token", "settings.json", "start-wh.sh", "wh-allocation.sh"]);
@@ -44,7 +51,7 @@ test("staging writes exactly settings, token, authkey, launcher assets and batch
   expect(files["authkey"]).toBe("hskey-ephemeral-1");
   expect(files["start-wh.sh"]).toBe(assets["start-wh.sh"]);
   expect(JSON.parse(files["settings.json"]!)).toEqual({
-    version: 1, lease_id: "lease-1", worker_id: "worker-1", worker_name: "train",
+    version: 1, lease_id: "lease-1", worker_id: "worker-1", worker_name: "wh-ephemeral-0a1b2c3d",
     registration_url: "http://100.64.0.1:12888", login_server: "https://wh-hs.example", ts_tags: ["tag:wh-ephemeral"],
     authkey_file: `${runDir}/authkey`, lease_token_file: `${runDir}/lease.token`,
     gpu_count: 2, walltime_seconds: 7200, termination_grace_seconds: 45, runtime: "apptainer",
@@ -120,6 +127,8 @@ test("grant identities and URLs are validated before they become paths or settin
   expect(() => assertGrantShape(grant({ worker_id: "../etc" }))).toThrow("INVALID_LEASE_GRANT");
   expect(() => assertGrantShape(grant({ lease: { ...grant().lease, id: "a/b" } }))).toThrow("INVALID_LEASE_GRANT");
   expect(() => assertGrantShape(grant({ authkey: "" }))).toThrow("INVALID_LEASE_GRANT");
+  // The display name is never a hostname; a non-DNS-label hostname is rejected before staging.
+  for (const hostname of ["gpu_train", "Train", "-wh", "a".repeat(64), ""]) expect(() => assertGrantShape(grant({ hostname }))).toThrow("INVALID_LEASE_GRANT");
   expect(() => assertGrantShape(grant({ login_server: "not a url" }))).toThrow("INVALID_LEASE_GRANT");
   expect(() => assertGrantShape(grant({ orchestrator_registration_url: "file:///etc/passwd" }))).toThrow("INVALID_LEASE_GRANT");
 });

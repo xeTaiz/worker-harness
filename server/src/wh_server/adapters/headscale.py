@@ -6,6 +6,7 @@ Endpoints: ``GET/PUT /api/v1/policy`` (database policy mode),
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -13,16 +14,13 @@ from typing import Any
 
 import httpx
 
+from ..errors import HeadscaleError
 from ..tailnet_tags import ORCHESTRATOR_TAG
 from . import hujson
 
 ORCHESTRATOR_TO_WORKER_PORTS = "*"
 REGISTRATION_PORT = 12888
 SSH_USERS = ["autogroup:nonroot"]
-
-
-class HeadscaleError(RuntimeError):
-    """Headscale rejected a request or returned an unexpected payload."""
 
 
 def worker_tag_rules(tag: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -64,6 +62,7 @@ class HeadscaleHttpClient:
         self._client = client
         self._user = user
         self._now = now
+        self._policy_lock = asyncio.Lock()
 
     @classmethod
     def create(cls, base_url: str, api_key: str, *, user: str) -> HeadscaleHttpClient:
@@ -95,16 +94,20 @@ class HeadscaleHttpClient:
         return body
 
     async def ensure_tag(self, tag: str) -> None:
-        body = await self._request("GET", "/api/v1/policy")
-        raw = body.get("policy") or ""
-        try:
-            policy = hujson.loads(raw)
-        except ValueError as exc:
-            raise HeadscaleError(f"stored policy is not valid HuJSON: {exc}") from exc
-        if not isinstance(policy, dict):
-            raise HeadscaleError("stored policy is not a JSON object")
-        if add_worker_tag(policy, tag, f"{self._user}@"):
-            await self._request("PUT", "/api/v1/policy", json={"policy": json.dumps(policy, indent=2)})
+        # Headscale's policy API has no conditional write: serialize the read-modify-write
+        # in-process (the orchestrator is the only policy writer) and re-read under the lock
+        # so a concurrent caller never PUTs a document missing another caller's tag.
+        async with self._policy_lock:
+            body = await self._request("GET", "/api/v1/policy")
+            raw = body.get("policy") or ""
+            try:
+                policy = hujson.loads(raw)
+            except ValueError as exc:
+                raise HeadscaleError(f"stored policy is not valid HuJSON: {exc}") from exc
+            if not isinstance(policy, dict):
+                raise HeadscaleError("stored policy is not a JSON object")
+            if add_worker_tag(policy, tag, f"{self._user}@"):
+                await self._request("PUT", "/api/v1/policy", json={"policy": json.dumps(policy, indent=2)})
 
     async def _user_id(self) -> str:
         body = await self._request("GET", "/api/v1/user", params={"name": self._user})

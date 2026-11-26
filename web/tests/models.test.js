@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
-  boardCards, installTokenView, isStoppable, jobOutcome, jobRuntime, partitionJobs, queueSections,
-  safeHttpUrl, shellQuote, storageMarkerCommand, verificationSummary, workerCard,
+  boardCards, installTokenView, isStoppable, jobOutcome, jobRuntime, partitionJobs, queueEntryRow, queueSections,
+  safeHttpUrl, shellQuote, storageMarkerCommand, USERNAME_MAX_LENGTH, USERNAME_PATTERN, verificationSummary, workerCard,
 } from "../lib/models.js";
 
 const now = 10_000;
@@ -44,6 +44,11 @@ describe("queueSections", () => {
   test("missing queue yields empty sections", () => {
     expect(queueSections(undefined, now)).toEqual({ active: [], waiting: [] });
   });
+
+  test("entry without position never renders 'null'", () => {
+    const row = queueEntryRow(entry({ position: null, state: "queued" }), now);
+    expect(row.position).toBe("active");
+  });
 });
 
 describe("boardCards", () => {
@@ -71,7 +76,12 @@ describe("workerCard", () => {
   const worker = {
     id: "w", name: "gpu1", kind: "personal", group: { id: "g", name: "personal-ana", kind: "personal" },
     status: "degraded", health_reasons: ["missing storage scratch"], machine_id_hash: "h",
-    gpus: [{ busy: true }, { busy: false, allocated_job_id: "j" }, { busy: false, allocated_job_id: null }],
+    gpus: [
+      { busy: true, allocated_job_id: null, usable: false },
+      { busy: false, allocated_job_id: "j", usable: false },
+      { busy: null, allocated_job_id: null, usable: false },
+      { busy: false, allocated_job_id: null, usable: true },
+    ],
     cpu: { cores: 16, load1: 2.5, used_percent: 10 }, ram: { total_gb: 64, used_gb: 12 },
     storages: [
       { storage_id: "s1", name: "data", path: "/data/data", write_verified_at: now - 120 },
@@ -88,16 +98,31 @@ describe("workerCard", () => {
     expect(card.healthReasons).toEqual(["missing storage scratch"]);
     expect(card.missingStorages).toEqual(["scratch"]);
     expect(card.storages.map((storage) => storage.writeVerified)).toEqual(["verified 2m ago", "not verified"]);
-    expect(card.gpus).toBe("2/3 GPUs busy");
+    expect(card.gpus).toBe("1/4 GPUs free");
+    expect(card.cpu).toBe("16 cores · load 2.5");
+    expect(card.ram).toBe("12/64 GB");
     expect(card.heartbeat).toBe("30s ago");
   });
 
   test("worker that never reported", () => {
     const card = workerCard({ ...worker, gpus: [], cpu: null, ram: null, last_heartbeat: null, status: "offline" }, now);
     expect(card.gpus).toBe("no GPUs");
-    expect(card.cpu).toBe("—");
-    expect(card.heartbeat).toBe("never");
+    expect(card.cpu).toBe("no data yet");
+    expect(card.ram).toBe("no data yet");
+    expect(card.heartbeat).toBe("no data yet");
     expect(card.statusTone).toBe("bad");
+  });
+
+  test("reserved worker with null telemetry fields never prints null", () => {
+    const card = workerCard({
+      ...worker,
+      gpus: [{ busy: null, allocated_job_id: null, usable: null, utilization_percent: null }],
+      cpu: { cores: null, load1: null, used_percent: null }, ram: { total_gb: null, used_gb: null }, last_heartbeat: null,
+    }, now);
+    expect(card.gpus).toBe("0/1 GPUs free");
+    expect(card.cpu).toBe("no data yet");
+    expect(card.ram).toBe("no data yet");
+    expect(JSON.stringify(card)).not.toContain("null");
   });
 });
 
@@ -130,6 +155,14 @@ describe("jobs", () => {
     expect(jobOutcome({ state: "failed", exit_code: 2 })).toBe("exit 2");
     expect(jobOutcome({ state: "lost", exit_code: null })).toBe("lost");
     expect(jobOutcome({ state: "running", exit_code: null })).toBe("—");
+  });
+});
+
+describe("username policy", () => {
+  test("matches the server's 2–32 lowercase/digit/hyphen rule", () => {
+    const valid = (name) => new RegExp(`^(?:${USERNAME_PATTERN})$`, "v").test(name) && name.length <= USERNAME_MAX_LENGTH;
+    expect(["ana", "a1", "build-bot", "0x", `a${"b".repeat(31)}`].every(valid)).toBe(true);
+    expect(["a", "ana_b", "-ana", "Ana", `a${"b".repeat(32)}`].some(valid)).toBe(false);
   });
 });
 

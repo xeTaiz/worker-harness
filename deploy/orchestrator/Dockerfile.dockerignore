@@ -7,6 +7,8 @@
 !worker/**
 !runner/wh_runner.py
 !deploy/orchestrator/entrypoint.sh
+!deploy/orchestrator/healthcheck.sh
+**/*.sif
 **/tests
 **/__pycache__
 **/*.pyc

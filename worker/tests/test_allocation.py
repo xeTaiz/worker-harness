@@ -21,7 +21,7 @@ def allocation(tmp_path, fake_bin):
     (run_dir / "authkey").write_text("tskey\n")
     (run_dir / "lease.token").write_text("whl\n")
     settings = {
-        "lease_id": "L1", "walltime_seconds": 600, "termination_grace_seconds": 2,
+        "lease_id": "L1", "worker_name": "wh-ephemeral-0a1b2c3d", "walltime_seconds": 600, "termination_grace_seconds": 2,
         "runtime": "apptainer", "authkey_file": str(run_dir / "authkey"),
         "lease_token_file": str(run_dir / "lease.token"),
     }
@@ -106,7 +106,7 @@ def test_usr1_checkpoints_only_running_jobs(allocation):
     process.send_signal(signal.SIGTERM)
     assert process.wait(timeout=30) == 143
     assert calls(allocation, "apptainer") == [[
-        "exec", "instance://wh-lease-L1", "python3", "/var/lib/wh/harness/bin/wh_runner-abc.py",
+        "exec", "instance://wh-ephemeral-0a1b2c3d", "python3", "/var/lib/wh/harness/bin/wh_runner-abc.py",
         "signal", "/var/lib/wh/harness/jobs/running-job", "--name", "checkpoint",
     ]]
 
@@ -117,12 +117,30 @@ def test_requeued_allocation_refuses(allocation):
     assert calls(allocation, "start-wh.sh") == []
 
 
-def test_invalid_settings_refuse(allocation):
-    bad = allocation["run"] / "bad.json"
-    bad.write_text(json.dumps({"lease_id": "../x", "walltime_seconds": 1}))
-    process = launch(allocation, settings=bad)
+@pytest.mark.parametrize("bad", [
+    {"lease_id": "../x"},
+    {"termination_grace_seconds": 0},
+    {"termination_grace_seconds": -5},
+    {"worker_name": "my lease"},
+])
+def test_invalid_settings_refuse(allocation, bad):
+    settings = {**json.loads(allocation["settings"].read_text()), **bad}
+    path = allocation["run"] / "bad.json"
+    path.write_text(json.dumps(settings))
+    process = launch(allocation, settings=path)
     assert process.wait(timeout=30) == 1
     assert calls(allocation, "start-wh.sh") == []
+
+
+def test_one_second_grace_is_the_minimum_and_accepted(allocation):
+    settings = json.loads(allocation["settings"].read_text())
+    settings["termination_grace_seconds"] = 1
+    allocation["settings"].write_text(json.dumps(settings))
+    process = launch(allocation)
+    wait_for(lambda: calls(allocation, "start-wh.sh"))
+    process.send_signal(signal.SIGTERM)
+    assert process.wait(timeout=30) == 143
+    assert Path(allocation["env"]["FAKE_STOPPED"]).read_text().strip() == "1"
 
 
 def test_unresponsive_worker_is_killed_after_grace(allocation, tmp_path):
@@ -138,5 +156,6 @@ def test_unresponsive_worker_is_killed_after_grace(allocation, tmp_path):
     process.send_signal(signal.SIGTERM)
     assert process.wait(timeout=60) == 143
     assert time.monotonic() - started < 40
-    assert ["instance", "stop", "--force", "wh-lease-L1"] in calls(allocation, "apptainer")
+    # The instance carries the Tailnet hostname, as start-wh.sh names it.
+    assert ["instance", "stop", "--force", "wh-ephemeral-0a1b2c3d"] in calls(allocation, "apptainer")
     assert os.path.exists(allocation["run"] / "settings.json")

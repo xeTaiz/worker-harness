@@ -23,6 +23,7 @@ from ..repos import groups as groups_repo
 from ..repos import install_tokens as tokens_repo
 from ..repos import storages as storages_repo
 from ..repos import users as users_repo
+from ..repos import workers as workers_repo
 from ..tailnet_tags import EPHEMERAL_TAG
 from ..views import StorageView
 from . import leases as leases_service
@@ -30,7 +31,6 @@ from . import leases as leases_service
 DEFAULT_TTL_SECONDS = 3600
 MAX_TTL_SECONDS = 7 * 24 * 3600
 PERSISTENT_KEY_SECONDS = 3600
-EPHEMERAL_KEY_SLACK_SECONDS = 3600
 INSTALL_TEMPLATE = Path("worker/install/install.sh.tmpl")
 START_SCRIPT = Path("worker/start-wh.sh")
 SERVICE_TEMPLATE = Path("worker/install/wh-worker.service.tmpl")
@@ -159,15 +159,16 @@ async def redeem(deps: Deps, token: str, req: RedeemRequest) -> dict[str, Any]:
         raise not_found("install token")
     ephemeral = preview["kind"] == "ephemeral"
     tag = EPHEMERAL_TAG if ephemeral else group["tailnet_tag"]
-    # Make sure the tag exists in the policy before a node joins with it (idempotent).
+    # Make sure the tag exists in the policy before a node joins with it (idempotent). Tags are
+    # ensured here, lazily, rather than when users or groups are created (CONTRACTS §3).
     await deps.headscale.ensure_tag(tag)
 
-    # Mint the key before consuming so a Headscale failure does not burn the token; a
+    # Mint the key before consuming so a Headscale failure (502) does not burn the token; a
     # losing concurrent redeem leaves only an unused single-use key that expires on its own.
     if ephemeral:
+        lease_spec = leases_service.LeaseSpec.model_validate(preview["lease_spec"])
         authkey = await deps.headscale.create_preauth_key(
-            tags=[tag], ephemeral=True, reusable=False,
-            expires_in_seconds=int(preview["lease_spec"]["walltime_seconds"]) + EPHEMERAL_KEY_SLACK_SECONDS,
+            tags=[tag], ephemeral=True, reusable=False, expires_in_seconds=lease_spec.max_pending_seconds,
         )
     else:
         authkey = await deps.headscale.create_preauth_key(
@@ -190,9 +191,12 @@ async def redeem(deps: Deps, token: str, req: RedeemRequest) -> dict[str, Any]:
 
     if lease is not None:
         worker_kind = "ephemeral"
+        worker_id = lease["worker_id"]
         worker_name = lease["spec"]["name"]
     else:
+        # The server assigns the persistent worker's id; the row is created on first registration.
         worker_kind = "personal" if group["kind"] == "personal" else "shared"
+        worker_id = str(uuid.uuid4())
         worker_name = req.hostname
     bundle: dict[str, Any] = {
         "authkey": authkey,
@@ -201,7 +205,9 @@ async def redeem(deps: Deps, token: str, req: RedeemRequest) -> dict[str, Any]:
         "orchestrator_registration_url": deps.config.registration_url,
         "worker_kind": worker_kind,
         "group_id": group["id"],
+        "worker_id": worker_id,
         "worker_name": worker_name,
+        "hostname": workers_repo.worker_hostname(worker_kind, worker_id),
         "image": deps.config.worker_image,
         "required_storages": [StorageView.of(storage).model_dump() for storage in required],
         "files": files,

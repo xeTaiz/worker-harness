@@ -51,7 +51,7 @@ FAKE_APPTAINER = REPO / "worker" / "tests" / "fake_apptainer.sh"
 PASSWORD = "correct horse battery"
 PEER = "127.0.0.1"
 WORKER_ADDRESS = "100.64.0.7"  # the personal worker's Tailnet IPv4 (proxied to loopback)
-IMAGE = "xetaiz/wh-worker:forreal"
+IMAGE = "oras://docker.io/xetaiz/wh-worker:forreal-sif"
 T = TypeVar("T")
 
 # Fake CLIs append `[name, *argv]` as one JSON line to $FAKE_LOG.
@@ -301,7 +301,6 @@ def world(stack: Stack, tmp: Path) -> Iterator[World]:
     stack.call(identity.bootstrap_admin(
         stack.deps.db, username="root", display_name="Root",
         password_hash=stack.call(stack.deps.passwords.hash(PASSWORD)), now=time.time(),
-        headscale=stack.headscale,
     ))
     login = world.http.post("/api/v1/auth/login", json={"username": "root", "password": PASSWORD},
                             headers={"Origin": stack.url})
@@ -319,7 +318,6 @@ def world(stack: Stack, tmp: Path) -> Iterator[World]:
     assert enrolled.json()["orchestrator_url"] == stack.url
     world.alice = enrolled.json()["user"]
     world.token = enrolled.json()["api_key"]["token"]
-    assert "tag:wh-personal-alice" in stack.headscale.tags
 
     # A storage required by alice's personal group, visible to her worker.
     world.storage = world.admin("POST", "/admin/storages", expect=201, json={"name": "datasets"})
@@ -605,7 +603,10 @@ def installer_host(world: World, name: str) -> tuple[dict[str, str], Path]:
     fake_bin = root / "bin"
     for tool in ("systemctl", "systemd-run"):
         executable(fake_bin / tool, RECORD_ARGV)
-    executable(fake_bin / "apptainer", RECORD_ARGV + 'if [ "$1" = pull ]; then echo sif >"$3"; fi\n')
+    executable(fake_bin / "apptainer", RECORD_ARGV + 'case "$1" in\n'
+               '  pull) echo sif >"$3" ;;\n'
+               '  inspect) echo \'exec /usr/local/bin/wh-entrypoint "$@"\' ;;\n'
+               "esac\n")
     executable(fake_bin / "nvidia-smi", "#!/bin/sh\nexit 9\n")
     home = root / "home"
     home.mkdir(parents=True)
@@ -657,17 +658,24 @@ def test_persistent_installer_consumes_the_real_bundle(world: World, stack: Stac
     assert worker["registration_url"] == stack.registration_url
     assert worker["login_server"] == "https://hs.wh.test"
     assert worker["tags"] == ["tag:wh-personal-alice"]
+    # Tailnet hostname is the server-generated label; the host name is only displayed.
+    assert worker["worker_name"] == f"wh-personal-{worker['worker_id'].replace('-', '')[:8]}"
     assert (config / "authkey").read_text().strip() == f"hskey-{len(stack.headscale.preauth_keys)}"
     assert stack.headscale.preauth_keys[-1].tags == ("tag:wh-personal-alice",)
+    assert "tag:wh-personal-alice" in stack.headscale.tags  # ensured at redeem
     assert not stack.headscale.preauth_keys[-1].ephemeral
     assert "datasets" in result.stderr  # required storage listed
     calls = read_calls(root / "calls.jsonl")
-    assert ["apptainer", "pull", "--force", str(share / "images" / "wh-worker.sif.tmp"), f"docker://{IMAGE}"] in calls
+    assert ["apptainer", "pull", "--force", str(share / "images" / "wh-worker.sif.tmp"), IMAGE] in calls
+    assert ["apptainer", "inspect", "--startscript", str(share / "images" / "wh-worker.sif.tmp")] in calls
     assert calls[-1] == ["systemctl", "--user", "restart", "wh-worker.service"]
 
     start = run_start_wh(env, root)
     container_env = env_file(Path(start[start.index("--env-file") + 1]))
     assert container_env["WH_REGISTRATION_URL"] == stack.registration_url
+    assert container_env["WH_WORKER_ID"] == worker["worker_id"]
+    assert container_env["WH_WORKER_NAME"] == worker["worker_name"]
+    assert start[-1] == worker["worker_name"]
     assert container_env["WH_TS_TAGS"] == "tag:wh-personal-alice"
     assert container_env["WH_LOGIN_SERVER"] == "https://hs.wh.test"
     assert f"{config / 'authkey'}:/etc/wh/authkey:ro" in start
@@ -687,10 +695,13 @@ def test_ephemeral_installer_consumes_the_real_bundle(world: World, stack: Stack
     assert settings["worker_id"] == lease["worker_id"]
     assert settings["registration_url"] == stack.registration_url
     assert stack.headscale.preauth_keys[-1].ephemeral
+    assert "tag:wh-ephemeral" in stack.headscale.tags  # ensured at redeem
 
     start = run_start_wh(env, root, "--lease", str(lease_dir / "settings.json"))
     container_env = env_file(Path(start[start.index("--env-file") + 1]))
     assert container_env["WH_WORKER_ID"] == lease["worker_id"]
+    assert settings["worker_name"] == f"wh-ephemeral-{lease['worker_id'].replace('-', '')[:8]}"
+    assert container_env["WH_WORKER_NAME"] == settings["worker_name"] == start[-1]
     assert container_env["WH_LEASE_ID"] == lease_id
     assert container_env["WH_TS_TAGS"] == "tag:wh-ephemeral"
     assert f"{lease_dir / 'lease.token'}:/etc/wh/lease.token:ro" in start

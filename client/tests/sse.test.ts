@@ -128,31 +128,53 @@ describe("followEvents", () => {
 });
 
 describe("followJobLogs", () => {
-  test("resumes after the last log id on a transport failure and ends when the server closes the stream", async () => {
+  function streamingFetch(responses: (() => Response)[], calls: { url: URL; headers: Headers }[]) {
+    return async (input: string, init: RequestInit) => {
+      calls.push({ url: new URL(input), headers: new Headers(init.headers) });
+      return responses[calls.length - 1]!();
+    };
+  }
+  const sse = (body: ConstructorParameters<typeof Response>[0]) => new Response(body, { headers: { "content-type": "text/event-stream" } });
+
+  test("resumes after the last byte offset on a transport failure and ends at event: end", async () => {
     const calls: { url: URL; headers: Headers }[] = [];
     const encoder = new TextEncoder();
-    const fetchStub = async (input: string, init: RequestInit) => {
-      calls.push({ url: new URL(input), headers: new Headers(init.headers) });
-      if (calls.length > 1) return new Response("id: 3\nevent: log\ndata: third\n\n", { headers: { "content-type": "text/event-stream" } });
+    const resetting = () => {
       // Frames arrive, then the connection resets mid-stream on the next read.
       let reads = 0;
-      const body = new ReadableStream<Uint8Array>({
+      return sse(new ReadableStream<Uint8Array>({
         pull(controller) {
           reads += 1;
-          if (reads === 1) controller.enqueue(encoder.encode("id: 1\nevent: log\ndata: first\n\nid: 2\nevent: log\ndata: second\n\n"));
+          if (reads === 1) controller.enqueue(encoder.encode(": keepalive\n\nid: 6\nevent: log\ndata: first\n\nid: 13\nevent: log\ndata: second\n\n"));
           else controller.error(new Error("connection reset"));
         },
-      });
-      return new Response(body, { headers: { "content-type": "text/event-stream" } });
+      }));
     };
-    const api = new WhApi({ connection: () => ({ baseUrl: "http://127.0.0.1:9", apiKey: TEST_KEY }), fetch: fetchStub });
+    // The server replays from the cursor; a frame at or before it is never redelivered.
+    const resumed = () => sse(": keepalive\n\nid: 13\nevent: log\ndata: second\n\nid: 19\nevent: log\ndata: third\n\nevent: end\ndata: finished\n\n");
+    const api = new WhApi({ connection: () => ({ baseUrl: "http://127.0.0.1:9", apiKey: TEST_KEY }), fetch: streamingFetch([resetting, resumed], calls) });
     const lines: string[] = [];
     const errors: unknown[] = [];
     await followJobLogs(api, "j1", { signal: new AbortController().signal, reconnectMs: 1, onError: (e) => void errors.push(e), onLine: (l) => void lines.push(l) });
     expect(lines).toEqual(["first", "second", "third"]);
     expect(errors).toHaveLength(1);
     expect(calls.map((c) => c.url.pathname)).toEqual(["/api/v1/jobs/j1/logs/stream", "/api/v1/jobs/j1/logs/stream"]);
-    expect(calls.map((c) => c.url.searchParams.get("after"))).toEqual([null, "2"]);
-    expect(calls[1].headers.get("last-event-id")).toBe("2");
+    expect(calls.map((c) => c.url.searchParams.get("after"))).toEqual([null, "13"]);
+    expect(calls[1]!.headers.get("last-event-id")).toBe("13");
+  });
+
+  test("a clean close without event: end reconnects from the cursor instead of returning early", async () => {
+    const calls: { url: URL; headers: Headers }[] = [];
+    const api = new WhApi({
+      connection: () => ({ baseUrl: "http://127.0.0.1:9", apiKey: TEST_KEY }),
+      fetch: streamingFetch([
+        () => sse("id: 4\nevent: log\ndata: abc\n\n: keepalive\n\n"),
+        () => sse("event: end\ndata: finished\n\n"),
+      ], calls),
+    });
+    const lines: string[] = [];
+    await followJobLogs(api, "j1", { signal: new AbortController().signal, reconnectMs: 1, onError: () => {}, onLine: (l) => void lines.push(l) });
+    expect(lines).toEqual(["abc"]);
+    expect(calls.map((c) => c.url.searchParams.get("after"))).toEqual([null, "4"]);
   });
 });

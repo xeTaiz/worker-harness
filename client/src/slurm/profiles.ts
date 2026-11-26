@@ -203,7 +203,7 @@ export function parseClusterProfiles(document: unknown, configPath?: string): Cl
       partition: token(source.partition, field("partition")),
       max_walltime_seconds: integer(source.max_walltime_seconds, field("max_walltime_seconds"), 1),
       warning_seconds: integer(source.warning_seconds === undefined ? 120 : source.warning_seconds, field("warning_seconds"), 0),
-      termination_grace_seconds: integer(source.termination_grace_seconds === undefined ? 30 : source.termination_grace_seconds, field("termination_grace_seconds"), 0),
+      termination_grace_seconds: integer(source.termination_grace_seconds === undefined ? 30 : source.termination_grace_seconds, field("termination_grace_seconds"), 1),
       poll_seconds: integer(source.poll_seconds === undefined ? 15 : source.poll_seconds, field("poll_seconds"), 1),
     };
     if (source.account !== undefined) profile.account = token(source.account, field("account"));

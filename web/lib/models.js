@@ -40,7 +40,7 @@ export function queueEntryRow(entry, now) {
   const active = ACTIVE_QUEUE_STATES.has(entry.state);
   return {
     jobId: entry.job_id,
-    position: active ? "active" : String(entry.position),
+    position: active || entry.position == null ? "active" : String(entry.position),
     owner: entry.owner?.username ?? "—",
     name: entry.name,
     gpus: entry.gpu_count,
@@ -84,10 +84,27 @@ export function boardCards(board, now) {
     });
 }
 
+/** Server-side eligibility (`Gpu.usable`); unknown activity is never counted as free. */
 export function gpuSummary(gpus) {
   if (!gpus?.length) return "no GPUs";
-  const busy = gpus.filter((gpu) => gpu.busy || gpu.allocated_job_id).length;
-  return `${busy}/${gpus.length} GPUs busy`;
+  const free = gpus.filter((gpu) => gpu.usable === true).length;
+  return `${free}/${gpus.length} GPUs free`;
+}
+
+const NO_DATA = "no data yet";
+
+function known(...values) {
+  return values.every((value) => typeof value === "number" && Number.isFinite(value));
+}
+
+function cpuText(cpu) {
+  if (!cpu || !known(cpu.cores)) return NO_DATA;
+  return known(cpu.load1) ? `${cpu.cores} cores · load ${cpu.load1}` : `${cpu.cores} cores`;
+}
+
+function ramText(ram) {
+  if (!ram || !known(ram.total_gb)) return NO_DATA;
+  return known(ram.used_gb) ? `${ram.used_gb}/${ram.total_gb} GB` : `${ram.total_gb} GB`;
 }
 
 /** WorkerView → card data. */
@@ -107,9 +124,9 @@ export function workerCard(worker, now) {
       writeVerified: storage.write_verified_at == null ? "not verified" : `verified ${relativeTime(storage.write_verified_at, now)}`,
     })),
     gpus: gpuSummary(worker.gpus),
-    cpu: worker.cpu ? `${worker.cpu.cores} cores · load ${worker.cpu.load1}` : "—",
-    ram: worker.ram ? `${worker.ram.used_gb}/${worker.ram.total_gb} GB` : "—",
-    heartbeat: relativeTime(worker.last_heartbeat, now),
+    cpu: cpuText(worker.cpu),
+    ram: ramText(worker.ram),
+    heartbeat: worker.last_heartbeat == null ? NO_DATA : relativeTime(worker.last_heartbeat, now),
   };
 }
 
@@ -188,3 +205,10 @@ export function installTokenView(token, now) {
 export function inviteView(invite, now) {
   return { code: invite.code, expires: `expires ${relativeTime(invite.expires_at, now)}` };
 }
+
+/**
+ * Same policy as the server's `USERNAME_PATTERN` (auth/credentials.py): 2–32 chars.
+ * The hyphen is escaped because HTML `pattern` compiles with the `v` flag.
+ */
+export const USERNAME_PATTERN = "[a-z0-9][a-z0-9\\-]{1,31}";
+export const USERNAME_MAX_LENGTH = 32;

@@ -14,6 +14,7 @@ from ..repos import jobs as jobs_repo
 from ..repos import storages as storages_repo
 from ..repos import workers as workers_repo
 from ..services import leases as leases_service
+from . import gpu_eligibility
 from ..views import StorageView
 
 OFFLINE_AFTER_SECONDS = 120.0
@@ -79,7 +80,11 @@ async def _worker_view(conn: Conn, principal: Principal, row: Row) -> dict[str, 
     required = await storages_repo.list_group_storages(conn, row["group_id"])
     allocated = await jobs_repo.allocated_gpus(conn, row["id"])
     gpus = [
-        {**{field: gpu.get(field) for field in GPU_VIEW_FIELDS}, "allocated_job_id": allocated.get(gpu.get("index"))}
+        {
+            **{field: gpu.get(field) for field in GPU_VIEW_FIELDS},
+            "allocated_job_id": allocated.get(gpu.get("index")),
+            "usable": gpu_eligibility.gpu_usable(gpu, allocated),
+        }
         for gpu in row["gpus"]
     ]
     show_machine = row["kind"] == "personal" and row["owner_user_id"] == principal.user_id
@@ -87,14 +92,16 @@ async def _worker_view(conn: Conn, principal: Principal, row: Row) -> dict[str, 
     return {
         "id": row["id"],
         "name": row["name"],
+        "hostname": workers_repo.worker_hostname(row["kind"], row["id"]),
         "kind": row["kind"],
         "group": {"id": group["id"], "name": group["name"], "kind": group["kind"]},
         "status": row["status"],
         "health_reasons": row["health_reasons"],
         "machine_id_hash": row["machine_id_hash"] if show_machine else None,
         "gpus": gpus,
-        "cpu": {key: row["cpu"].get(key) for key in ("cores", "load1", "used_percent")},
-        "ram": {key: row["ram"].get(key) for key in ("total_gb", "used_gb")},
+        # Null until the first heartbeat (a reserved lease worker has no telemetry yet).
+        "cpu": {key: row["cpu"].get(key) for key in ("cores", "load1", "used_percent")} if row["cpu"] else None,
+        "ram": {key: row["ram"].get(key) for key in ("total_gb", "used_gb")} if row["ram"] else None,
         "storages": observed,
         "missing_storages": [
             StorageView.of(storage).model_dump() for storage in required if storage["id"] not in seen

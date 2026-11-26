@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+import time
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Header, Query
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..auth.principal import Principal, require_user
 from ..deps import Deps, get_deps
+from ..errors import ApiError
 from ..repos import jobs as jobs_repo
 from ..services import jobs as jobs_service
 from ..services import runner_staging
@@ -33,6 +35,8 @@ class StopRequest(BaseModel):
 @dataclass(frozen=True)
 class LogStreamSettings:
     poll_seconds: float = 1.0
+    keepalive_seconds: float = 15.0
+    monotonic: Callable[[], float] = time.monotonic
 
 def get_log_stream_settings() -> LogStreamSettings:
     return LogStreamSettings()
@@ -87,10 +91,21 @@ async def logs(
 ) -> dict[str, Any]:
     return await jobs_service.job_logs(deps, principal, job_id, tail)
 
-async def _log_stream(deps: Deps, job_id: str, settings: LogStreamSettings) -> AsyncIterator[str]:
-    """Poll the log by byte offset; complete lines become ``event: log`` frames; ends after the job."""
-    offset = 0
-    pending = b""
+def _log_frame(line: bytes, cursor: int) -> str:
+    return f"event: log\nid: {cursor}\ndata: {line.decode(errors='replace')}\n\n"
+
+async def _log_stream(
+    deps: Deps, job_id: str, settings: LogStreamSettings, start: int = 0
+) -> AsyncIterator[str]:
+    """Poll the log by byte offset; complete lines become ``event: log`` frames whose ``id``
+    is the byte offset just after the line (the resume cursor); ends after the job.
+
+    ``start`` must be a cursor this stream emitted (a complete-line boundary). While
+    nothing is emitted for ``keepalive_seconds`` an SSE comment keeps proxies open.
+    """
+    cursor = start  # offset just after the last emitted line
+    pending = b""  # bytes read after ``cursor`` that do not end a line yet
+    last_sent = settings.monotonic()
     while True:
         job = await jobs_repo.get_job(deps.db, job_id)
         if job is None:
@@ -99,30 +114,49 @@ async def _log_stream(deps: Deps, job_id: str, settings: LogStreamSettings) -> A
         record = await workers_service.get_worker_record(deps.db, job["worker_id"]) if job["worker_id"] else None
         chunk = b""
         if record is not None and job["state"] not in ("queued", "waiting_for_worker"):
-            chunk = await runner_staging.log_chunk(deps, record, job_id, offset) or b""
-        offset += len(chunk)
+            chunk = await runner_staging.log_chunk(deps, record, job_id, cursor + len(pending)) or b""
         pending += chunk
         *lines, pending = pending.split(b"\n")
         for line in lines:
-            yield f"event: log\ndata: {line.decode(errors='replace')}\n\n"
+            cursor += len(line) + 1
+            yield _log_frame(line, cursor)
+            last_sent = settings.monotonic()
         if finished and len(chunk) < runner_staging.LOG_CHUNK_BYTES:
             if pending:
-                yield f"event: log\ndata: {pending.decode(errors='replace')}\n\n"
+                yield _log_frame(pending, cursor + len(pending))
             yield f"event: end\ndata: {job['state']}\n\n"
             return
         if len(chunk) < runner_staging.LOG_CHUNK_BYTES:
+            if settings.monotonic() - last_sent >= settings.keepalive_seconds:
+                yield ": keepalive\n\n"
+                last_sent = settings.monotonic()
             await asyncio.sleep(settings.poll_seconds)
+
+def _resume_cursor(after: int | None, last_event_id: str | None) -> int:
+    """``Last-Event-ID`` (set by a reconnecting EventSource) wins over ``?after``."""
+    if last_event_id is not None and last_event_id.strip():
+        try:
+            value = int(last_event_id.strip())
+        except ValueError:
+            raise ApiError(422, "INVALID_CURSOR", "Last-Event-ID must be a byte offset") from None
+        if value < 0:
+            raise ApiError(422, "INVALID_CURSOR", "Last-Event-ID must be a byte offset")
+        return value
+    return after or 0
 
 @router.get("/{job_id}/logs/stream")
 async def stream_logs(
     job_id: str,
+    after: int | None = Query(default=None, ge=0),
+    last_event_id: str | None = Header(default=None),
     principal: Principal = Depends(require_user),
     deps: Deps = Depends(get_deps),
     settings: LogStreamSettings = Depends(get_log_stream_settings),
 ) -> StreamingResponse:
     await jobs_service.readable_job(deps.db, principal, job_id)
+    start = _resume_cursor(after, last_event_id)
     return StreamingResponse(
-        _log_stream(deps, job_id, settings),
+        _log_stream(deps, job_id, settings, start),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

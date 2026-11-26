@@ -30,19 +30,45 @@ export function workerLabel(worker: WorkerView, localHash: string | null): strin
   return `${worker.name} [${tags.join(", ")}]`;
 }
 
+const NO_DATA = "no data yet";
+
+function known(value: number | null | undefined): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+/** Free = the server's `usable` predicate; unknown activity (`busy: null`) is never free. */
 function gpuSummary(worker: WorkerView): string {
   if (worker.gpus.length === 0) return "no GPUs";
-  const free = worker.gpus.filter((gpu) => !gpu.busy && gpu.allocated_job_id === null).length;
-  const models = [...new Set(worker.gpus.map((gpu) => gpu.name))].join("/");
+  const free = worker.gpus.filter((gpu) => gpu.usable === true).length;
+  const models = [...new Set(worker.gpus.map((gpu) => gpu.name ?? "unknown model"))].join("/");
   return `${free}/${worker.gpus.length} GPUs free (${models})`;
+}
+
+function cpuSummary(cpu: WorkerView["cpu"]): string {
+  if (!cpu || !known(cpu.cores)) return `CPU ${NO_DATA}`;
+  const used = known(cpu.used_percent) ? ` ${cpu.used_percent.toFixed(0)}% used` : "";
+  const load = known(cpu.load1) ? ` (load1 ${cpu.load1.toFixed(1)})` : "";
+  return `CPU ${cpu.cores} cores${used}${load}`;
+}
+
+function ramSummary(ram: WorkerView["ram"]): string {
+  if (!ram || !known(ram.total_gb)) return `RAM ${NO_DATA}`;
+  return known(ram.used_gb) ? `RAM ${ram.used_gb.toFixed(0)}/${ram.total_gb.toFixed(0)} GB` : `RAM ${ram.total_gb.toFixed(0)} GB`;
+}
+
+function gpuState(gpu: WorkerView["gpus"][number]): string {
+  if (gpu.usable === true) return "free";
+  if (gpu.allocated_job_id) return `job=${gpu.allocated_job_id}`;
+  if (gpu.busy === true) return "busy";
+  if (gpu.busy === null) return "activity unknown";
+  return "not usable";
 }
 
 export function formatWorkerLine(worker: WorkerView, localHash: string | null): string {
   const health = worker.health_reasons.length ? ` — ${worker.health_reasons.join("; ")}` : "";
   return (
-    `${workerLabel(worker, localHash)} ${worker.status} id=${worker.id}: ${gpuSummary(worker)}, ` +
-    `CPU ${worker.cpu.cores} cores ${worker.cpu.used_percent.toFixed(0)}% used (load1 ${worker.cpu.load1.toFixed(1)}), ` +
-    `RAM ${worker.ram.used_gb.toFixed(0)}/${worker.ram.total_gb.toFixed(0)} GB${health}`
+    `${workerLabel(worker, localHash)} ${worker.status} id=${worker.id} host=${worker.hostname}: ${gpuSummary(worker)}, ` +
+    `${cpuSummary(worker.cpu)}, ${ramSummary(worker.ram)}${health}`
   );
 }
 
@@ -52,12 +78,12 @@ export function formatWorkers(workers: WorkerView[], localHash: string | null): 
 }
 
 export function formatWorkerDetail(worker: WorkerView, localHash: string | null): string {
-  const lines = [formatWorkerLine(worker, localHash), `last heartbeat: ${time(worker.last_heartbeat)}`];
+  const heartbeat = worker.last_heartbeat === null ? NO_DATA : time(worker.last_heartbeat);
+  const lines = [formatWorkerLine(worker, localHash), `last heartbeat: ${heartbeat}`];
   for (const gpu of worker.gpus) {
-    const owner = gpu.allocated_job_id ? ` job=${gpu.allocated_job_id}` : "";
-    lines.push(
-      `  GPU ${gpu.index} ${gpu.name}: ${gpu.memory_used_mb}/${gpu.memory_total_mb} MB, ${gpu.utilization_percent}% util${gpu.busy ? ", busy" : ""}${owner}`,
-    );
+    const memory = known(gpu.memory_used_mb) && known(gpu.memory_total_mb) ? `${gpu.memory_used_mb}/${gpu.memory_total_mb} MB` : `memory ${NO_DATA}`;
+    const util = known(gpu.utilization_percent) ? `${gpu.utilization_percent}% util` : `util ${NO_DATA}`;
+    lines.push(`  GPU ${gpu.index} ${gpu.name ?? "unknown model"}: ${memory}, ${util}, ${gpuState(gpu)}`);
   }
   for (const storage of worker.storages) {
     const verified = storage.write_verified_at === null ? "write not verified" : `write verified ${time(storage.write_verified_at)}`;
@@ -100,7 +126,7 @@ export function formatQueue(board: QueueBoard): string {
   for (const entry of board.entries) {
     const mine = entry.mine ? " (mine)" : "";
     lines.push(
-      `  ${entry.position}. ${entry.name} job=${entry.job_id} ${entry.state} by ${entry.owner.username}${mine}, ` +
+      `  ${entry.position === null ? "active" : `${entry.position}.`} ${entry.name} job=${entry.job_id} ${entry.state} by ${entry.owner.username}${mine}, ` +
         `${entry.gpu_count} GPU, expected ${duration(entry.expected_seconds)}, eta ${time(entry.eta_start)}`,
     );
   }

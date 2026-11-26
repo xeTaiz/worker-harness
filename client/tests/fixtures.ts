@@ -5,13 +5,14 @@ export function worker(overrides: Partial<WorkerView> = {}): WorkerView {
   return {
     id: "w-1",
     name: "gpu-box",
+    hostname: "wh-shared-0a1b2c3d",
     kind: "shared",
     group: { id: "g-shared", name: "shared", kind: "shared" },
     status: "online",
     health_reasons: [],
     machine_id_hash: null,
     gpus: [
-      { index: 0, uuid: "GPU-0", name: "A100", memory_total_mb: 40000, memory_used_mb: 0, utilization_percent: 0, busy: false, allocated_job_id: null },
+      { index: 0, uuid: "GPU-0", name: "A100", memory_total_mb: 40000, memory_used_mb: 0, utilization_percent: 0, busy: false, allocated_job_id: null, usable: true },
     ],
     cpu: { cores: 16, load1: 0.5, used_percent: 3 },
     ram: { total_gb: 64, used_gb: 8 },

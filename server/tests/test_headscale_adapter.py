@@ -163,3 +163,32 @@ async def test_unknown_headscale_user_is_an_error(server: FakeHeadscale) -> None
             tags=[], ephemeral=False, reusable=False, expires_in_seconds=60
         )
     await http.aclose()
+
+
+async def test_concurrent_ensure_tag_keeps_every_tag(server: FakeHeadscale) -> None:
+    """R9: concurrent read-modify-writes are serialized, so no tag owner is lost."""
+    import asyncio
+
+    async def slow_handler(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.01)  # let the other caller interleave between GET and PUT
+        return server.handler(request)
+
+    http = httpx.AsyncClient(
+        base_url=BASE, headers={"Authorization": "Bearer hs-api-key"}, transport=httpx.MockTransport(slow_handler)
+    )
+    client = HeadscaleHttpClient(http, user="wh")
+    tags = [f"tag:wh-worker-g{i}" for i in range(5)]
+    await asyncio.gather(*(client.ensure_tag(tag) for tag in tags))
+    await http.aclose()
+    owners = json.loads(server.policy)["tagOwners"]
+    assert set(tags) <= set(owners)
+
+
+async def test_transport_errors_surface_as_headscale_error() -> None:
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    http = httpx.AsyncClient(base_url=BASE, transport=httpx.MockTransport(refuse))
+    with pytest.raises(HeadscaleError, match="connection refused"):
+        await HeadscaleHttpClient(http, user="wh").ensure_tag("tag:wh-worker-x")
+    await http.aclose()

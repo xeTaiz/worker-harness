@@ -1,6 +1,8 @@
-# Worker Harness worker image. Build from the repository's worker/ directory:
-#   docker build -f image/Dockerfile -t xetaiz/wh-worker:forreal .
-#   apptainer build wh-worker.sif docker-daemon://xetaiz/wh-worker:forreal
+# Worker Harness worker OCI build base (CONTRACTS §1). Not run directly:
+# worker/image/build-sif.sh builds this as xetaiz/wh-worker:forreal, then the
+# worker SIF from Singularity.def (which adds the %startscript that
+# `apptainer instance start` needs) and pushes it as
+# oras://docker.io/xetaiz/wh-worker:forreal-sif.
 FROM nvcr.io/nvidia/cuda:12.6.3-cudnn-devel-ubuntu24.04
 LABEL org.worker-harness.runtime="1"
 

@@ -211,19 +211,29 @@ included).
 Types: `job_started`, `job_finished`, `job_failed`, `job_stopped`, `job_lost`,
 `worker_ready`, `worker_degraded`, `lease_failed`, `lease_ended`, `checkpoint_requested`.
 
-### 4.7 Tunnels and notebooks (stage 1: HTTP/WebSocket proxy)
+### 4.7 Tunnels and notebooks (stage 1: HTTP/WebSocket proxy on isolated origins)
+
+Every tunnel is served on its own origin `https://<label>.<WH_TUNNEL_DOMAIN>/`
+(`WH_TUNNEL_DOMAIN`, first deployment `t.worker-harness.d0me.xyz`; `label` = first
+12 hex of the tunnel id). The control UI origin never serves tunnel content.
 
 | Method path | Auth | Body → Response |
 | --- | --- | --- |
 | POST `/tunnels` | user, visible worker | `{worker_id, remote_port, name}` → 201 `TunnelView` |
 | GET `/tunnels`, DELETE `/tunnels/{id}` | owner | |
-| ANY `/tunnels/{id}/proxy/{path}` | owner (bearer or cookie) | reverse proxy to `http://<worker dns>:<port>/{path}` incl. WebSocket |
+| POST `/tunnels/{id}/ticket` | owner | → `{url, expires_at}`; `url = <tunnel origin>/__wh/auth?ticket=<one-time, 60 s>` |
+| GET `<tunnel origin>/__wh/auth?ticket=` | ticket | sets host-only `wh_tunnel` cookie (HttpOnly, Secure, SameSite=Lax, 12 h, bound to tunnel + user) and redirects to `/` |
+| ANY `<tunnel origin>/{path}` | `wh_tunnel` cookie or `Authorization: Bearer whk_…` of the owner | reverse proxy to the worker port, incl. WebSocket |
 | POST `/notebooks` | user | `{worker_id, cwd, notebook_path?}` → 201 `NotebookView` (starts marimo as a CPU job with a random token + a tunnel) |
 | GET `/notebooks`, DELETE `/notebooks/{id}` | owner | |
 
-`TunnelView {id, worker_id, remote_port, name, proxy_url, created_at}`.
-`NotebookView {id, worker_id, job_id, tunnel_id, url, state}` (`url` includes the
-marimo token; only returned to the owner).
+The server dispatches requests by `Host`: hosts under `WH_TUNNEL_DOMAIN` go to the
+tunnel proxy, everything else to the control app. The control `wh_session` cookie
+is host-only and never reaches tunnel origins; the proxy also drops any
+`wh_session`/`wh_tunnel` cookie and `Authorization` before the upstream.
+`TunnelView {id, worker_id, remote_port, name, origin, created_at}` (`origin` = tunnel origin URL).
+`NotebookView {id, worker_id, job_id, tunnel_id, origin, marimo_token, state}` (owner only;
+browsers open it via `POST /tunnels/{tunnel_id}/ticket`, agents use the bearer key against `origin`).
 
 ## 5. Registration API (port 12888)
 

@@ -5,7 +5,7 @@
 #
 # Signals (submit with `--signal=B:USR1@<warning seconds>`):
 #   USR1          checkpoint: relay USR1 to every running job via wh_runner
-#   TERM/INT/HUP  stop the worker; bounded by termination_grace_seconds
+#   TERM/INT/HUP  stop the worker; bounded by termination_grace_seconds (integer >= 1)
 # The walltime from the settings is enforced here too, so shutdown is finite
 # even when Slurm's own signal never arrives. Credentials are deleted on exit.
 set -euo pipefail
@@ -39,19 +39,24 @@ if not isinstance(lease_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{
     raise ValueError("invalid lease_id")
 walltime = s["walltime_seconds"]
 grace = s.get("termination_grace_seconds", 30)
+# Grace is at least one second: the worker always gets a TERM before KILL.
 for value in (walltime, grace):
-    if type(value) is not int or value <= 0:
-        raise ValueError("walltime_seconds and termination_grace_seconds must be positive integers")
+    if type(value) is not int or value < 1:
+        raise ValueError("walltime_seconds and termination_grace_seconds must be integers >= 1")
+# The instance is named after the Tailnet hostname, as in start-wh.sh.
+instance = s["worker_name"]
+if not isinstance(instance, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,62}", instance):
+    raise ValueError("invalid worker_name")
 runtime = s.get("runtime") or ""
 if runtime not in ("", "apptainer", "singularity"):
     raise ValueError("invalid runtime")
 for key in ("authkey_file", "lease_token_file"):
     if not isinstance(s[key], str) or "\n" in s[key]:
         raise ValueError(f"invalid {key}")
-print(lease_id, walltime, grace, runtime or "-", s["authkey_file"], s["lease_token_file"], sep="\n")
+print(lease_id, walltime, grace, runtime or "-", s["authkey_file"], s["lease_token_file"], instance, sep="\n")
 PY
 )
-if [ "${#config[@]}" -ne 6 ]; then
+if [ "${#config[@]}" -ne 7 ]; then
   log "invalid settings file: $settings"
   exit 1
 fi
@@ -61,7 +66,7 @@ grace="${config[2]}"
 runtime="${config[3]}"
 authkey_file="${config[4]}"
 lease_token_file="${config[5]}"
-instance="wh-lease-$lease_id"
+instance="${config[6]}"
 if [ "$runtime" = - ]; then
   if command -v apptainer >/dev/null 2>&1; then runtime=apptainer; else runtime=singularity; fi
 fi

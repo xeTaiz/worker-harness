@@ -411,3 +411,45 @@ async def test_notebook_needs_an_online_worker(
     assert response.status_code == 409
     assert (await control.get(NOTEBOOKS, headers=world["alice_key"])).json() == []
     assert (await control.get(TUNNELS, headers=world["alice_key"])).json() == []
+
+
+async def test_concurrent_notebooks_reserve_distinct_ports(
+    deps: Deps, control: httpx.AsyncClient, world: dict[str, Any], runner_asset: None
+) -> None:
+    """The port is reserved before marimo launches, so racing creations never share one."""
+    script_runner(deps, "launch", RUNNING)
+    transport: FakeWorkerTransport = deps.transport  # type: ignore[assignment]
+    original = transport.run
+
+    async def slow_run(worker: Any, command: str, **kwargs: Any) -> Any:
+        await asyncio.sleep(0.01)  # remote calls take time; other requests interleave
+        return await original(worker, command, **kwargs)
+
+    transport.run = slow_run  # type: ignore[method-assign]
+    responses = await asyncio.gather(*(
+        control.post(NOTEBOOKS, headers=world["alice_key"], json={"worker_id": world["worker"], "cwd": "/d"})
+        for _ in range(3)
+    ))
+    assert [r.status_code for r in responses] == [201, 201, 201]
+    tunnels = (await control.get(TUNNELS, headers=world["alice_key"])).json()
+    assert sorted(t["remote_port"] for t in tunnels) == [28000, 28001, 28002]
+    for response in responses:
+        job = await jobs_repo.get_job(deps.db, response.json()["job_id"])
+        tunnel = next(t for t in tunnels if t["id"] == response.json()["tunnel_id"])
+        assert job is not None and f"--port {tunnel['remote_port']} " in job["command"]
+
+
+async def test_notebook_port_released_when_job_submission_fails(
+    deps: Deps, control: httpx.AsyncClient, world: dict[str, Any], runner_asset: None
+) -> None:
+    async with deps.db.transaction() as tx:
+        await workers_repo.record_registration(tx, world["worker"], fields={"status": "offline"}, now=deps.clock())
+    rejected = await control.post(NOTEBOOKS, headers=world["alice_key"], json={"worker_id": world["worker"], "cwd": "/d"})
+    assert rejected.status_code == 409
+    async with deps.db.transaction() as tx:
+        await workers_repo.record_registration(tx, world["worker"], fields={"status": "online"}, now=deps.clock())
+    script_runner(deps, "launch", RUNNING)
+    created = await control.post(NOTEBOOKS, headers=world["alice_key"], json={"worker_id": world["worker"], "cwd": "/d"})
+    assert created.status_code == 201
+    job = await jobs_repo.get_job(deps.db, created.json()["job_id"])
+    assert job is not None and "--port 28000 " in job["command"]

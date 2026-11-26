@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { posix } from "node:path";
 import { field } from "../json.ts";
 import type { JobCreate, JobView, LeaseCreate, LeaseGrant, LeaseObservation, LeaseState, LeaseView, WorkerView } from "../types.ts";
 import {
@@ -8,7 +9,7 @@ import {
 } from "./lease.ts";
 import { journalDirectory, JournalStore, validRequestId, type SubmissionJournal } from "./journal.ts";
 import { loadClusterProfiles, type ClusterProfile, type Environment } from "./profiles.ts";
-import { INVENTORY, READ_RECEIPT, runJson, SCHEDULER_ROWS, STAGE, SUBMIT, type SchedulerRow, type SubmitReceipt } from "./remote.ts";
+import { INVENTORY, LEASE_PARENT, READ_RECEIPT, runJson, SCHEDULER_ROWS, STAGE, SUBMIT, type SchedulerRow, type SubmitReceipt } from "./remote.ts";
 import { parseInventory, sizeResources, type InventorySource } from "./resources.ts";
 import { SlurmClientError, sshTransport, type SlurmTransport } from "./ssh.ts";
 import { readLoginMarkers } from "./storage.ts";
@@ -135,10 +136,11 @@ export class SlurmClient {
     journal.reported_state = grant.lease.state;
     await store.save(journal);
 
+    const { parent } = await runJson<{ parent: string }>(this.transport, profile, LEASE_PARENT, { root: profile.storages[0]!.shared_root }, { timeout_ms: 30_000, signal });
     const staged = await runJson<{ run_dir: string }>(this.transport, profile, STAGE, {
-      root: profile.storages[0]!.shared_root,
+      parent,
       lease_id: grant.lease.id,
-      files: buildStagingFiles(profile, grant, journal.token, resources, `${profile.storages[0]!.shared_root}/.wh-leases/${grant.lease.id}`, await this.assets()),
+      files: buildStagingFiles(profile, grant, journal.token, resources, posix.join(parent, grant.lease.id), await this.assets()),
       // A replayed grant may carry a fresh pre-auth key; nothing has used the old one yet.
       replaceable: [RUN_FILES.authkey],
     }, { timeout_ms: 60_000, signal });

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from typing import Any
 
@@ -11,6 +12,7 @@ from conftest import Identities, bearer
 
 from wh_server.database import Row
 from wh_server.deps import Deps
+from wh_server.errors import HeadscaleError
 from wh_server.repos import groups as groups_repo
 from wh_server.services import leases as leases_service
 from wh_server.testing.fakes import PreauthKeyCall
@@ -60,10 +62,14 @@ async def test_create_reserves_ephemeral_worker_in_personal_group(
     assert lease["state"] == "reserved"
     assert lease["owner"] == {"id": user["id"], "username": "alice"}
     assert lease["spec"]["name"] == "gpu-box"
-    assert lease["expires_at"] == deps.clock() + 7200 + 3600
+    # Before ready the deadline is the admission budget (default max_pending_seconds).
+    assert lease["spec"]["max_pending_seconds"] == 86400
+    assert lease["expires_at"] == deps.clock() + 86400
+    assert grant["hostname"] == "wh-ephemeral-" + grant["worker_id"].replace("-", "")[:8]
     assert deps.headscale.preauth_keys == [  # type: ignore[attr-defined]
-        PreauthKeyCall(("tag:wh-ephemeral",), True, False, 7200 + 3600)
+        PreauthKeyCall(("tag:wh-ephemeral",), True, False, 86400)
     ]
+    assert "tag:wh-ephemeral" in deps.headscale.tags  # type: ignore[attr-defined]
     worker = await deps.db.fetchone("SELECT * FROM workers WHERE id=?", (grant["worker_id"],))
     personal = await groups_repo.get_personal_group(deps.db, user["id"])
     assert worker is not None and personal is not None
@@ -277,6 +283,8 @@ async def test_mark_ready_and_worker_view(
     assert view is not None
     assert view["state"] == "ready"
     assert view["ready_at"] == deps.clock()
+    # The execution deadline starts at ready, not at reservation.
+    assert view["expires_at"] == deps.clock() + 7200 + 300
     assert [e["type"] for e in await _events(deps, user["id"])] == ["worker_ready"]
     assert await leases_service.lease_view_for_worker(deps.db, "nope") is None
     # Replays after ready no longer hand out the (spent) key.
@@ -313,7 +321,7 @@ async def test_expiry_pass(
     await _observe(control, headers, done["lease"]["id"], "cancelled")
 
     assert await leases_service.expire_leases(deps) == 0
-    deps.clock.advance(7200)  # type: ignore[attr-defined]
+    deps.clock.advance(86400 - 3600)  # type: ignore[attr-defined]
     assert await leases_service.expire_leases(deps) == 1
     expired = (await control.get(f"/api/v1/leases/{old['lease']['id']}", headers=headers)).json()
     assert (expired["state"], expired["reason"]) == ("ended", "expired")
@@ -323,3 +331,109 @@ async def test_expiry_pass(
     types = [e["type"] for e in await _events(deps, user["id"])]
     assert types == ["lease_ended", "lease_ended"]
     assert await leases_service.expire_leases(deps) == 0
+
+
+async def test_pending_deadline_then_execution_deadline(
+    control: httpx.AsyncClient, deps: Deps, alice: tuple[Row, dict[str, str]]
+) -> None:
+    """R10: a lease may wait max_pending_seconds in the scheduler (longer than walltime) and
+    still get its full walltime from the moment it becomes ready."""
+    _, headers = alice
+    spec = {**SPEC, "walltime_seconds": 600, "max_pending_seconds": 7200}
+    response = await control.post(
+        "/api/v1/leases", json={"request_id": "slow", "token_hash": sha(TOKEN), "spec": spec}, headers=headers
+    )
+    grant = response.json()
+    created = deps.clock()
+    assert grant["lease"]["expires_at"] == created + 7200
+    assert deps.headscale.preauth_keys[-1].expires_in_seconds == 7200  # type: ignore[attr-defined]
+    deps.clock.advance(5000)  # type: ignore[attr-defined]  # queued far longer than walltime + slack
+    assert await leases_service.expire_leases(deps) == 0
+    async with deps.db.transaction() as tx:
+        await leases_service.mark_lease_ready(
+            tx, lease_id=grant["lease"]["id"], worker_id=grant["worker_id"], now=deps.clock()
+        )
+    ready = (await control.get(f"/api/v1/leases/{grant['lease']['id']}", headers=headers)).json()
+    assert ready["expires_at"] == created + 5000 + 600 + 300
+    deps.clock.advance(899)  # type: ignore[attr-defined]
+    assert await leases_service.expire_leases(deps) == 0
+    deps.clock.advance(1)  # type: ignore[attr-defined]
+    assert await leases_service.expire_leases(deps) == 1
+
+
+async def test_pending_deadline_expires_unstarted_lease(
+    control: httpx.AsyncClient, deps: Deps, alice: tuple[Row, dict[str, str]]
+) -> None:
+    _, headers = alice
+    spec = {**SPEC, "max_pending_seconds": 600}
+    grant = (await control.post(
+        "/api/v1/leases", json={"request_id": "r", "token_hash": sha(TOKEN), "spec": spec}, headers=headers
+    )).json()
+    deps.clock.advance(600)  # type: ignore[attr-defined]
+    assert await leases_service.expire_leases(deps) == 1
+    view = (await control.get(f"/api/v1/leases/{grant['lease']['id']}", headers=headers)).json()
+    assert (view["state"], view["reason"]) == ("ended", "expired")
+
+
+async def test_concurrent_duplicate_requests_mint_one_key(
+    control: httpx.AsyncClient, deps: Deps, alice: tuple[Row, dict[str, str]]
+) -> None:
+    """R16: the request is claimed before minting, so a concurrent duplicate never mints."""
+    _, headers = alice
+    release = asyncio.Event()
+    entered = asyncio.Event()
+    original = deps.headscale.create_preauth_key
+
+    async def slow_mint(**kwargs: Any) -> str:
+        entered.set()
+        await release.wait()
+        return await original(**kwargs)
+
+    deps.headscale.create_preauth_key = slow_mint  # type: ignore[method-assign]
+    first = asyncio.create_task(create(control, headers))
+    await entered.wait()
+    duplicate = await create(control, headers)
+    assert duplicate.status_code == 409
+    assert duplicate.json()["detail"]["code"] == "LEASE_REQUEST_IN_PROGRESS"
+    release.set()
+    created = await first
+    assert created.status_code == 201, created.text
+    assert len(deps.headscale.preauth_keys) == 1  # type: ignore[attr-defined]
+    replay = await create(control, headers)
+    assert replay.status_code == 200 and replay.json() == created.json()
+    assert len(deps.headscale.preauth_keys) == 1  # type: ignore[attr-defined]
+
+
+async def test_headscale_outage_reserves_nothing(
+    control: httpx.AsyncClient, deps: Deps, alice: tuple[Row, dict[str, str]]
+) -> None:
+    """F0: Headscale failure → 502 HEADSCALE_UNAVAILABLE, no lease/worker/job left; retry works."""
+    _, headers = alice
+    original = deps.headscale.create_preauth_key
+
+    async def down(**kwargs: Any) -> str:
+        raise HeadscaleError("POST /api/v1/preauthkey: connection refused")
+
+    deps.headscale.create_preauth_key = down  # type: ignore[method-assign]
+    failed = await create(control, headers, initial_job={"name": "j", "command": "true", "gpu_count": 0})
+    assert failed.status_code == 502
+    assert failed.json()["detail"]["code"] == "HEADSCALE_UNAVAILABLE"
+    for table in ("leases", "workers", "jobs"):
+        assert (await deps.db.fetchone(f"SELECT COUNT(*) AS n FROM {table}"))["n"] == 0
+    deps.headscale.create_preauth_key = original  # type: ignore[method-assign]
+    retried = await create(control, headers, initial_job={"name": "j", "command": "true", "gpu_count": 0})
+    assert retried.status_code == 201, retried.text
+
+
+async def test_interrupted_claim_is_expired(
+    control: httpx.AsyncClient, deps: Deps, alice: tuple[Row, dict[str, str]]
+) -> None:
+    """A claim whose minting never completed (server restart) does not linger as reserved."""
+    _, headers = alice
+    grant = (await create(control, headers)).json()
+    await deps.db.execute("UPDATE leases SET authkey='' WHERE id=?", (grant["lease"]["id"],))
+    assert (await create(control, headers)).json()["detail"]["code"] == "LEASE_REQUEST_IN_PROGRESS"
+    assert await leases_service.expire_leases(deps) == 0
+    deps.clock.advance(300)  # type: ignore[attr-defined]
+    assert await leases_service.expire_leases(deps) == 1
+    assert (await create(control, headers)).json()["detail"]["code"] == "LEASE_ALREADY_STARTED"

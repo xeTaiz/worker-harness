@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Worker Harness installer, served by GET /install/<token>:
 #   curl -fsSL <public url>/install/<token> | bash
-# Redeems the one-time token, writes the worker files, downloads the image
-# and starts the worker as the current user (systemd user units).
+# Checks the host first, then redeems the one-time token, writes the worker
+# files, downloads the image and starts the worker as the current user
+# (systemd user units).
 set -euo pipefail
 umask 077
 
@@ -12,7 +13,9 @@ TOKEN='{{TOKEN}}'
 log() { echo "[wh-install] $*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
 
-for tool in curl python3 systemctl; do
+# Everything that can be checked without the bundle is checked before the
+# token is redeemed: a redeemed token cannot be used again.
+for tool in curl python3 systemctl systemd-run; do
   command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
 done
 runtime=""
@@ -20,6 +23,8 @@ for candidate in apptainer singularity; do
   if command -v "$candidate" >/dev/null 2>&1; then runtime="$candidate"; break; fi
 done
 [ -n "$runtime" ] || die "apptainer or singularity is required"
+systemctl --user show-environment >/dev/null 2>&1 \
+  || die "no systemd user instance for $(id -un) (try: loginctl enable-linger $(id -un), then log in again)"
 
 share_dir="$HOME/.local/share/wh-worker"
 config_dir="$HOME/.config/wh-worker"
@@ -73,13 +78,18 @@ def emit(key, value):
     print(f"{key}={shlex.quote(str(value))}")
 
 
-for key in ("authkey", "tags", "login_server", "orchestrator_registration_url", "worker_name", "image", "files"):
+for key in ("authkey", "tags", "login_server", "orchestrator_registration_url", "worker_id", "worker_name",
+            "hostname", "image", "files"):
     if not bundle.get(key):
         raise SystemExit(f"[wh-install] ERROR: install bundle lacks {key}")
+hostname = bundle["hostname"]
+if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,62}", hostname):
+    raise SystemExit(f"[wh-install] ERROR: invalid hostname {hostname!r}")
 
 write(share / "start-wh.sh", bundle["files"]["start-wh.sh"], 0o755)
 lease = bundle.get("lease")
 emit("WORKER_NAME", bundle["worker_name"])
+emit("WORKER_HOSTNAME", hostname)
 emit("WORKER_KIND", bundle.get("worker_kind", ""))
 emit("IMAGE", bundle["image"])
 
@@ -94,8 +104,9 @@ if lease:
     write(run_dir / "lease.token", bundle["lease_token"] + "\n", 0o600)
     settings = {
         "lease_id": lease_id,
-        "worker_id": lease.get("worker_id") or None,
-        "worker_name": bundle["worker_name"],
+        "worker_id": bundle["worker_id"],
+        # The Tailnet hostname, never the display name (CONTRACTS §4.5).
+        "worker_name": hostname,
         "registration_url": bundle["orchestrator_registration_url"],
         "login_server": bundle["login_server"],
         "ts_tags": bundle["tags"],
@@ -114,8 +125,6 @@ if lease:
             visible = ",".join(indices[:gpu_count])
         settings["cuda_visible_devices"] = visible
         emit("VISIBLE_GPUS", visible)
-    if settings["worker_id"] is None:
-        del settings["worker_id"]
     write(run_dir / "settings.json", json.dumps(settings, indent=2) + "\n", 0o600)
     emit("MODE", "ephemeral")
     emit("LEASE_ID", lease_id)
@@ -124,7 +133,9 @@ if lease:
 else:
     write(config / "authkey", bundle["authkey"] + "\n", 0o600)
     worker = {
-        "worker_name": bundle["worker_name"],
+        "worker_id": bundle["worker_id"],
+        "worker_name": hostname,
+        "display_name": bundle["worker_name"],
         "registration_url": bundle["orchestrator_registration_url"],
         "login_server": bundle["login_server"],
         "tags": bundle["tags"],
@@ -183,23 +194,25 @@ case "$IMAGE" in
   *://*) "$runtime" pull --force "$image_path.tmp" "$IMAGE" ;;
   *) "$runtime" pull --force "$image_path.tmp" "docker://$IMAGE" ;;
 esac
+# `instance start` runs the %startscript; an image without one never starts the worker.
+"$runtime" inspect --startscript "$image_path.tmp" 2>/dev/null | grep -q 'wh-entrypoint' \
+  || { rm -f "$image_path.tmp"; die "image $IMAGE has no startscript running wh-entrypoint; WH_WORKER_IMAGE must be the worker SIF built from worker/image/Singularity.def"; }
 mv -f "$image_path.tmp" "$image_path"
 
 if [ "$MODE" = persistent ]; then
   # A fresh install is a fresh worker: drop the previous Tailnet identity
-  # and worker id, which belonged to the old token's group.
+  # and worker state, which belonged to the old token's group.
   systemctl --user stop wh-worker.service >/dev/null 2>&1 || true
-  rm -rf "$share_dir/state/wh-worker"
+  rm -rf "$share_dir/state"
   systemctl --user daemon-reload
   systemctl --user enable wh-worker.service
   systemctl --user restart wh-worker.service
-  log "persistent worker $WORKER_NAME ($WORKER_KIND) started: systemctl --user status wh-worker.service"
+  log "persistent worker $WORKER_NAME ($WORKER_KIND, Tailnet host $WORKER_HOSTNAME) started: systemctl --user status wh-worker.service"
   log "to keep it running after logout: loginctl enable-linger $(id -un)"
 else
-  command -v systemd-run >/dev/null 2>&1 || die "systemd-run is required for ephemeral workers"
   systemd-run --user --collect --unit "wh-ephemeral-$LEASE_ID" \
     --property=RuntimeMaxSec="$WALLTIME" \
     "$share_dir/start-wh.sh" "$image_path" --lease "$SETTINGS"
   [ -z "${VISIBLE_GPUS:-}" ] || log "lease GPUs: $VISIBLE_GPUS"
-  log "ephemeral worker $WORKER_NAME started: systemctl --user status wh-ephemeral-$LEASE_ID"
+  log "ephemeral worker $WORKER_NAME (Tailnet host $WORKER_HOSTNAME) started: systemctl --user status wh-ephemeral-$LEASE_ID"
 fi

@@ -2,20 +2,24 @@
 
 The runner asset (``<WH_ASSETS_DIR>/runner/wh_runner.py``) is staged once per
 worker and content hash to ``<harness_dir>/bin/wh_runner-<sha256[:12]>.py``.
-Staging is remembered in memory per database; a runner call that finds the
-file missing re-stages it and retries once. File contents always travel over
-stdin (base64), never through shell quoting.
+Staging is remembered in memory per database and serialized per (worker,
+digest), so concurrent first launches stage once; each upload goes to a unique
+temporary name that is atomically renamed into place. A runner call that finds
+the file missing re-stages it and retries once. File contents always travel
+over stdin (base64), never through shell quoting.
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import functools
 import hashlib
 import json
 import shlex
+import uuid
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +41,12 @@ _WRITE_FILES = (
     " os.chmod(t,f['mode']);os.replace(t,p)\n"
 )
 
-_staged: weakref.WeakKeyDictionary[Database, set[tuple[str, str]]] = weakref.WeakKeyDictionary()
+@dataclass
+class _Staging:
+    staged: set[tuple[str, str]] = field(default_factory=set)
+    locks: dict[tuple[str, str], asyncio.Lock] = field(default_factory=dict)
+
+_staging: weakref.WeakKeyDictionary[Database, _Staging] = weakref.WeakKeyDictionary()
 
 @dataclass(frozen=True)
 class Runner:
@@ -72,32 +81,46 @@ def _runner_missing(result: TransportResult) -> bool:
 async def _stage(deps: Deps, worker: WorkerRecord, runner: Runner) -> TransportResult:
     target = runner_path(worker, runner)
     directory = target.rsplit("/", 1)[0]
-    temporary = f"{target}.tmp"
+    temporary = f"{target}.{uuid.uuid4().hex}.tmp"
     command = (
         f"mkdir -p {shlex.quote(directory)} && base64 -d > {shlex.quote(temporary)}"
         f" && chmod 0755 {shlex.quote(temporary)} && mv -f {shlex.quote(temporary)} {shlex.quote(target)}"
+        f" || {{ rm -f {shlex.quote(temporary)}; exit 1; }}"
     )
     return await deps.transport.run(worker, command, stdin=base64.b64encode(runner.content))
 
 async def ensure_runner(deps: Deps, worker: WorkerRecord, *, force: bool = False) -> Runner | str:
-    """The staged runner, or an error message when staging failed."""
+    """The staged runner, or an error message when staging failed.
+
+    Serialized per (worker, digest): callers that waited for a concurrent first
+    staging reuse it. ``force`` (the file vanished) always uploads again; the
+    unique temporary names keep concurrent uploads from clobbering each other.
+    """
     runner = load_runner(deps)
-    staged = _staged.setdefault(deps.db, set())
+    staging = _staging.setdefault(deps.db, _Staging())
     key = (worker.id, runner.digest)
-    if force or key not in staged:
-        staged.discard(key)
+    if not force and key in staging.staged:
+        return runner
+    async with staging.locks.setdefault(key, asyncio.Lock()):
+        if not force and key in staging.staged:
+            return runner  # staged by a concurrent caller meanwhile
+        staging.staged.discard(key)
         result = await _stage(deps, worker, runner)
         if result.exit_code != 0:
             return f"staging the runner failed ({result.exit_code}): {result.stderr.strip()}"
-        staged.add(key)
+        staging.staged.add(key)
     return runner
 
 @dataclass(frozen=True)
 class RunnerReply:
-    """Parsed runner output; ``view`` is None when the call produced no JSON object."""
+    """Parsed runner output; ``view`` is None when the call produced no JSON object.
+
+    ``sent`` is False only when the runner command was never executed (staging failed).
+    """
 
     view: dict[str, Any] | None
     error: str | None
+    sent: bool = True
 
 async def run_runner(
     deps: Deps, worker: WorkerRecord, args: list[str], *, timeout: float = 60
@@ -106,7 +129,7 @@ async def run_runner(
     for attempt in range(2):
         runner = await ensure_runner(deps, worker, force=attempt > 0)
         if isinstance(runner, str):
-            return RunnerReply(None, runner)
+            return RunnerReply(None, runner, sent=False)
         result = await deps.transport.run(worker, runner_command(worker, runner, args), timeout=timeout)
         if _runner_missing(result) and attempt == 0:
             continue

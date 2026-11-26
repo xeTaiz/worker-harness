@@ -14,9 +14,9 @@ from types import ModuleType
 
 import aiosqlite
 
-from . import m0001_schema_v1
+from . import m0001_schema_v1, m0002_unique_worker_node
 
-STEPS: tuple[ModuleType, ...] = (m0001_schema_v1,)
+STEPS: tuple[ModuleType, ...] = (m0001_schema_v1, m0002_unique_worker_node)
 LATEST_VERSION = STEPS[-1].VERSION
 
 

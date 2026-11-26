@@ -170,12 +170,45 @@ def gpus_after_query_failure(previous: Sequence[dict[str, Any]]) -> list[dict[st
     return [_fail_closed(dict(gpu)) for gpu in previous]
 
 
-def filter_visible_gpus(gpus: list[dict[str, Any]], visible: str | None) -> list[dict[str, Any]]:
-    """Restrict the inventory to a lease's devices (indices or UUIDs, comma-separated)."""
-    if visible is None:
-        return gpus
-    wanted = {item.strip() for item in visible.split(",") if item.strip()}
-    return [gpu for gpu in gpus if str(gpu["index"]) in wanted or gpu["uuid"] in wanted]
+def resolve_visible_gpus(gpus: Sequence[dict[str, Any]], visible: str) -> list[str]:
+    """Map a CUDA device mask to the UUIDs of the physical GPUs it names, in mask order.
+
+    Entries are CUDA ordinals or GPU UUIDs. An ordinal is a position in the
+    inventory as this container enumerates it (nvidia-smi lists GPUs in PCI
+    bus order, which ``CUDA_DEVICE_ORDER=PCI_BUS_ID`` makes CUDA's order too).
+    Inside a device-constrained allocation that enumeration holds only the
+    allocated GPUs, so ordinal 0 can be physical GPU 3: never compare
+    ordinals with nvidia-smi minor numbers. Raises ValueError for entries
+    that name no GPU, name one twice, or name a GPU without a UUID.
+    """
+    uuids: list[str] = []
+    for entry in (item.strip() for item in visible.split(",")):
+        if not entry:
+            continue
+        if entry.isdigit():
+            position = int(entry)
+            if position >= len(gpus):
+                raise ValueError(f"CUDA device {entry} is not visible (container sees {len(gpus)} GPUs)")
+            uuid_value = gpus[position]["uuid"]
+        else:
+            matches = [gpu["uuid"] for gpu in gpus if gpu["uuid"] and gpu["uuid"] == entry]
+            if not matches:
+                raise ValueError(f"CUDA device {entry} is not visible")
+            uuid_value = matches[0]
+        if not uuid_value:
+            raise ValueError(f"CUDA device {entry} reports no UUID")
+        if uuid_value in uuids:
+            raise ValueError(f"CUDA device {entry} is listed twice")
+        uuids.append(uuid_value)
+    return uuids
+
+
+def allocated_gpus(gpus: Sequence[dict[str, Any]], uuids: Sequence[str] | None) -> list[dict[str, Any]]:
+    """The allocation's GPUs (all GPUs when unrestricted), identified by UUID, in allocation order."""
+    if uuids is None:
+        return list(gpus)
+    by_uuid = {gpu["uuid"]: gpu for gpu in gpus}
+    return [by_uuid[value] for value in uuids if value in by_uuid]
 
 
 Runner = Callable[[Sequence[str]], bytes]
@@ -346,6 +379,7 @@ class Config:
     storage_roots: str | None
     visible_gpus: str | None
     proxy: str | None
+    gpu_count: int | None = None
 
     @property
     def harness_dir(self) -> Path:
@@ -366,14 +400,19 @@ class Config:
             return value or None
 
         registration_url = optional("WH_REGISTRATION_URL")
-        name = optional("WH_WORKER_NAME")
-        if not registration_url or not name:
+        hostname = optional("WH_WORKER_NAME")
+        if not registration_url or not hostname:
             raise ValueError("WH_REGISTRATION_URL and WH_WORKER_NAME are required")
         token_file = optional("WH_LEASE_TOKEN_FILE")
+        gpu_count = optional("WH_LEASE_GPU_COUNT")
+        if gpu_count is not None and not gpu_count.isdigit():
+            raise ValueError("WH_LEASE_GPU_COUNT must be a non-negative integer")
         return cls(
             wh_dir=Path(optional("WH_DIR") or "/var/lib/wh"),
             registration_url=registration_url,
-            name=name,
+            # WH_WORKER_NAME is the Tailnet hostname; the display name, when
+            # given, is what the orchestrator shows.
+            name=optional("WH_DISPLAY_NAME") or hostname,
             ssh_user=optional("SSH_USER") or optional("USER") or "root",
             worker_id=optional("WH_WORKER_ID"),
             lease_id=optional("WH_LEASE_ID"),
@@ -382,6 +421,7 @@ class Config:
             # Set (possibly empty) only for leases: report just the allocated GPUs.
             visible_gpus=env.get("WH_VISIBLE_GPUS"),
             proxy=optional("WH_PROXY"),
+            gpu_count=int(gpu_count) if gpu_count is not None else None,
         )
 
 
@@ -445,16 +485,40 @@ def post_report(config: Config, report: dict[str, Any], timeout: float = 15) -> 
         return json.loads(response.read().decode() or "{}")
 
 
+class StartupError(Exception):
+    """The worker cannot serve its lease; reported once, then the daemon exits."""
+
+
 class TelemetrySampler:
-    """Holds the state needed between samples (CPU ticks, GPU inventory)."""
+    """Holds the state needed between samples (CPU ticks, GPU inventory, allocation)."""
 
     def __init__(self, config: Config) -> None:
         self.config = config
+        # Full inventory as last seen (kept for fail-closed reports after a query failure).
         self.gpus: list[dict[str, Any]] = []
+        # UUIDs of the allocation's GPUs; None = every GPU (persistent workers).
+        self.allocation: list[str] | None = None
         self.cpu_ticks = parse_proc_stat_cpu(Path("/proc/stat").read_text())
         time.sleep(0.5)
 
-    def sample(self, worker_id: str) -> dict[str, Any]:
+    def resolve_allocation(self) -> None:
+        """Bind the lease's device mask to physical GPUs; StartupError if it does not match the lease."""
+        visible = self.config.visible_gpus
+        if visible is None:
+            return
+        self.gpus = collect_gpus(self.gpus)
+        try:
+            uuids = resolve_visible_gpus(self.gpus, visible)
+        except ValueError as error:
+            raise StartupError(f"cannot resolve allocated GPUs {visible!r}: {error}") from error
+        expected = self.config.gpu_count
+        if expected is not None and len(uuids) != expected:
+            raise StartupError(
+                f"lease needs {expected} GPUs but the allocation exposes {len(uuids)} ({visible!r})"
+            )
+        self.allocation = uuids
+
+    def sample(self, worker_id: str, startup_error: str | None = None) -> dict[str, Any]:
         ticks = parse_proc_stat_cpu(Path("/proc/stat").read_text())
         cpu = {
             "cores": usable_cpu_count(),
@@ -462,18 +526,42 @@ class TelemetrySampler:
             "used_percent": cpu_used_percent(self.cpu_ticks, ticks),
         }
         self.cpu_ticks = ticks
-        self.gpus = filter_visible_gpus(collect_gpus(self.gpus), self.config.visible_gpus)
-        return build_report(
+        if startup_error is None:
+            self.gpus = collect_gpus(self.gpus)
+        allocation = self.allocation
+        if allocation is None and self.config.visible_gpus is not None:
+            allocation = []  # unresolved lease allocation: claim no GPU
+        report = build_report(
             worker_id=worker_id,
             config=self.config,
             machine_hash=machine_id_hash(),
             boot_id=read_boot_id(),
-            gpus=self.gpus,
+            gpus=allocated_gpus(self.gpus, allocation),
             cpu=cpu,
             ram=parse_meminfo(Path("/proc/meminfo").read_text()),
             disk=disk_usage(self.config.wh_dir),
             storages=scan_storages(storage_roots(self.config.storage_roots)),
         )
+        if startup_error is not None:
+            report["startup_error"] = startup_error
+        return report
+
+
+STARTUP_GPU_ATTEMPTS = 3
+STARTUP_GPU_RETRY_SECONDS = 2.0
+STARTUP_ERROR_EXIT = 3
+
+
+def report_startup_error(config: Config, sampler: TelemetrySampler, worker_id: str, message: str) -> int:
+    """Tell the orchestrator why this worker will never become ready, then exit non-zero."""
+    log.error("refusing readiness: %s", message)
+    try:
+        post_report(config, sampler.sample(worker_id, startup_error=message))
+    except urllib.error.HTTPError as error:
+        log.warning("startup error report rejected: %s", error.code)
+    except (OSError, ValueError) as error:
+        log.warning("startup error report failed: %s", error)
+    return STARTUP_ERROR_EXIT
 
 
 def run(config: Config, stop: threading.Event) -> int:
@@ -481,6 +569,19 @@ def run(config: Config, stop: threading.Event) -> int:
     worker_id = config.worker_id or load_or_create_worker_id(config.worker_id_file)
     log.info("worker %s (%s) reporting to %s", worker_id, config.name, config.registration_url)
     sampler = TelemetrySampler(config)
+    # A transient nvidia-smi failure must not fail the lease; a wrong allocation must.
+    for attempt in range(1, STARTUP_GPU_ATTEMPTS + 1):
+        try:
+            sampler.resolve_allocation()
+            break
+        except StartupError as error:
+            if attempt == STARTUP_GPU_ATTEMPTS:
+                return report_startup_error(config, sampler, worker_id, str(error))
+            log.warning("%s; retrying", error)
+            if stop.wait(STARTUP_GPU_RETRY_SECONDS):
+                return 0
+    if sampler.allocation is not None:
+        log.info("allocated GPUs: %s", ",".join(sampler.allocation) or "(none)")
     while not stop.is_set():
         interval = DEFAULT_HEARTBEAT_SECONDS
         try:

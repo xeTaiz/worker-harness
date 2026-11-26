@@ -9,7 +9,9 @@ import httpx
 import pytest
 
 from conftest import Identities, WebSession, bearer
+from wh_server.app import create_registration_app
 from wh_server.deps import Deps
+from wh_server.errors import HeadscaleError
 from wh_server.ports import TailnetIdentity, TransportResult, WorkerRecord
 from wh_server.repos import groups as groups_repo
 from wh_server.repos import workers as workers_repo
@@ -34,7 +36,8 @@ async def test_named_group_lifecycle(
         json={"username": "bob", "display_name": "Bob"},
         headers=admin_session.headers,
     )).json()
-    assert "tag:wh-personal-bob" in deps.headscale.tags
+    # User creation never touches Headscale; personal tags are ensured at install redeem.
+    assert deps.headscale.tags == []
 
     created = await control.post("/api/v1/admin/groups", json={"name": "gpu-lab"}, headers=admin_session.headers)
     assert created.status_code == 201, created.text
@@ -81,12 +84,58 @@ async def test_named_group_lifecycle(
     assert [s["name"] for s in visible] == ["scratch"]
     assert (await control.get("/api/v1/admin/groups", headers=bearer(bob_token))).status_code == 403
 
-async def test_bootstrap_ensures_personal_and_shared_tags(deps: Deps) -> None:
+async def test_bootstrap_does_not_touch_headscale(deps: Deps) -> None:
     await identity.bootstrap_admin(
         deps.db, username="root", display_name="Root", password_hash="x", now=deps.clock(),
-        headscale=deps.headscale,
     )
-    assert deps.headscale.tags == ["tag:wh-personal-root", "tag:wh-worker-shared"]
+    assert deps.headscale.tags == [] and deps.headscale.preauth_keys == []
+
+async def test_user_creation_survives_headscale_outage(
+    deps: Deps, identities: Identities, admin_session: WebSession
+) -> None:
+    """F0: creating a user commits without Headscale, so an outage cannot turn it into a 500."""
+    async def down(tag: str) -> None:
+        raise HeadscaleError("GET /api/v1/policy: connection refused")
+
+    deps.headscale.ensure_tag = down  # type: ignore[method-assign]
+    created = await identities.control.post(
+        "/api/v1/admin/users", json={"username": "carol", "display_name": "Carol"}, headers=admin_session.headers
+    )
+    assert created.status_code == 201, created.text
+
+async def test_group_creation_headscale_outage_is_502_without_group(
+    deps: Deps, identities: Identities, admin_session: WebSession
+) -> None:
+    async def down(tag: str) -> None:
+        raise HeadscaleError("PUT /api/v1/policy: HTTP 503")
+
+    deps.headscale.ensure_tag = down  # type: ignore[method-assign]
+    failed = await identities.control.post("/api/v1/admin/groups", json={"name": "lab"}, headers=admin_session.headers)
+    assert failed.status_code == 502
+    assert failed.json()["detail"]["code"] == "HEADSCALE_UNAVAILABLE"
+    assert await groups_repo.get_group_by_tag(deps.db, "tag:wh-worker-lab") is None
+
+async def test_redeem_headscale_outage_is_502_and_keeps_token(
+    deps: Deps, identities: Identities, assets: Path
+) -> None:
+    alice = await identities.user("alice")
+    _, token = await identities.api_key(alice)
+    control = identities.control
+    view = (await control.post(
+        "/api/v1/workers/personal/install-tokens", json={"kind": "persistent"}, headers=bearer(token)
+    )).json()
+    original = deps.headscale.create_preauth_key
+
+    async def down(**kwargs: object) -> str:
+        raise HeadscaleError("POST /api/v1/preauthkey: timed out")
+
+    deps.headscale.create_preauth_key = down  # type: ignore[method-assign]
+    failed = await control.post(f"/api/v1/install/{view['token']}/redeem", json={"hostname": "laptop"})
+    assert failed.status_code == 502
+    assert failed.json()["detail"]["code"] == "HEADSCALE_UNAVAILABLE"
+    deps.headscale.create_preauth_key = original  # type: ignore[method-assign]
+    redeemed = await control.post(f"/api/v1/install/{view['token']}/redeem", json={"hostname": "laptop"})
+    assert redeemed.status_code == 200, redeemed.text
 
 # ── Storage verification ─────────────────────────────────────────────
 
@@ -269,6 +318,23 @@ async def test_personal_persistent_install(
     assert bundle["tags"] == ["tag:wh-personal-alice"]
     assert bundle["worker_kind"] == "personal" and bundle["worker_name"] == "laptop"
     assert deps.headscale.preauth_keys[-1] == PreauthKeyCall(("tag:wh-personal-alice",), False, False, 3600)
+    assert deps.headscale.tags == ["tag:wh-personal-alice"]  # ensured lazily at redeem
+    # The server assigns the worker id; the display name stays separate from the hostname.
+    assert str(uuid.UUID(bundle["worker_id"])) == bundle["worker_id"]
+    assert bundle["hostname"] == "wh-personal-" + bundle["worker_id"].replace("-", "")[:8]
+    deps.tailnet.identities[PEER] = TailnetIdentity(
+        node_id="n-laptop", hostname=bundle["hostname"], dns_name=f"{bundle['hostname']}.wh.test",
+        addresses=[PEER], tags=["tag:wh-personal-alice"],
+    )
+    registration_app = httpx.ASGITransport(app=create_registration_app(deps), client=(PEER, 50000))
+    async with httpx.AsyncClient(transport=registration_app, base_url="http://wh-orch:12888") as registration:
+        registered = await registration.post("/register", json={
+            "worker_id": bundle["worker_id"], "name": bundle["worker_name"], "ssh_user": "alice",
+            "harness_dir": "/h",
+        })
+    assert registered.status_code == 200, registered.text
+    worker = (await control.get(f"/api/v1/workers/{bundle['worker_id']}", headers=bearer(token))).json()
+    assert (worker["name"], worker["hostname"]) == ("laptop", bundle["hostname"])
 
 async def test_personal_ephemeral_install_creates_local_lease(
     deps: Deps, identities: Identities, assets: Path
@@ -294,7 +360,11 @@ async def test_personal_ephemeral_install_creates_local_lease(
     lease = bundle["lease"]
     assert lease["owner"]["id"] == alice["id"] and lease["spec"]["launcher"] == "local"
     assert lease["state"] == "reserved"
-    assert deps.headscale.preauth_keys[-1] == PreauthKeyCall(("tag:wh-ephemeral",), True, False, 7200 + 3600)
+    # The join key lives as long as the admission deadline (max_pending_seconds).
+    assert deps.headscale.preauth_keys[-1] == PreauthKeyCall(("tag:wh-ephemeral",), True, False, 86400)
+    assert bundle["worker_id"] == lease["worker_id"]
+    assert bundle["hostname"] == "wh-ephemeral-" + lease["worker_id"].replace("-", "")[:8]
+    assert "tag:wh-ephemeral" in deps.headscale.tags
     worker = await workers_repo.get_worker(deps.db, lease["worker_id"])
     assert worker["kind"] == "ephemeral" and worker["owner_user_id"] == alice["id"]
     again = await control.post(f"/api/v1/install/{view['token']}/redeem", json={"hostname": "box"})

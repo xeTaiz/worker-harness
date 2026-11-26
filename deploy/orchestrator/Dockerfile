@@ -35,19 +35,23 @@ COPY worker /opt/wh/assets/worker
 COPY runner/wh_runner.py /opt/wh/assets/runner/wh_runner.py
 
 COPY deploy/orchestrator/entrypoint.sh /usr/local/bin/wh-entrypoint
-RUN chmod 0755 /usr/local/bin/wh-entrypoint
+COPY deploy/orchestrator/healthcheck.sh /usr/local/bin/wh-healthcheck
+RUN chmod 0755 /usr/local/bin/wh-entrypoint /usr/local/bin/wh-healthcheck
 
 ENV WH_WEB_DIR=/opt/wh/web \
     WH_ASSETS_DIR=/opt/wh/assets \
     WH_DB_PATH=/var/lib/wh/wh.sqlite \
     WH_TAILSCALE_SOCKET=/var/run/tailscale/tailscaled.sock \
     WH_API_PORT=12889 \
-    WH_REGISTRATION_PORT=12888
+    WH_REGISTRATION_PORT=12888 \
+    WH_TAILNET_READY_FILE=/run/wh/tailnet-ready
 
 VOLUME ["/var/lib/tailscale", "/var/lib/wh"]
 EXPOSE 12889 12888
 
-HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=6 \
-    CMD curl -fsS "http://127.0.0.1:${WH_API_PORT}/api/v1/health" >/dev/null || exit 1
+# Healthy = API alive AND joined to the Tailnet (`wh-healthcheck live` checks
+# only the API). A permanent Tailnet bootstrap failure exits the container.
+HEALTHCHECK --interval=10s --timeout=5s --start-period=60s --retries=6 \
+    CMD ["/usr/local/bin/wh-healthcheck", "ready"]
 
 ENTRYPOINT ["/usr/bin/tini", "-s", "-g", "--", "/usr/local/bin/wh-entrypoint"]

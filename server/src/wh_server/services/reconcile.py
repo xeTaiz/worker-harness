@@ -1,9 +1,12 @@
 """Reconciliation pass: runner probes, lost workers, GPU idle handoff, queue dispatch.
 
 * Active jobs (``starting``/``running``/``stopping``) on reachable workers are
-  probed; only a runner ``result.json`` with ``descendants_exited`` finishes a
-  job (``finished``/``failed`` by exit code, ``stopped`` with a stop reason).
-  Probe ``lost`` (or ``absent`` after a launch) makes the job ``lost``.
+  probed by job id; only a runner ``result.json`` with ``descendants_exited``
+  finishes a job (``finished``/``failed`` by exit code, ``stopped`` with a stop
+  reason). Probe ``lost`` makes the job ``lost``; ``launch_failed`` fails it; an
+  ``absent`` job directory of a ``starting`` job is (re)launched (the runner's
+  exclusive ``launch.json`` makes that idempotent). A failed probe or a
+  ``starting`` reply changes nothing: an ambiguous launch keeps its GPU claim.
 * Jobs on a worker that has been offline for ``LOST_AFTER_OFFLINE_SECONDS``
   beyond the offline threshold become ``lost``; earlier they are left alone.
 * GPU idle handoff (ARCHITECTURE §9), ``shared`` workers only: a running GPU
@@ -102,6 +105,11 @@ async def idle_handoff(deps: Deps, worker: Row, active: list[Row], queued: list[
             if job["gpu_idle_since"] is not None:
                 await jobs_repo.update_job(deps.db, job["id"], {"gpu_idle_since": None})
             continue
+        # Idleness is measured independently of competition (ARCHITECTURE §9 and the
+        # multi-user spec it was taken from: "600 s of non-display inactivity while
+        # another GPU job waits" means the job has been idle for 600 s and a GPU job
+        # is waiting now). The stop happens only while GPU work waits, so a job
+        # that was already idle for 600 s yields as soon as someone queues.
         if job["gpu_idle_since"] is None:
             await jobs_repo.update_job(deps.db, job["id"], {"gpu_idle_since": now})
         elif gpu_waiting and now - job["gpu_idle_since"] >= GPU_IDLE_SECONDS:

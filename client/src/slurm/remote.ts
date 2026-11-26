@@ -20,7 +20,39 @@ export async function runJson<T>(transport: SlurmTransport, profile: ClusterProf
 }
 
 /**
- * Create `<root>/.wh-leases/<lease_id>/` (0700) and write the run files. Existing
+ * Resolve and create the caller's private lease parent
+ * `<root>/.wh-leases/<cluster username, else uid>/` (0700, owned by the caller).
+ * The shared `<root>/.wh-leases` is never chmodded unless this call creates it,
+ * in which case it becomes sticky and world-writable (like /tmp) so other cluster
+ * accounts on the same share can add their own private child.
+ */
+export const LEASE_PARENT = String.raw`
+# wh:lease-parent
+import json,os,pwd,re,stat,sys
+p=json.load(sys.stdin); os.umask(0o077)
+root=p['root']
+if not os.path.isdir(root): raise SystemExit('storage root is not a directory: '+root)
+uid=os.getuid()
+try: name=pwd.getpwuid(uid).pw_name
+except KeyError: name=''
+if not re.match(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$',name or ''): name=str(uid)
+base=os.path.join(root,'.wh-leases'); mine=os.path.join(base,name)
+if os.path.islink(base): raise SystemExit('symlink in run path forbidden: '+base)
+if not os.path.isdir(base):
+ try:
+  os.mkdir(base,0o700); os.chmod(base,0o1777)
+ except FileExistsError: pass
+if os.path.islink(mine): raise SystemExit('symlink in run path forbidden: '+mine)
+if not os.path.isdir(mine): os.mkdir(mine,0o700)
+st=os.lstat(mine)
+if st.st_uid!=uid: raise SystemExit('lease directory is owned by another account: '+mine)
+if stat.S_IMODE(st.st_mode)!=0o700: os.chmod(mine,0o700)
+print(json.dumps({'parent':mine}))
+`;
+
+/**
+ * Create `<parent>/<lease_id>/` (0700) under the caller-owned parent from
+ * `LEASE_PARENT` and write the run files. Existing
  * identical files are kept; differing files are a conflict, except names listed in
  * `replaceable` (the authkey), which are replaced atomically only while no
  * submission has started.
@@ -29,13 +61,11 @@ export const STAGE = String.raw`
 # wh:stage
 import json,os,sys
 p=json.load(sys.stdin); os.umask(0o077)
-root=p['root']
-if not os.path.isdir(root): raise SystemExit('storage root is not a directory: '+root)
-base=os.path.join(root,'.wh-leases'); run=os.path.join(base,p['lease_id'])
-for d in (base,run):
- if os.path.islink(d): raise SystemExit('symlink in run path forbidden: '+d)
- if not os.path.isdir(d): os.mkdir(d,0o700)
- os.chmod(d,0o700)
+parent=p['parent']; run=os.path.join(parent,p['lease_id'])
+if os.path.islink(parent) or not os.path.isdir(parent) or os.lstat(parent).st_uid!=os.getuid(): raise SystemExit('lease parent is not a private directory of this account: '+parent)
+if os.path.islink(run): raise SystemExit('symlink in run path forbidden: '+run)
+if not os.path.isdir(run): os.mkdir(run,0o700)
+os.chmod(run,0o700)
 started=os.path.lexists(os.path.join(run,'submission-started'))
 def write(dest,content):
  tmp=dest+'.tmp-wh'

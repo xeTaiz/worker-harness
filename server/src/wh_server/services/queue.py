@@ -23,7 +23,7 @@ from ..repos import groups as groups_repo
 from ..repos import jobs as jobs_repo
 from ..repos import queue as queue_repo
 from ..repos import workers as workers_repo
-from . import dispatch
+from . import dispatch, gpu_eligibility
 from . import workers as workers_service
 
 PREVIEW_TTL_SECONDS = 60.0
@@ -126,15 +126,13 @@ async def snapshot(conn: Conn, worker: Row) -> Snapshot:
     jobs = await jobs_repo.list_worker_jobs(conn, worker["id"], BOARD_STATES)
     active = [job for job in jobs if job["state"] != "queued" and job["gpu_count"] > 0]
     queued = [job for job in jobs if job["state"] == "queued"]
-    indices = dispatch.reported_gpu_indices(worker)
+    indices = gpu_eligibility.reported_indices(worker)
     slot_of = {index: slot for slot, index in enumerate(indices)}
     allocated = {index for job in active for index in job["gpu_indices"]}
-    external = frozenset(
-        slot_of[gpu["index"]]
-        for gpu in worker["gpus"]
-        if gpu.get("index") in slot_of and gpu.get("busy") is True
-        and not gpu.get("display_only") and gpu["index"] not in allocated
-    )
+    usable = set(gpu_eligibility.usable_indices(worker, allocated))
+    # A GPU neither claimed by a harness job nor usable (busy outside the harness,
+    # unknown activity, no UUID) has an unknown release time: same rule as dispatch.
+    external = frozenset(slot_of[index] for index in indices if index not in allocated and index not in usable)
     running = [
         RunningClaim(
             job["id"],

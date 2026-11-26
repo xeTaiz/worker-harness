@@ -133,3 +133,36 @@ async def test_transaction_rolls_back_on_error(db: Database) -> None:
             )
             raise RuntimeError("abort")
     assert await db.fetchone("SELECT id FROM users") is None
+
+
+async def test_v2_unbinds_duplicate_node_rows(tmp_path: Path) -> None:
+    """A v1 database with two rows on one Tailnet node keeps only the most recently heard one."""
+    from wh_server.migrations import m0001_schema_v1
+
+    path = tmp_path / "wh.sqlite"
+    connection = sqlite3.connect(path)
+    connection.executescript(m0001_schema_v1.SQL)
+    connection.execute("PRAGMA user_version = 1")
+    connection.execute(
+        "INSERT INTO worker_groups (id, name, kind, tailnet_tag, created_at) "
+        "VALUES ('g1', 'shared', 'shared', 'tag:wh-worker-shared', 1)"
+    )
+    for worker_id, heartbeat in (("old", 10), ("new", 20), ("never", None)):
+        connection.execute(
+            "INSERT INTO workers (id, name, kind, group_id, tailnet_node_id, status, created_at, last_heartbeat) "
+            "VALUES (?, ?, 'shared', 'g1', 'n1', 'online', 1, ?)",
+            (worker_id, worker_id, heartbeat),
+        )
+    connection.commit()
+    connection.close()
+    db = await Database.open(path)
+    try:
+        assert await db.user_version() == LATEST_VERSION
+        rows = await db.fetchall("SELECT id, tailnet_node_id, status FROM workers ORDER BY id")
+        assert rows == [
+            {"id": "never", "tailnet_node_id": None, "status": "offline"},
+            {"id": "new", "tailnet_node_id": "n1", "status": "online"},
+            {"id": "old", "tailnet_node_id": None, "status": "offline"},
+        ]
+    finally:
+        await db.close()
