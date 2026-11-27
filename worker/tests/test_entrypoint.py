@@ -73,6 +73,14 @@ def test_needs_login_passes_authkey(container):
     assert "--authkey=tskey-secret" in args
     assert not any(arg.startswith("--advertise-tags") for arg in args)
 
+def test_worker_env_carries_driver_library_path_for_jobs(container):
+    result = run_entrypoint(container, FAKE_BACKEND_STATE="Running")
+    assert result.returncode == 0, result.stderr
+    worker_env = json.loads((Path(container["env"]["WH_DIR"]) / "harness" / "worker-env.json").read_text())
+    assert worker_env["LD_LIBRARY_PATH"].split(":")[0] == "/.singularity.d/libs"
+    assert worker_env["PATH"].split(":")[:2] == ["/usr/local/cuda/bin", "/usr/local/nvidia/bin"]
+
+
 
 def test_authkey_file_is_read_when_login_needed(container):
     key = container["tmp"] / "authkey"

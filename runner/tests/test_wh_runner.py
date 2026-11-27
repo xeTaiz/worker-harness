@@ -109,6 +109,17 @@ def test_env_json_is_applied(tmp_path):
     assert (jobdir / "output.log").read_text().strip() == "[0,1][job-1][home]"
 
 
+def test_worker_env_is_merged_under_job_env(tmp_path):
+    # Tailscale SSH sessions lack the driver library path; the worker supplies it.
+    (tmp_path / "worker-env.json").write_text(json.dumps(
+        {"LD_LIBRARY_PATH": "/.singularity.d/libs", "CUDA_VISIBLE_DEVICES": "worker-default"}))
+    jobdir = make_job(tmp_path, 'echo "[$LD_LIBRARY_PATH][$CUDA_VISIBLE_DEVICES]"',
+                      env={"CUDA_VISIBLE_DEVICES": "GPU-abc", "WH_JOB_ID": "job-1"})
+    run("launch", str(jobdir))
+    wait_finished(jobdir)
+    assert (jobdir / "output.log").read_text().strip() == "[/.singularity.d/libs][GPU-abc]"
+
+
 def test_second_launch_does_not_start_again(tmp_path):
     jobdir = make_job(tmp_path, "echo once")
     run("launch", str(jobdir))

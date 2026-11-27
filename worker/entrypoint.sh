@@ -28,6 +28,17 @@ TS_STATE_DIR="${WH_DIR}/tailscale/state"
 TS_SOCKET="${WH_DIR}/tailscale/run/tailscaled.sock"
 mkdir -p "$TS_STATE_DIR" "$(dirname "$TS_SOCKET")" "${WH_DIR}/harness"
 
+# Jobs run in Tailscale SSH sessions, which inherit only TAILSCALE_SSH_DEFAULT_PATH.
+# wh_runner merges this file into every job's environment (job env.json wins).
+python3 - "${WH_DIR}/harness/worker-env.json" <<'PY'
+import json, os, sys
+path = sys.argv[1]
+tmp = path + ".tmp"
+with open(tmp, "w") as f:
+    json.dump({"PATH": os.environ["PATH"], "LD_LIBRARY_PATH": os.environ["LD_LIBRARY_PATH"]}, f)
+os.replace(tmp, path)
+PY
+
 authkey="${TS_AUTHKEY:-}"
 if [ -z "$authkey" ] && [ -n "${TS_AUTHKEY_FILE:-}" ] && [ -r "$TS_AUTHKEY_FILE" ]; then
   authkey="$(tr -d '[:space:]' <"$TS_AUTHKEY_FILE")"

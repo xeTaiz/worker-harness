@@ -258,15 +258,28 @@ def inspect(jobdir: Path) -> dict:
 # ----------------------------------------------------------------------- supervisor
 
 
-def load_environment(jobdir: Path) -> Dict[str, str]:
-    overrides = read_json(jobdir / ENV)
-    if overrides is None:
-        raise RuntimeError("missing {}".format(jobdir / ENV))
-    for key, value in overrides.items():
+# Written by the worker entrypoint at <harness_dir>/worker-env.json: settings every
+# job needs but a Tailscale SSH session does not inherit (e.g. the NVIDIA driver
+# libraries Apptainer binds under --nv). Job env.json entries override it.
+WORKER_ENV = "worker-env.json"
+
+
+def _string_map(path: Path, required: bool) -> Dict[str, str]:
+    values = read_json(path)
+    if values is None:
+        if required:
+            raise RuntimeError("missing {}".format(path))
+        return {}
+    for key, value in values.items():
         if not isinstance(value, str) or not key or "=" in key:
-            raise RuntimeError("env.json entry {!r} must map a name to a string".format(key))
+            raise RuntimeError("{} entry {!r} must map a name to a string".format(path.name, key))
+    return values
+
+
+def load_environment(jobdir: Path) -> Dict[str, str]:
     environment = dict(os.environ)
-    environment.update(overrides)
+    environment.update(_string_map(jobdir.parent.parent / WORKER_ENV, required=False))
+    environment.update(_string_map(jobdir / ENV, required=True))
     return environment
 
 
