@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   boardCards, installTokenView, isStoppable, jobOutcome, jobRuntime, partitionJobs, queueEntryRow, queueSections,
-  safeHttpUrl, shellQuote, storageMarkerCommand, USERNAME_MAX_LENGTH, USERNAME_PATTERN, verificationSummary, workerCard,
+  safeHttpUrl, shellQuote, storageMarkerCommand, STORAGE_NAME_PATTERN, storagesJsonEntry, USERNAME_MAX_LENGTH, USERNAME_PATTERN, verificationSummary, workerCard,
 } from "../lib/models.js";
 
 const now = 10_000;
@@ -84,10 +84,11 @@ describe("workerCard", () => {
     ],
     cpu: { cores: 16, load1: 2.5, used_percent: 10 }, ram: { total_gb: 64, used_gb: 12 },
     storages: [
-      { storage_id: "s1", name: "data", path: "/data/data", write_verified_at: now - 120 },
-      { storage_id: "s2", name: "home", path: "/data/home", write_verified_at: null },
+      { storage_id: "s1", name: "data", path: "/data/data", write_verified_at: now - 120, path_ok: true, path_error: null },
+      { storage_id: "s2", name: "ibex_c2324", path: "/data/ibex-c2324", write_verified_at: null, path_ok: false,
+        path_error: "storage ibex_c2324 at /data/ibex-c2324, expected /data/ibex_c2324" },
     ],
-    missing_storages: [{ id: "s3", name: "scratch", description: "", marker: ".wh-storage" }],
+    missing_storages: [{ id: "s3", name: "scratch", description: "", container_path: "/data/scratch", marker: ".wh-storage" }],
     lease: null, last_heartbeat: now - 30,
   };
 
@@ -102,6 +103,14 @@ describe("workerCard", () => {
     expect(card.cpu).toBe("16 cores · load 2.5");
     expect(card.ram).toBe("12/64 GB");
     expect(card.heartbeat).toBe("30s ago");
+  });
+
+  test("storages at a non-canonical path carry their own problem", () => {
+    const card = workerCard(worker, now);
+    expect(card.storages.map((storage) => [storage.pathOk, storage.pathProblem])).toEqual([
+      [true, ""],
+      [false, "storage ibex_c2324 at /data/ibex-c2324, expected /data/ibex_c2324"],
+    ]);
   });
 
   test("worker that never reported", () => {
@@ -234,5 +243,28 @@ describe("installTokenView", () => {
     const token = { token: "t", command: "curl -fsSL https://wh.example/install/t | bash", expires_at: now + 3600, kind: "persistent", group_id: "g" };
     expect(installTokenView(token, now)).toEqual({ command: token.command, kind: "persistent", expires: "expires in 1h" });
     expect(installTokenView({ ...token, expires_at: now }, now).expires).toBe("expired");
+  });
+});
+
+describe("storage names and storages.json", () => {
+  test("the name pattern matches the server rule", () => {
+    const re = new RegExp(`^(?:${STORAGE_NAME_PATTERN})$`, "v");
+    expect(["ibex_c2324", "data", "a-b_c", "0"].every((name) => re.test(name))).toBe(true);
+    expect(["Data", "_x", "-x", "a.b", "", "a".repeat(65)].some((name) => re.test(name))).toBe(false);
+  });
+
+  test("storages.json entry uses the storage name and the host path", () => {
+    expect(storagesJsonEntry("ibex_c2324", "")).toBe('{"name":"ibex_c2324","host_path":"/abs/path"}');
+    expect(storagesJsonEntry("ibex_c2324", " /mnt/ibex/ ")).toBe('{"name":"ibex_c2324","host_path":"/mnt/ibex"}');
+  });
+
+  test("verification lists non-canonical workers as skipped", () => {
+    const summary = verificationSummary({
+      writer: null,
+      results: [{ worker_id: "p", worker_name: "laptop", path: "/data/ibex-c2324", role: "skipped", ok: false, error: "non-canonical path /data/ibex-c2324" }],
+    });
+    expect(summary.ok).toBe(false);
+    expect(summary.verdict).toBe("No online worker reports this storage at its canonical path.");
+    expect(summary.rows[0].detail).toBe("non-canonical path /data/ibex-c2324");
   });
 });

@@ -15,6 +15,7 @@ from wh_server.deps import Deps
 from wh_server.ports import TailnetIdentity
 from wh_server.repos import groups as groups_repo
 from wh_server.repos import workers as workers_repo
+from wh_server.repos import storages as storages_repo
 from wh_server.services import leases as leases_service
 from wh_server.services import workers as workers_service
 from wh_server.testing.fakes import FakeClock
@@ -204,9 +205,75 @@ async def test_missing_required_storage_degrades_and_unknown_markers_are_reasons
     assert (await registration.post("/register", json=body)).json()["status"] == "online"
     view = (await control.get(f"/api/v1/workers/{body['worker_id']}", headers=session.headers)).json()
     assert view["missing_storages"] == [] and view["health_reasons"] == []
-    assert view["storages"] == [
-        {"storage_id": storage_id, "name": "data", "path": "/data/data", "write_verified_at": None}
-    ]
+    assert view["storages"] == [{
+        "storage_id": storage_id, "name": "data", "path": "/data/data", "write_verified_at": None,
+        "path_ok": True, "path_error": None,
+    }]
+
+async def _storage(control: httpx.AsyncClient, session: Any, name: str) -> str:
+    created = await control.post("/api/v1/admin/storages", json={"name": name}, headers=session.headers)
+    assert created.status_code == 201, created.text
+    assert created.json()["container_path"] == f"/data/{name}"
+    return created.json()["id"]
+
+async def test_required_storage_at_wrong_path_degrades_worker(
+    deps: Deps, registration: httpx.AsyncClient, identities: Identities
+) -> None:
+    admin = await identities.admin()
+    session = await identities.web_session(admin)
+    control = identities.control
+    storage_id = await _storage(control, session, "ibex_c2324")
+    shared = await groups_repo.get_group_by_tag(deps.db, "tag:wh-worker-shared")
+    put = await control.put(
+        f"/api/v1/admin/groups/{shared['id']}/storages", json={"storage_ids": [storage_id]}, headers=session.headers
+    )
+    assert put.status_code == 200, put.text
+    deps.tailnet.identities[PEER] = node("tag:wh-worker-shared")
+    body = report(storages=[{"storage_id": storage_id, "path": "/data/ibex-c2324"}])
+    assert (await registration.post("/register", json=body)).json()["status"] == "degraded"
+    view = (await control.get(f"/api/v1/workers/{body['worker_id']}", headers=session.headers)).json()
+    reason = "storage ibex_c2324 at /data/ibex-c2324, expected /data/ibex_c2324"
+    assert view["status"] == "degraded" and view["health_reasons"] == [reason]
+    # Seen at the wrong path still counts as observed.
+    assert view["missing_storages"] == []
+    assert [(s["storage_id"], s["path_ok"], s["path_error"]) for s in view["storages"]] == [(storage_id, False, reason)]
+
+    body["storages"] = [{"storage_id": storage_id, "path": "/data/ibex_c2324/"}]
+    assert (await registration.post("/register", json=body)).json()["status"] == "online"
+    view = (await control.get(f"/api/v1/workers/{body['worker_id']}", headers=session.headers)).json()
+    assert view["health_reasons"] == [] and view["storages"][0]["path_ok"] is True
+
+async def test_optional_storage_at_wrong_path_is_storage_scoped(
+    deps: Deps, registration: httpx.AsyncClient, identities: Identities
+) -> None:
+    admin = await identities.admin()
+    session = await identities.web_session(admin)
+    control = identities.control
+    storage_id = await _storage(control, session, "ibex_c2324")
+    deps.tailnet.identities[PEER] = node("tag:wh-worker-shared")
+    body = report(storages=[{"storage_id": storage_id, "path": "/data/ibex-c2324"}])
+    assert (await registration.post("/register", json=body)).json()["status"] == "online"
+    view = (await control.get(f"/api/v1/workers/{body['worker_id']}", headers=session.headers)).json()
+    assert view["status"] == "online" and view["health_reasons"] == []
+    assert [(s["storage_id"], s["path"], s["path_ok"], s["path_error"]) for s in view["storages"]] == [(
+        storage_id, "/data/ibex-c2324", False, "storage ibex_c2324 at /data/ibex-c2324, expected /data/ibex_c2324",
+    )]
+
+@pytest.mark.parametrize("name", ["Data", "_data", "-data", "da.ta", "da ta", "", "a" * 65])
+async def test_storage_names_must_be_container_safe(identities: Identities, name: str) -> None:
+    admin = await identities.admin()
+    session = await identities.web_session(admin)
+    response = await identities.control.post("/api/v1/admin/storages", json={"name": name}, headers=session.headers)
+    assert response.status_code == 422, response.text
+
+async def test_storage_name_rule_leaves_existing_rows_alone(deps: Deps, identities: Identities) -> None:
+    admin = await identities.admin()
+    session = await identities.web_session(admin)
+    async with deps.db.transaction() as tx:
+        await storages_repo.insert_storage(tx, storage_id="legacy", name="Legacy.Share", description="", now=0.0)
+    listed = (await identities.control.get("/api/v1/admin/storages", headers=session.headers)).json()
+    assert [(s["name"], s["container_path"]) for s in listed] == [("Legacy.Share", "/data/Legacy.Share")]
+    assert (await _storage(identities.control, session, "a" * 64))
 
 async def test_null_gpu_telemetry_is_accepted(
     deps: Deps, registration: httpx.AsyncClient, identities: Identities

@@ -29,6 +29,15 @@ async def existing_ids(conn: Conn, storage_ids: list[str]) -> set[str]:
     )
     return {row["id"] for row in rows}
 
+async def names_by_id(conn: Conn, storage_ids: list[str]) -> dict[str, str]:
+    """{id: name} of the given ids that exist."""
+    if not storage_ids:
+        return {}
+    rows = await conn.fetchall(
+        f"SELECT id, name FROM storages WHERE id IN ({','.join('?' * len(storage_ids))})", storage_ids
+    )
+    return {row["id"]: row["name"] for row in rows}
+
 async def list_group_storages(conn: Conn, group_id: str) -> list[Row]:
     return await conn.fetchall(
         """SELECT s.id, s.name, s.description, s.created_at FROM storages AS s

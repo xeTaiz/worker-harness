@@ -185,9 +185,11 @@ async def test_verify_writer_and_readers(
     storage = (await control.post("/api/v1/admin/storages", json={"name": "data"}, headers=admin_session.headers)).json()
     first = await _register(deps, registration, "w1", "n1", [{"storage_id": storage["id"], "path": "/data/data"}])
     clock.advance(1)
-    second = await _register(deps, registration, "w2", "n2", [{"storage_id": storage["id"], "path": "/mnt/data"}])
+    second = await _register(deps, registration, "w2", "n2", [{"storage_id": storage["id"], "path": "/data/data"}])
     clock.advance(1)
-    third = await _register(deps, registration, "w3", "n3", [{"storage_id": storage["id"], "path": "/srv/data"}])
+    third = await _register(deps, registration, "w3", "n3", [{"storage_id": storage["id"], "path": "/data/data/"}])
+    clock.advance(1)
+    misplaced = await _register(deps, registration, "w4", "n4", [{"storage_id": storage["id"], "path": "/data/Data"}])
     transport = ProbeTransport(blind={"w3"})
     deps.transport = transport
 
@@ -199,6 +201,12 @@ async def test_verify_writer_and_readers(
     assert by_worker[second]["write_verified_at"] == clock()
     assert not by_worker[third]["ok"] and by_worker[third]["write_verified_at"] is None
     assert by_worker[third]["error"]
+    # A non-canonical holder takes no part: listed, never probed.
+    assert by_worker[misplaced] == {
+        "worker_id": misplaced, "worker_name": "w4", "path": "/data/Data", "role": "skipped",
+        "ok": False, "write_verified_at": None, "error": "non-canonical path /data/Data",
+    }
+    assert not any(name == "w4" for name, _ in transport.calls)
     # 30 s of 250 ms polling: 121 reads for the blind reader.
     assert sum(1 for name, _ in transport.calls if name == "w3") == 121
     assert len(transport.written) == 1 and transport.written[0].startswith("/data/data/.wh-probe-")
@@ -207,6 +215,19 @@ async def test_verify_writer_and_readers(
     assert view["storages"][0]["write_verified_at"] == clock()
     view = (await control.get(f"/api/v1/workers/{third}", headers=admin_session.headers)).json()
     assert view["storages"][0]["write_verified_at"] is None
+
+async def test_verify_with_only_non_canonical_holders_has_null_writer(
+    deps: Deps, identities: Identities, admin_session: WebSession, registration: httpx.AsyncClient
+) -> None:
+    control = identities.control
+    storage = (await control.post("/api/v1/admin/storages", json={"name": "data"}, headers=admin_session.headers)).json()
+    laptop = await _register(deps, registration, "laptop", "n1", [{"storage_id": storage["id"], "path": "/data/data-x"}])
+    result = await storages_service.verify_storage(deps, storage["id"], sleep=_no_sleep)
+    assert result["writer"] is None
+    assert [(r["worker_id"], r["role"], r["ok"], r["error"]) for r in result["results"]] == [
+        (laptop, "skipped", False, "non-canonical path /data/data-x")
+    ]
+    assert deps.transport.calls == []
 
 async def test_verify_reader_mismatch(
     deps: Deps, clock: FakeClock, identities: Identities, admin_session: WebSession, registration: httpx.AsyncClient

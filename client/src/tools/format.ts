@@ -87,7 +87,8 @@ export function formatWorkerDetail(worker: WorkerView, localHash: string | null)
   }
   for (const storage of worker.storages) {
     const verified = storage.write_verified_at === null ? "write not verified" : `write verified ${time(storage.write_verified_at)}`;
-    lines.push(`  storage ${storage.name} at ${storage.path} (${verified})`);
+    const path = storage.path_ok ? "" : ` — WRONG PATH: ${storage.path_error}`;
+    lines.push(`  storage ${storage.name} at ${storage.path} (${verified})${path}`);
   }
   for (const storage of worker.missing_storages) lines.push(`  missing storage ${storage.name} (${storage.id})`);
   if (worker.lease) lines.push(`  lease ${worker.lease.id} ${worker.lease.state}, expires ${time(worker.lease.expires_at)}`);
@@ -96,7 +97,7 @@ export function formatWorkerDetail(worker: WorkerView, localHash: string | null)
 
 export function formatStorages(storages: StorageView[]): string {
   if (storages.length === 0) return "No storages in your groups.";
-  return storages.map((storage) => `${storage.name} id=${storage.id}: ${storage.description}`).join("\n");
+  return storages.map((storage) => `${storage.name} id=${storage.id} at ${storage.container_path}: ${storage.description}`).join("\n");
 }
 
 export function formatJob(job: JobView): string {

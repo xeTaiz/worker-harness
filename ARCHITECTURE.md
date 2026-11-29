@@ -175,7 +175,14 @@ and labels the match `this machine`, so agents know they may also act directly.
 ## 8. Storages
 
 - Each share root contains `.wh-storage` with the storage UUID.
-- Workers report which markers they see and at which path.
+- The storage name is also its directory inside worker containers: every worker
+  sees a share at `/data/<storage name>` whatever its host mount path (installer
+  and hand-written `storages.json` use `name` = storage name), so a job command is
+  portable across workers. Names match `[a-z0-9][a-z0-9_-]{0,63}`.
+- Workers report which markers they see and at which path. A required storage at
+  another path makes the worker `degraded` with a visible reason; an optional one
+  is flagged on that storage only (`path_ok: false`). Write verification only
+  uses workers that see the share at its canonical path.
 - A group's required storages that a worker does not see make it `degraded` with
   a visible reason.
 - Write propagation is checked separately: a write probe per (worker, storage)

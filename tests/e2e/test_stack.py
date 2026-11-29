@@ -342,22 +342,29 @@ def world(stack: Stack, tmp: Path) -> Iterator[World]:
 
 @pytest.fixture(scope="module")
 def personal(world: World) -> dict[str, Any]:
-    """3. The real daemon as alice's personal worker, online with its storage observed."""
+    """3. The real daemon as alice's personal worker, registered with its storage observed.
+
+    Outside a container the daemon sees the share at its host path, not at the canonical
+    ``/data/datasets``, so the required storage degrades the worker (CONTRACTS §4.3, §7).
+    """
     world.stack.tailnet.identities[PEER] = node("tag:wh-personal-alice", "node-personal")
     daemon = world.start_daemon("alice-laptop", WH_STORAGE_ROOTS=str(world.share))
     world.personal_daemon = daemon
 
-    def online() -> dict[str, Any] | None:
+    def registered() -> dict[str, Any] | None:
         assert daemon.process.poll() is None, daemon.output()
         for worker in world.api("GET", "/workers"):
-            if worker["kind"] == "personal" and worker["status"] == "online":
+            if worker["kind"] == "personal" and worker["status"] != "offline" and worker["storages"]:
                 return worker
         return None
 
-    worker = wait_for(online, timeout=20, what="the personal worker to come online")
+    worker = wait_for(registered, timeout=20, what="the personal worker to register")
     assert [s["storage_id"] for s in worker["storages"]] == [world.storage["id"]]
     assert worker["storages"][0]["path"] == str(world.share)
-    assert worker["missing_storages"] == [] and worker["health_reasons"] == []
+    reason = f"storage datasets at {world.share}, expected /data/datasets"
+    assert worker["storages"][0]["path_ok"] is False and worker["storages"][0]["path_error"] == reason
+    assert worker["missing_storages"] == []
+    assert worker["status"] == "degraded" and worker["health_reasons"] == [reason]
     assert worker["gpus"] == []
     assert worker["group"]["kind"] == "personal"
     machine_id = Path("/etc/machine-id").read_text().strip()

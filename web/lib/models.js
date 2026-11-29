@@ -122,6 +122,8 @@ export function workerCard(worker, now) {
       name: storage.name,
       path: storage.path,
       writeVerified: storage.write_verified_at == null ? "not verified" : `verified ${relativeTime(storage.write_verified_at, now)}`,
+      pathOk: storage.path_ok !== false,
+      pathProblem: storage.path_ok === false ? (storage.path_error || `wrong path, expected /data/${storage.name}`) : "",
     })),
     gpus: gpuSummary(worker.gpus),
     cpu: cpuText(worker.cpu),
@@ -173,6 +175,15 @@ export function storageMarkerCommand(storageId, root) {
   return `echo ${storageId} > ${target}`;
 }
 
+/** Storage names double as container directories `/data/<name>` (CONTRACTS §4.2, §7). */
+export const STORAGE_NAME_PATTERN = "[a-z0-9][a-z0-9_\\-]{0,63}";
+
+/** `~/.config/wh-worker/storages.json` entry binding a host path to `/data/<name>` (§9). */
+export function storagesJsonEntry(name, hostPath) {
+  const trimmed = (hostPath ?? "").trim().replace(/(.)\/+$/, "$1");
+  return JSON.stringify({ name, host_path: trimmed || "/abs/path" });
+}
+
 /** StorageVerification → rows plus an overall verdict. */
 export function verificationSummary(verification) {
   const results = verification?.results ?? [];
@@ -183,7 +194,9 @@ export function verificationSummary(verification) {
     ok: result.ok === true,
     detail: result.ok ? "payload seen" : (result.error || "payload not seen"),
   }));
-  if (!verification?.writer) return { verdict: "No online worker reports this storage.", ok: false, rows };
+  if (!verification?.writer) {
+    return { verdict: rows.length ? "No online worker reports this storage at its canonical path." : "No online worker reports this storage.", ok: false, rows };
+  }
   const failed = rows.filter((row) => !row.ok).length;
   return {
     verdict: failed ? `${failed} of ${rows.length} workers failed verification.` : `All ${rows.length} workers verified.`,

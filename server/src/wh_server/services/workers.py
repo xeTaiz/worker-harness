@@ -15,7 +15,7 @@ from ..repos import storages as storages_repo
 from ..repos import workers as workers_repo
 from ..services import leases as leases_service
 from . import gpu_eligibility
-from ..views import StorageView
+from ..views import StorageView, storage_path_error, storage_path_ok
 
 OFFLINE_AFTER_SECONDS = 120.0
 GPU_VIEW_FIELDS = (
@@ -70,6 +70,15 @@ async def worker_owner_user_id(conn: Conn, worker_id: str) -> str | None:
     row = await workers_repo.get_worker(conn, worker_id)
     return row["owner_user_id"] if row else None
 
+def _storage_entry(storage: Row) -> dict[str, Any]:
+    """Observed storage plus its storage-scoped path verdict (CONTRACTS §4.3)."""
+    ok = storage_path_ok(storage["name"], storage["path"])
+    return {
+        **storage,
+        "path_ok": ok,
+        "path_error": None if ok else storage_path_error(storage["name"], storage["path"]),
+    }
+
 # ── WorkerView ────────────────────────────────────────────────────────
 
 async def _worker_view(conn: Conn, principal: Principal, row: Row) -> dict[str, Any]:
@@ -102,7 +111,7 @@ async def _worker_view(conn: Conn, principal: Principal, row: Row) -> dict[str, 
         # Null until the first heartbeat (a reserved lease worker has no telemetry yet).
         "cpu": {key: row["cpu"].get(key) for key in ("cores", "load1", "used_percent")} if row["cpu"] else None,
         "ram": {key: row["ram"].get(key) for key in ("total_gb", "used_gb")} if row["ram"] else None,
-        "storages": observed,
+        "storages": [_storage_entry(storage) for storage in observed],
         "missing_storages": [
             StorageView.of(storage).model_dump() for storage in required if storage["id"] not in seen
         ],

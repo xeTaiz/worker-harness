@@ -11,14 +11,14 @@ from ..auth.principal import Principal, require_admin_web
 from ..deps import Deps, get_deps
 from ..repos import storages as storages_repo
 from ..services import storages as storages_service
-from ..views import StorageView
+from ..views import STORAGE_NAME_PATTERN, StorageView
 
 router = APIRouter(prefix="/api/v1/admin/storages", tags=["admin"])
 
 class StorageCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    name: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+    name: str = Field(pattern=STORAGE_NAME_PATTERN)
     description: str = Field(default="", max_length=1000)
 
 @router.get("", response_model=list[StorageView])

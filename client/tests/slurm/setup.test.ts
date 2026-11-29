@@ -32,7 +32,7 @@ function scriptedUi(answers: (string | boolean)[]) {
   return { ui, prompts, notes };
 }
 
-const storage: StorageView = { id: STORAGE_ID, name: "research", description: "group share", marker: ".wh-storage" };
+const storage: StorageView = { id: STORAGE_ID, name: "research", description: "group share", container_path: "/data/research", marker: ".wh-storage" };
 const discovered: DiscoveryResult = parseDiscovery({ commands: [
   { kind: "config", status: "ok", output: "ClusterName = ibex" },
   { kind: "partitions", status: "ok", output: "PartitionName=gpu State=UP MaxTime=1-00:00:00 MaxCPUsPerNode=UNLIMITED MaxMemPerNode=UNLIMITED" },

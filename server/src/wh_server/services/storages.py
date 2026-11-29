@@ -16,7 +16,7 @@ from ..ports import WorkerRecord
 from ..repos import storages as storages_repo
 from ..repos import workers as workers_repo
 from ..services.workers import record_of
-from ..views import StorageView
+from ..views import StorageView, storage_path_ok
 
 PROBE_POLL_SECONDS = 0.25
 PROBE_DEADLINE_SECONDS = 30.0
@@ -85,18 +85,24 @@ async def _read_until_seen(
 async def verify_storage(deps: Deps, storage_id: str, *, sleep: Sleep = asyncio.sleep) -> dict[str, Any]:
     """Write a probe through one online holder, read it on every other one; record verified holders.
 
-    Probes are left in place. With no online holder, ``writer`` is null and nothing is verified.
+    Only holders reporting the canonical ``/data/<name>`` take part; the others are listed with
+    ``ok: false``. Probes are left in place. With no canonical online holder, ``writer`` is null.
     """
-    if await storages_repo.get_storage(deps.db, storage_id) is None:
+    storage = await storages_repo.get_storage(deps.db, storage_id)
+    if storage is None:
         raise not_found("storage")
-    holders = [
-        (row, record)
-        for row in await workers_repo.list_online_storage_holders(deps.db, storage_id)
-        if (record := record_of(row)) is not None
-    ]
+    holders: list[tuple[Row, WorkerRecord]] = []
+    skipped: list[dict[str, Any]] = []
+    for row in await workers_repo.list_online_storage_holders(deps.db, storage_id):
+        if (record := record_of(row)) is None:
+            continue
+        if storage_path_ok(storage["name"], row["storage_path"]):
+            holders.append((row, record))
+        else:
+            skipped.append(_result(row, "skipped", False, None, f"non-canonical path {row['storage_path']}"))
     verified_at = deps.clock()
     if not holders:
-        return {"storage_id": storage_id, "verified_at": verified_at, "writer": None, "results": []}
+        return {"storage_id": storage_id, "verified_at": verified_at, "writer": None, "results": skipped}
 
     probe = f".wh-probe-{uuid.uuid4()}"
     payload = secrets.token_hex(32)
@@ -120,7 +126,7 @@ async def verify_storage(deps: Deps, storage_id: str, *, sleep: Sleep = asyncio.
             "storage_id": storage_id,
             "verified_at": verified_at,
             "writer": writer_info,
-            "results": [_result(writer_row, "writer", False, None, write_error)],
+            "results": [_result(writer_row, "writer", False, None, write_error), *skipped],
         }
 
     errors = await asyncio.gather(*(
@@ -134,4 +140,4 @@ async def verify_storage(deps: Deps, storage_id: str, *, sleep: Sleep = asyncio.
         if error is None:
             await workers_repo.set_write_verified(deps.db, row["id"], storage_id, now=now)
         results.append(_result(row, "reader", error is None, now if error is None else None, error))
-    return {"storage_id": storage_id, "verified_at": now, "writer": writer_info, "results": results}
+    return {"storage_id": storage_id, "verified_at": now, "writer": writer_info, "results": [*results, *skipped]}

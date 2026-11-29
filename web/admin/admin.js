@@ -3,7 +3,7 @@
 // editors and drafts survive.
 import { badge, button, copyBlock, field, form, h, muted, section, showNotice, table } from "../lib/dom.js";
 import { nowSeconds, relativeTime } from "../lib/format.js";
-import { installTokenView, inviteView, storageMarkerCommand, USERNAME_MAX_LENGTH, USERNAME_PATTERN, verificationSummary } from "../lib/models.js";
+import { installTokenView, inviteView, STORAGE_NAME_PATTERN, storageMarkerCommand, storagesJsonEntry, USERNAME_MAX_LENGTH, USERNAME_PATTERN, verificationSummary } from "../lib/models.js";
 import { startShell } from "../lib/shell.js";
 
 const enc = encodeURIComponent;
@@ -142,14 +142,21 @@ function verificationResult(verification) {
 function storageRow(api, storage) {
   const root = h("input", { type: "text", placeholder: "/mnt/share", "aria-label": `Share root for ${storage.name}` });
   const command = h("pre", { class: "mono", text: storageMarkerCommand(storage.id, "") });
-  root.addEventListener("input", () => { command.textContent = storageMarkerCommand(storage.id, root.value); });
+  const entry = h("pre", { class: "mono", text: storagesJsonEntry(storage.name, "") });
+  root.addEventListener("input", () => {
+    command.textContent = storageMarkerCommand(storage.id, root.value);
+    entry.textContent = storagesJsonEntry(storage.name, root.value);
+  });
   const result = h("div");
   return [
     h("div", {}, h("strong", { text: storage.name }), muted(storage.description || "")),
+    h("code", { text: storage.container_path }),
     h("div", {}, h("code", { text: storage.id }),
-      h("details", {}, h("summary", { text: "Marker instructions" }),
+      h("details", {}, h("summary", { text: "Marker and mount instructions" }),
         h("p", { text: `On each host, the share root must contain ${storage.marker} whose first line is the storage id:` }),
-        root, command)),
+        root, command,
+        h("p", { text: `Workers must see it at ${storage.container_path}: the entry in ~/.config/wh-worker/storages.json needs "name" exactly "${storage.name}" (the installer writes it):` }),
+        entry)),
     h("div", {}, button("Verify writes", async () => {
       result.replaceChildren(muted("Writing probe and waiting for readers (up to 30 s)…"));
       try { result.replaceChildren(verificationResult(await api(`/admin/storages/${enc(storage.id)}/verify`, { method: "POST" }))); }
@@ -163,13 +170,13 @@ function mountStorages({ api, view, isCurrent }) {
   const reload = async () => {
     const storages = await api("/admin/storages");
     if (!isCurrent()) return;
-    list.replaceChildren(storages.length ? table(["Storage", "Marker", "Write verification"], storages.map((storage) => storageRow(api, storage)))
+    list.replaceChildren(storages.length ? table(["Storage", "Container path", "Marker", "Write verification"], storages.map((storage) => storageRow(api, storage)))
       : muted("No storages."));
   };
   view.append(section("Storages",
-    muted("A storage is a shared filesystem identified by a marker file at its root. Workers report where they see it."),
+    muted("A storage is a shared filesystem identified by a marker file at its root. Every worker sees it at /data/<name>, whatever the host mount path."),
     form([
-      field("Name", "name", { required: true, maxlength: 64 }),
+      field("Name", "name", { required: true, pattern: STORAGE_NAME_PATTERN, maxlength: 64, title: "lowercase letters, digits, _ and -; becomes /data/<name> on workers" }),
       field("Description", "description", { maxlength: 200 }),
     ], "Create storage", async (values, element) => {
       await api("/admin/storages", { method: "POST", body: { name: values.name, description: values.description } });

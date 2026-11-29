@@ -22,6 +22,8 @@ export interface StorageView {
   id: string;
   name: string;
   description: string;
+  /** Fixed path of the share inside every worker container: `/data/<name>`. */
+  container_path: string;
   marker: ".wh-storage";
 }
 
@@ -45,6 +47,10 @@ export interface WorkerStorage {
   name: string;
   path: string;
   write_verified_at: number | null;
+  /** The reported path equals `/data/<name>`; jobs rely on it. */
+  path_ok: boolean;
+  /** `storage <name> at <path>, expected /data/<name>` when `path_ok` is false. */
+  path_error: string | null;
 }
 
 export interface WorkerView {

@@ -33,7 +33,7 @@ const CASES: Record<string, Case> = {
     params: {},
     method: "GET",
     path: "/storages",
-    reply: json([{ id: "s-1", name: "data", description: "lab share", marker: ".wh-storage" }]),
+    reply: json([{ id: "s-1", name: "data", description: "lab share", container_path: "/data/data", marker: ".wh-storage" }]),
     text: /data id=s-1/,
   },
   list_jobs: {

@@ -22,6 +22,7 @@ from ..repos import storages as storages_repo
 from ..repos import users as users_repo
 from ..repos import workers as workers_repo
 from ..tailnet_tags import EPHEMERAL_TAG, PERSONAL_TAG_PREFIX, WORKER_TAG_PREFIX
+from ..views import storage_path_error, storage_path_ok
 from . import jobs as jobs_service
 from . import leases as leases_service
 
@@ -132,15 +133,25 @@ async def _placement(
 async def _health(
     tx: Transaction, group_id: str, report: WorkerReport
 ) -> tuple[str, list[str], dict[str, str]]:
-    """(status, health_reasons, known observed {storage_id: path})."""
+    """(status, health_reasons, known observed {storage_id: path}).
+
+    Jobs rely on ``/data/<storage name>``: a required storage reported at another path degrades the
+    worker. An optional storage at a wrong path stays storage-scoped (WorkerView ``path_ok`` false)
+    and never degrades the worker. Either way the storage counts as observed (CONTRACTS §5, §7).
+    """
     reported = {storage.storage_id: storage.path for storage in report.storages}
-    known = await storages_repo.existing_ids(tx, list(reported))
+    known = await storages_repo.names_by_id(tx, list(reported))
     reasons = [f"unknown storage marker {storage_id} at {path}" for storage_id, path in reported.items() if storage_id not in known]
-    missing = [
-        storage for storage in await storages_repo.list_group_storages(tx, group_id) if storage["id"] not in known
+    required = await storages_repo.list_group_storages(tx, group_id)
+    missing = [storage for storage in required if storage["id"] not in known]
+    misplaced = [
+        storage_path_error(storage["name"], reported[storage["id"]])
+        for storage in required
+        if storage["id"] in known and not storage_path_ok(storage["name"], reported[storage["id"]])
     ]
+    reasons.extend(misplaced)
     reasons.extend(f"missing required storage {storage['name']} ({storage['id']})" for storage in missing)
-    status = "degraded" if missing else "online"
+    status = "degraded" if missing or misplaced else "online"
     return status, reasons, {storage_id: path for storage_id, path in reported.items() if storage_id in known}
 
 async def register(

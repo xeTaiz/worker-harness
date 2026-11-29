@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { formatQueue, formatWorkerDetail, formatWorkers } from "../src/tools/format.ts";
+import { formatQueue, formatStorages, formatWorkerDetail, formatWorkers } from "../src/tools/format.ts";
 import { board, worker } from "./fixtures.ts";
 
 describe("worker telemetry", () => {
@@ -61,4 +61,24 @@ test("active queue entries render 'active' rather than a null position", () => {
   expect(text).toContain("  active train job=j-run running");
   expect(text).toContain("  1. train job=j-q queued");
   expect(text).not.toContain("null");
+});
+
+describe("storage paths", () => {
+  test("a storage at a non-canonical path is flagged on its own line", () => {
+    const w = worker({
+      storages: [
+        { storage_id: "s-1", name: "ibex_c2324", path: "/data/ibex-c2324", write_verified_at: null, path_ok: false, path_error: "storage ibex_c2324 at /data/ibex-c2324, expected /data/ibex_c2324" },
+        { storage_id: "s-2", name: "data", path: "/data/data", write_verified_at: null, path_ok: true, path_error: null },
+      ],
+    });
+    const lines = formatWorkerDetail(w, null).split("\n");
+    expect(lines).toContain("  storage ibex_c2324 at /data/ibex-c2324 (write not verified) — WRONG PATH: storage ibex_c2324 at /data/ibex-c2324, expected /data/ibex_c2324");
+    expect(lines).toContain("  storage data at /data/data (write not verified)");
+  });
+
+  test("storages list their container path", () => {
+    expect(formatStorages([{ id: "s-1", name: "data", description: "lab share", container_path: "/data/data", marker: ".wh-storage" }])).toBe(
+      "data id=s-1 at /data/data: lab share",
+    );
+  });
 });

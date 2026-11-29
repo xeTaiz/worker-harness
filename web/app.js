@@ -110,7 +110,11 @@ function workerArticle(card) {
     h("p", { class: "muted", text: `${card.gpus} · ${card.cpu} · RAM ${card.ram} · heartbeat ${card.heartbeat}` }),
     card.healthReasons.length ? h("ul", { class: "warning" }, card.healthReasons.map((reason) => h("li", { text: reason }))) : null,
     card.missingStorages.length ? h("p", { class: "warning", text: `Missing storages: ${card.missingStorages.join(", ")}` }) : null,
-    card.storages.length ? table(["Storage", "Path", "Write"], card.storages.map((storage) => [storage.name, storage.path, storage.writeVerified])) : null);
+    card.storages.length ? table(["Storage", "Path", "Write"], card.storages.map((storage) => [
+      storage.name,
+      storage.pathOk ? storage.path : h("div", {}, h("code", { text: storage.path }), badge(storage.pathProblem, "bad")),
+      storage.writeVerified,
+    ])) : null);
 }
 
 function mountWorkers({ api, view, isCurrent }) {
