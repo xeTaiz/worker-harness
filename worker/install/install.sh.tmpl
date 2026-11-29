@@ -20,9 +20,11 @@ for tool in curl python3 systemctl systemd-run; do
 done
 runtime=""
 for candidate in apptainer singularity; do
-  if command -v "$candidate" >/dev/null 2>&1; then runtime="$candidate"; break; fi
+  if command -v "$candidate" >/dev/null 2>&1; then runtime="$(command -v "$candidate")"; break; fi
 done
 [ -n "$runtime" ] || die "apptainer or singularity is required"
+# Absolute path: the systemd user unit runs with a minimal PATH (e.g. /opt/singularity-*/bin is missing).
+export WH_INSTALL_RUNTIME="$runtime"
 systemctl --user show-environment >/dev/null 2>&1 \
   || die "no systemd user instance for $(id -un) (try: loginctl enable-linger $(id -un), then log in again)"
 
@@ -114,6 +116,7 @@ if lease:
         "lease_token_file": str(run_dir / "lease.token"),
         "gpu_count": gpu_count,
         "walltime_seconds": int(spec["walltime_seconds"]),
+        "runtime": os.environ["WH_INSTALL_RUNTIME"],
     }
     if gpu_count:
         visible = env_cuda
@@ -139,6 +142,8 @@ else:
         "registration_url": bundle["orchestrator_registration_url"],
         "login_server": bundle["login_server"],
         "authkey_file": str(config / "authkey"),
+        # systemd user units get a minimal PATH; keep the runtime found here.
+        "runtime": os.environ["WH_INSTALL_RUNTIME"],
     }
     write(config / "worker.json", json.dumps(worker, indent=2) + "\n", 0o600)
     write(units / "wh-worker.service", bundle["files"]["wh-worker.service"], 0o644)
@@ -147,42 +152,115 @@ PY
 )" || die "cannot apply install bundle"
 eval "$plan"
 
-# Storage report: what the group requires and which markers this host shows.
-python3 - "$work/bundle.json" "$config_dir/storages.json" <<'PY'
+# Storage setup: every share the group requires appears in jobs at /data/<storage name>.
+# Ask for this host's mount path of each one (suggesting mounts whose .wh-storage
+# marker matches), verify the marker and write storages.json. Without a terminal,
+# found mounts are used and the rest is reported.
+python3 - "$work/bundle.json" "$config_dir/storages.json" "${WH_INSTALL_TTY:-/dev/tty}" <<'PY'
 import json
+import os
+import re
 import sys
 from pathlib import Path
 
 bundle = json.loads(Path(sys.argv[1]).read_text())
 storages_file = Path(sys.argv[2])
-required = bundle.get("required_storages") or []
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+
+
+def say(message):
+    print(f"[wh-install] {message}", file=sys.stderr)
+
+
+def marker_id(path):
+    try:
+        return (Path(path) / ".wh-storage").read_text().splitlines()[0].strip()
+    except (OSError, IndexError):
+        return None
+
+
+def open_tty():
+    try:
+        return open(sys.argv[3])
+    except OSError:
+        return None
+
+
 configured = []
 if storages_file.exists():
     try:
         configured = json.loads(storages_file.read_text())
     except ValueError as error:
-        print(f"[wh-install] WARNING: {storages_file} is invalid: {error}", file=sys.stderr)
-seen = {}
-for entry in configured if isinstance(configured, list) else []:
-    marker = Path(str(entry.get("host_path", ""))) / ".wh-storage"
-    try:
-        storage_id = marker.read_text().splitlines()[0].strip()
-    except (OSError, IndexError):
-        continue
-    seen[storage_id] = (entry.get("name"), str(marker.parent))
-print("[wh-install] Required storages:", file=sys.stderr)
-if not required:
-    print("[wh-install]   (none)", file=sys.stderr)
+        say(f"WARNING: ignoring invalid {storages_file}: {error}")
+if not isinstance(configured, list):
+    configured = []
+by_name = {e.get("name"): e for e in configured if isinstance(e, dict)}
+
+search_roots = [Path.home() / "mnt", Path("/mnt"), Path("/data"), Path("/media"), Path.home()]
+candidates = {}
+for root in search_roots:
+    for base in [root, *(sorted(root.iterdir()) if root.is_dir() and os.access(root, os.R_OK) else [])]:
+        sid = marker_id(base) if base.is_dir() else None
+        if sid and sid not in candidates:
+            candidates[sid] = str(base)
+for entry in by_name.values():
+    sid = marker_id(entry.get("host_path", ""))
+    if sid:
+        candidates.setdefault(sid, str(entry["host_path"]))
+
+required = bundle.get("required_storages") or []
+tty = open_tty() if required else None
+missing = []
 for storage in required:
-    found = seen.get(storage["id"])
-    where = f"found at {found[1]} (as /data/{found[0]})" if found else "NOT visible"
-    print(f"[wh-install]   {storage['name']} ({storage['id']}): {where}", file=sys.stderr)
-for storage_id, (name, path) in sorted(seen.items()):
-    if storage_id not in {storage["id"] for storage in required}:
-        print(f"[wh-install]   extra marker {storage_id} at {path} (as /data/{name})", file=sys.stderr)
-if any(storage["id"] not in seen for storage in required):
-    print(f"[wh-install] Add missing shares to {storages_file} as "
-          '[{"name": "<name>", "host_path": "/abs/path"}] and restart the worker.', file=sys.stderr)
+    name, sid = storage["name"], storage["id"]
+    if not NAME.fullmatch(name):
+        say(f"ERROR: storage name {name!r} cannot be a container path; rename it on the admin page")
+        missing.append(name)
+        continue
+    current = by_name.get(name, {}).get("host_path")
+    default = current if current and marker_id(current) == sid else candidates.get(sid)
+    chosen = None
+    if tty is None:
+        chosen = default
+    while tty is not None:
+        suffix = f" [{default}]" if default else " (empty to skip)"
+        print(f"[wh-install] Host path of {name!r} on this machine (jobs see /data/{name}){suffix}: ",
+              end="", file=sys.stderr, flush=True)
+        answer = tty.readline()
+        if not answer:
+            chosen = default
+            break
+        answer = os.path.expanduser(answer.strip()) or default
+        if not answer:
+            break
+        if not os.path.isabs(answer) or not os.path.isdir(answer):
+            say(f"  {answer} is not an existing absolute directory")
+            continue
+        found = marker_id(answer)
+        if found != sid:
+            say(f"  {answer}/.wh-storage holds {found or 'nothing'}, expected {sid}"
+                f" (write it with: echo {sid} > <share root>/.wh-storage)")
+            continue
+        chosen = answer
+        break
+    if chosen and marker_id(chosen) == sid:
+        by_name[name] = {"name": name, "host_path": chosen}
+        say(f"  {name}: {chosen} -> /data/{name}")
+    else:
+        by_name.pop(name, None)
+        missing.append(name)
+
+storages_file.parent.mkdir(parents=True, exist_ok=True)
+tmp = storages_file.with_suffix(".tmp")
+tmp.write_text(json.dumps(list(by_name.values()), indent=2) + "\n")
+os.chmod(tmp, 0o600)
+os.replace(tmp, storages_file)
+if not required:
+    say("this group requires no storages")
+if missing:
+    say(f"MISSING storages (worker will report degraded): {', '.join(missing)}. Add them to "
+        f"{storages_file} as {{\"name\": \"<storage name>\", \"host_path\": \"/abs/path\"}}"
+        " and restart the worker.")
 PY
 
 image_path="$share_dir/images/wh-worker.sif"

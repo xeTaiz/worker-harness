@@ -345,6 +345,13 @@ writes nothing when the policy is up to date. `wh-server sync-policy` runs
   logged.
 - Persistent install: systemd user unit `wh-worker.service`. Ephemeral local
   install: `systemd-run --user --unit wh-ephemeral-<lease> --property=RuntimeMaxSec=<walltime>`.
+- The installer records the absolute runtime path it found as `runtime` in
+  `worker.json` / lease settings (systemd user units have a minimal PATH).
+- The installer asks (via `/dev/tty`) for the host path of every storage the group
+  requires, suggests mounts whose `.wh-storage` matches, rejects paths without the
+  right marker and writes `~/.config/wh-worker/storages.json` with
+  `name` = storage name, so jobs see each share at `/data/<storage name>`.
+  Without a terminal it uses found mounts and reports the rest as missing.
 - Slurm: `worker/slurm/wh-allocation.sh` runs `start-wh.sh --lease` inside the
   allocation and handles signals/walltime.
 

@@ -82,6 +82,18 @@ def host_file(data, key, source):
         fail(f"{source}: {key} must be an existing absolute file path without ':' or ','")
     return path
 
+def runtime(data, source):
+    """`runtime`: an absolute path to apptainer/singularity (systemd units have a
+    minimal PATH) or one of those names to look up on PATH."""
+    value = text(data, "runtime", source)
+    if value in ("apptainer", "singularity"):
+        return value
+    if not os.path.isabs(value) or os.path.basename(value) not in ("apptainer", "singularity") \
+            or not os.access(value, os.X_OK):
+        fail(f"{source}: runtime must be apptainer, singularity or an absolute path to one: {value!r}")
+    return value
+
+
 
 def storages(value, source):
     if not isinstance(value, list):
@@ -133,7 +145,7 @@ if lease_settings:
     print(f"AUTHKEY_FILE\t{host_file(s, 'authkey_file', source)}")
     print(f"LEASE_TOKEN_FILE\t{host_file(s, 'lease_token_file', source)}")
     if s.get("runtime") is not None:
-        print(f"RUNTIME\t{text(s, 'runtime', source, 'apptainer|singularity')}")
+        print(f"RUNTIME\t{runtime(s, source)}")
     if "cuda_visible_devices" in s:
         visible = s["cuda_visible_devices"]
         if not isinstance(visible, str):
@@ -163,6 +175,8 @@ else:
     print(f"REGISTRATION_URL\t{text(c, 'registration_url', source, URL)}")
     print(f"LOGIN_SERVER\t{text(c, 'login_server', source, URL)}")
     print(f"AUTHKEY_FILE\t{host_file(c, 'authkey_file', source)}")
+    if c.get("runtime") is not None:
+        print(f"RUNTIME\t{runtime(c, source)}")
     print(f"NV\t{host_has_gpus}")
     if storages_file.exists():
         storages(load(storages_file, str(storages_file)), str(storages_file))

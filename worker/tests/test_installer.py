@@ -84,7 +84,7 @@ def host(tmp_path, fake_bin):
     write_executable(fake_bin / "nvidia-smi", "#!/bin/sh\nprintf 'GPU 0: A\\nGPU 1: B\\nGPU 2: C\\n'\n")
     env = hermetic_env(tmp_path, fake_bin)
     servers: list[FakeOrchestrator] = []
-    yield {"tmp": tmp_path, "env": env, "home": Path(env["HOME"]), "servers": servers}
+    yield {"tmp": tmp_path, "env": env, "home": Path(env["HOME"]), "servers": servers, "bin": fake_bin}
     for server in servers:
         server.server.shutdown()
         server.server.server_close()
@@ -95,6 +95,8 @@ def install(host, status: int, payload: dict, **env: str):
     host["servers"].append(server)
     script = host["tmp"] / "install.sh"
     script.write_text(render(server.url, "tok_ABC123"))
+    # No terminal unless a test supplies answers (the real /dev/tty would block).
+    env = {"WH_INSTALL_TTY": str(host["tmp"] / "no-tty"), **env}
     result = subprocess.run(["bash", str(script)], env={**host["env"], **env}, capture_output=True, text=True, timeout=60)
     return server, result
 
@@ -144,6 +146,7 @@ def test_persistent_install_redeems_writes_files_and_starts_unit(host):
         "registration_url": "http://100.64.0.1:12888",
         "login_server": "https://hs.example",
         "authkey_file": str(config / "authkey"),
+        "runtime": str(host["bin"] / "apptainer"),
     }
     unit = host["home"] / ".config" / "systemd" / "user" / "wh-worker.service"
     assert unit.read_text() == SERVICE.read_text()
@@ -159,8 +162,36 @@ def test_persistent_install_redeems_writes_files_and_starts_unit(host):
     assert systemctl[-1] == ["--user", "restart", "wh-worker.service"]
     assert calls(host, "systemd-run") == []
 
-    assert f"datasets ({STORAGE_ID}): found at {share}" in result.stderr
-    assert "archive" in result.stderr and "NOT visible" in result.stderr
+    assert f"datasets: {share} -> /data/datasets" in result.stderr
+    assert "MISSING storages" in result.stderr and "archive" in result.stderr
+    assert json.loads((config / "storages.json").read_text()) == [{"name": "datasets", "host_path": str(share)}]
+
+
+def test_installer_asks_for_storage_paths_and_verifies_markers(host):
+    share = host["tmp"] / "mnt-elsewhere" / "datasets-share"
+    share.mkdir(parents=True)
+    (share / ".wh-storage").write_text(STORAGE_ID + "\n")
+    wrong = host["tmp"] / "wrong"
+    wrong.mkdir()
+    answers = host["tmp"] / "answers"
+    # datasets: first a directory without the marker (re-asked), then the right one; archive: skipped.
+    answers.write_text(f"{wrong}\n{share}\n\n")
+    _, result = install(host, 200, bundle(), WH_INSTALL_TTY=str(answers))
+    assert result.returncode == 0, result.stderr
+    assert f"{wrong}/.wh-storage holds nothing, expected {STORAGE_ID}" in result.stderr
+    config = host["home"] / ".config" / "wh-worker"
+    assert json.loads((config / "storages.json").read_text()) == [{"name": "datasets", "host_path": str(share)}]
+    assert "MISSING storages (worker will report degraded): archive" in result.stderr
+
+
+def test_installer_suggests_found_mount_without_terminal(host):
+    share = host["home"] / "mnt" / "ds"
+    share.mkdir(parents=True)
+    (share / ".wh-storage").write_text(STORAGE_ID + "\n")
+    _, result = install(host, 200, bundle())
+    assert result.returncode == 0, result.stderr
+    config = host["home"] / ".config" / "wh-worker"
+    assert json.loads((config / "storages.json").read_text()) == [{"name": "datasets", "host_path": str(share)}]
 
 
 def test_ephemeral_install_launches_transient_unit_with_walltime(host):
@@ -180,6 +211,7 @@ def test_ephemeral_install_launches_transient_unit_with_walltime(host):
         "authkey_file": str(run_dir / "authkey"),
         "lease_token_file": str(run_dir / "lease.token"), "gpu_count": 2,
         "walltime_seconds": 7200, "cuda_visible_devices": "0,1",
+        "runtime": str(host["bin"] / "apptainer"),
     }
     assert (run_dir / "lease.token").read_text().strip() == "whl_secret"
     assert not (host["home"] / ".config" / "wh-worker" / "worker.json").exists()

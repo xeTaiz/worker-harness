@@ -424,3 +424,25 @@ def test_lease_mode_with_fakeroot(world):
     container_env = env_file(argv)
     assert container_env["SSH_USER"] == "root"
     assert container_env["WH_LEASE_ID"] == "L42"
+
+
+def test_runtime_path_from_worker_json_works_without_runtime_on_path(world):
+    # systemd user units run with a minimal PATH (KW60995: /opt/singularity-3.8.1/bin missing).
+    hidden = world["tmp"] / "opt" / "singularity" / "bin"
+    hidden.mkdir(parents=True)
+    (world["bin"] / "apptainer").rename(hidden / "apptainer")
+    config = json.loads((world["config"] / "worker.json").read_text())
+    config["runtime"] = str(hidden / "apptainer")
+    (world["config"] / "worker.json").write_text(json.dumps(config))
+    result = run_start(world)
+    assert "need apptainer or singularity" not in result.stderr
+    assert len(runtime_calls(world, "start")) == 1
+
+
+def test_runtime_must_name_apptainer_or_singularity(world):
+    config = json.loads((world["config"] / "worker.json").read_text())
+    config["runtime"] = "/bin/sh"
+    (world["config"] / "worker.json").write_text(json.dumps(config))
+    result = run_start(world)
+    assert result.returncode == 1
+    assert "runtime must be apptainer, singularity or an absolute path" in result.stderr
