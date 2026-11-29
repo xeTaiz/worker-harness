@@ -293,6 +293,57 @@ async def test_null_gpu_telemetry_is_accepted(
     assert view["gpus"][0]["busy"] is None
     assert view["gpus"][0]["allocated_job_id"] is None
 
+ENVIRONMENT = {
+    "local_volumes": [{"name": "nvme", "path": "/local/nvme", "total_gb": 1800.0, "free_gb": 1200.5}],
+    "cache_path": "/data/datawaha/.wh-cache/gpu1",
+    "home_mounts": ["Work", "Data"],
+    "overlay": {"kind": "image", "size_mb": 20480, "free_mb": 19000},
+}
+
+async def test_environment_fields_are_shown_and_optional(
+    deps: Deps, registration: httpx.AsyncClient, identities: Identities
+) -> None:
+    admin = await identities.admin()
+    deps.tailnet.identities[PEER] = node("tag:wh-worker-shared")
+    _, token = await identities.api_key(admin)
+    old = report()
+    assert (await registration.post("/register", json=old)).status_code == 200
+    view = (await identities.control.get(f"/api/v1/workers/{old['worker_id']}", headers=bearer(token))).json()
+    assert (view["local_volumes"], view["cache_path"], view["home_mounts"], view["overlay"]) == (None, None, None, None)
+
+    body = report(old["worker_id"], **{**ENVIRONMENT, "overlay": {"kind": "tmpfs", "size_mb": None, "free_mb": None}})
+    assert (await registration.post("/register", json=body)).status_code == 200
+    view = (await identities.control.get(f"/api/v1/workers/{body['worker_id']}", headers=bearer(token))).json()
+    assert view["local_volumes"] == ENVIRONMENT["local_volumes"]
+    assert view["cache_path"] == "/data/datawaha/.wh-cache/gpu1"
+    assert view["overlay"] == {"kind": "tmpfs", "size_mb": None, "free_mb": None}
+    assert view["home_mounts"] is None  # shared worker: never exposed
+
+    # A daemon that stops reporting (downgrade) clears the stale environment.
+    assert (await registration.post("/register", json=old)).status_code == 200
+    view = (await identities.control.get(f"/api/v1/workers/{old['worker_id']}", headers=bearer(token))).json()
+    assert view["local_volumes"] is None and view["overlay"] is None
+
+    bad = report(overlay={"kind": "squashfs"})
+    assert (await registration.post("/register", json=bad)).status_code == 422
+
+async def test_home_mounts_only_shown_to_personal_owner(
+    deps: Deps, registration: httpx.AsyncClient, identities: Identities
+) -> None:
+    admin = await identities.admin()
+    alice = await identities.user("alice")
+    deps.tailnet.identities[PEER] = node("tag:wh-personal-alice")
+    body = report(**ENVIRONMENT)
+    assert (await registration.post("/register", json=body)).status_code == 200
+    _, alice_token = await identities.api_key(alice)
+    _, admin_token = await identities.api_key(admin)
+    owner = (await identities.control.get(f"/api/v1/workers/{body['worker_id']}", headers=bearer(alice_token))).json()
+    assert owner["home_mounts"] == ["Work", "Data"]
+    assert owner["overlay"] == ENVIRONMENT["overlay"] and owner["cache_path"] == ENVIRONMENT["cache_path"]
+    other = (await identities.control.get(f"/api/v1/workers/{body['worker_id']}", headers=bearer(admin_token))).json()
+    assert other["home_mounts"] is None
+    assert other["local_volumes"] == ENVIRONMENT["local_volumes"]
+
 async def test_offline_sweep_after_120_seconds(
     deps: Deps, clock: FakeClock, registration: httpx.AsyncClient, identities: Identities
 ) -> None:

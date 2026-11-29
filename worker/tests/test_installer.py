@@ -147,6 +147,7 @@ def test_persistent_install_redeems_writes_files_and_starts_unit(host):
         "login_server": "https://hs.example",
         "authkey_file": str(config / "authkey"),
         "runtime": str(host["bin"] / "apptainer"),
+        "overlay_size_mb": 20480, "home_mounts": [],
     }
     unit = host["home"] / ".config" / "systemd" / "user" / "wh-worker.service"
     assert unit.read_text() == SERVICE.read_text()
@@ -289,3 +290,53 @@ def test_image_without_startscript_is_not_installed(host):
     assert not (share_dir / "images" / "wh-worker.sif").exists()
     assert not (share_dir / "images" / "wh-worker.sif.tmp").exists()
     assert ["--user", "restart", "wh-worker.service"] not in calls(host, "systemctl")
+
+
+def test_persistent_install_asks_for_local_disks_cache_and_home_folders(host):
+    share = host["tmp"] / "datasets"
+    share.mkdir()
+    (share / ".wh-storage").write_text(STORAGE_ID + "\n")
+    disk = host["tmp"] / "nvme"
+    disk.mkdir()
+    for folder in ("Work", "Documents", ".ssh"):
+        (host["home"] / folder).mkdir()
+    answers = host["tmp"] / "answers"
+    # storage path; local disk name, path, done; cache mount point, default subdir; home folders.
+    answers.write_text(f"{share}\nscratch\n{disk}\n\n/data/datasets\n\nWork\n")
+    payload = bundle(worker_kind="personal", required_storages=bundle()["required_storages"][:1])
+    _, result = install(host, 200, payload, WH_INSTALL_TTY=str(answers))
+    assert result.returncode == 0, result.stderr
+    config = host["home"] / ".config" / "wh-worker"
+    assert json.loads((config / "storages.json").read_text()) == [
+        {"name": "datasets", "host_path": str(share)},
+        {"name": "scratch", "host_path": str(disk), "local": True},
+        {"cache": "/data/datasets/.wh-cache/wh-shared-0a1b2c3d"},
+    ]
+    assert json.loads((config / "worker.json").read_text())["home_mounts"] == ["Work"]
+    # Hidden folders are never offered.
+    assert "Documents" in result.stderr and ".ssh" not in result.stderr
+
+
+def test_without_terminal_home_mounts_default_to_none_and_local_config_is_kept(host):
+    disk = host["tmp"] / "nvme"
+    disk.mkdir()
+    (host["home"] / "Work").mkdir()
+    config = host["home"] / ".config" / "wh-worker"
+    config.mkdir(parents=True)
+    kept = [{"name": "scratch", "host_path": str(disk), "local": True}, {"cache": "/local/scratch/cache"}]
+    (config / "storages.json").write_text(json.dumps(kept))
+    _, result = install(host, 200, bundle(worker_kind="personal", required_storages=[]))
+    assert result.returncode == 0, result.stderr
+    assert json.loads((config / "storages.json").read_text()) == kept
+    assert json.loads((config / "worker.json").read_text())["home_mounts"] == []
+
+
+def test_shared_install_does_not_offer_home_folders(host):
+    (host["home"] / "Work").mkdir()
+    answers = host["tmp"] / "answers"
+    answers.write_text("\n\n\n")
+    _, result = install(host, 200, bundle(required_storages=[]), WH_INSTALL_TTY=str(answers))
+    assert result.returncode == 0, result.stderr
+    assert "home folders" not in result.stderr
+    worker = json.loads((host["home"] / ".config" / "wh-worker" / "worker.json").read_text())
+    assert worker["home_mounts"] == []

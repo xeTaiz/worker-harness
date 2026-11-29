@@ -167,10 +167,26 @@ Registration (port 12888):
 2. Tag `tag:wh-worker-<group>` determines the group; `tag:wh-personal-<user>`
    determines a personal worker; `tag:wh-ephemeral` requires a valid lease token.
 3. Self-reported fields are telemetry only (GPUs, CPU load, RAM, disk, storage
-   markers, machine-id hash).
+   markers, machine-id hash, local disks, `~/.cache` target, home mounts,
+   root overlay).
 
 The extension compares the local `/etc/machine-id` hash with personal workers
 and labels the match `this machine`, so agents know they may also act directly.
+
+Isolation: every worker container is started `--contain` with its own
+persistent home (`~/.local/share/wh-worker/state/<instance>/home`) and its own
+`/tmp`; the installing user's home (in particular `~/.ssh` and `~/.config`), the
+host `/tmp` and site-wide bind paths are not visible. Persistent workers keep a
+writable root overlay in the same state directory (an overlay directory on
+rootless Apptainer, an ext3 image on SUID installations, otherwise
+`--writable-tmpfs` with a log line), so installs survive restarts; on SUID hosts
+without fakeroot jobs are not root inside, so `apt` still cannot install system
+packages. Personal workers may mount chosen non-hidden host home folders at the
+same place in the worker home (`~/Work/...` keeps working); the installer offers
+a checklist. This protects the installer's host files; it is not isolation
+between the users of one worker: a persistent worker's home and overlay are
+shared by every job on it, so a shared worker is a trusted-group environment.
+On shared machines install workers under a dedicated host account.
 
 ## 8. Storages
 
@@ -190,6 +206,11 @@ and labels the match `this machine`, so agents know they may also act directly.
   observation never implies write visibility.
 - Slurm mapping verification reads the same marker on the login node and runs
   the write probe from the user's personal worker.
+- Besides shares, `storages.json` may list local disks (`"local": true`,
+  mounted at `/local/<name>`, no marker, never shared or verified) and one
+  `~/.cache` target inside a share or local disk (default
+  `.wh-cache/<worker hostname>`, avoiding cross-machine lock contention on
+  SMB/rclone shares; a shared path is allowed).
 
 ## 9. Jobs
 

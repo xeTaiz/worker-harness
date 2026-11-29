@@ -8,6 +8,8 @@
 #   FAKE_SUID_INSTALL=0|1  `buildcfg` reports this SUID build (unset: buildcfg fails)
 #   FAKE_LIBEXEC           LIBEXECDIR reported by `buildcfg`
 #   FAKE_CONF              APPTAINER_CONF_FILE reported by `buildcfg`
+#   FAKE_PACKAGE           PACKAGE_NAME reported by `buildcfg` (default apptainer)
+#   FAKE_NO_SPARSE=1       `overlay create --help` lacks --sparse (Singularity 3.8)
 set -euo pipefail
 python3 -c 'import json, os, sys; open(os.environ["FAKE_LOG"], "a").write(json.dumps([os.path.basename(sys.argv[1])] + sys.argv[2:]) + "\n")' "$0" "$@"
 if [ "${1:-}" = inspect ]; then
@@ -16,8 +18,23 @@ if [ "${1:-}" = inspect ]; then
 fi
 if [ "${1:-}" = buildcfg ]; then
   [ -n "${FAKE_SUID_INSTALL:-}" ] || exit 1
-  printf 'PACKAGE_NAME=apptainer\nLIBEXECDIR=%s\nAPPTAINER_CONF_FILE=%s\nAPPTAINER_SUID_INSTALL=%s\n' \
-    "${FAKE_LIBEXEC:-/nonexistent}" "${FAKE_CONF:-/nonexistent/apptainer.conf}" "$FAKE_SUID_INSTALL"
+  printf 'PACKAGE_NAME=%s\nLIBEXECDIR=%s\nAPPTAINER_CONF_FILE=%s\nAPPTAINER_SUID_INSTALL=%s\n' \
+    "${FAKE_PACKAGE:-apptainer}" "${FAKE_LIBEXEC:-/nonexistent}" "${FAKE_CONF:-/nonexistent/apptainer.conf}" "$FAKE_SUID_INSTALL"
+  exit 0
+fi
+if [ "${1:-}" = overlay ] && [ "${2:-}" = create ]; then
+  if [ "${3:-}" = --help ]; then
+    echo '  -s, --size int             size of the EXT3 writable overlay in MiB'
+    [ "${FAKE_NO_SPARSE:-0}" = 1 ] || echo '  -S, --sparse               create a sparse overlay'
+    exit 0
+  fi
+  size=64
+  prev=""
+  for arg in "${@:3}"; do
+    [ "$prev" = --size ] && size="$arg"
+    prev="$arg"
+  done
+  truncate -s "${size}M" "${!#}"
   exit 0
 fi
 state="${FAKE_STATE:?}"

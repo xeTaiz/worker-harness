@@ -144,6 +144,8 @@ else:
         "authkey_file": str(config / "authkey"),
         # systemd user units get a minimal PATH; keep the runtime found here.
         "runtime": os.environ["WH_INSTALL_RUNTIME"],
+        # Size of the persistent ext3 root overlay on SUID hosts (start-wh.sh).
+        "overlay_size_mb": 20480,
     }
     write(config / "worker.json", json.dumps(worker, indent=2) + "\n", 0o600)
     write(units / "wh-worker.service", bundle["files"]["wh-worker.service"], 0o644)
@@ -155,8 +157,12 @@ eval "$plan"
 # Storage setup: every share the group requires appears in jobs at /data/<storage name>.
 # Ask for this host's mount path of each one (suggesting mounts whose .wh-storage
 # marker matches), verify the marker and write storages.json. Without a terminal,
-# found mounts are used and the rest is reported.
-python3 - "$work/bundle.json" "$config_dir/storages.json" "${WH_INSTALL_TTY:-/dev/tty}" <<'PY'
+# found mounts are used and the rest is reported. Persistent workers then get
+# optional local disks (/local/<name>), an optional ~/.cache on a share and, for
+# personal workers, a checklist of home folders to mount; without a terminal the
+# existing local disks and cache are kept and no home folder is mounted.
+python3 - "$work/bundle.json" "$config_dir/storages.json" "${WH_INSTALL_TTY:-/dev/tty}" \
+  "$MODE" "$config_dir/worker.json" "$WORKER_HOSTNAME" <<'PY'
 import json
 import os
 import re
@@ -165,6 +171,7 @@ from pathlib import Path
 
 bundle = json.loads(Path(sys.argv[1]).read_text())
 storages_file = Path(sys.argv[2])
+mode, worker_file, worker_hostname = sys.argv[4:7]
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 
 
@@ -194,7 +201,10 @@ if storages_file.exists():
         say(f"WARNING: ignoring invalid {storages_file}: {error}")
 if not isinstance(configured, list):
     configured = []
-by_name = {e.get("name"): e for e in configured if isinstance(e, dict)}
+entries = [e for e in configured if isinstance(e, dict)]
+by_name = {e.get("name"): e for e in entries if "cache" not in e and not e.get("local")}
+local_disks = {e.get("name"): e for e in entries if e.get("local") is True}
+cache = next((e["cache"] for e in entries if isinstance(e.get("cache"), str)), None)
 
 search_roots = [Path.home() / "mnt", Path("/mnt"), Path("/data"), Path("/media"), Path.home()]
 candidates = {}
@@ -209,7 +219,7 @@ for entry in by_name.values():
         candidates.setdefault(sid, str(entry["host_path"]))
 
 required = bundle.get("required_storages") or []
-tty = open_tty() if required else None
+tty = open_tty() if required or mode == "persistent" else None
 missing = []
 for storage in required:
     name, sid = storage["name"], storage["id"]
@@ -250,9 +260,99 @@ for storage in required:
         by_name.pop(name, None)
         missing.append(name)
 
+def ask(prompt):
+    """One answer line from the terminal; None without a terminal or at EOF."""
+    if tty is None:
+        return None
+    print(f"[wh-install] {prompt}", end="", file=sys.stderr, flush=True)
+    answer = tty.readline()
+    return answer.strip() if answer else None
+
+
+home_mounts = []
+if mode == "persistent":
+    # Local disks: fast scratch space on this host only, not a shared storage.
+    if tty is not None:
+        say("local disks (jobs see /local/<name>; not shared, no marker): "
+            + (", ".join(f"{n} = {e['host_path']}" for n, e in local_disks.items()) or "none"))
+    while True:
+        name = ask("Add a local disk: name (empty to finish): ")
+        if not name:
+            break
+        if not NAME.fullmatch(name):
+            say(f"  invalid name {name!r} (letters, digits, '.', '_', '-')")
+            continue
+        path = os.path.expanduser(ask(f"Host path of local disk {name!r}: ") or "")
+        if not os.path.isabs(path) or not os.path.isdir(path):
+            say(f"  {path or '(empty)'} is not an existing absolute directory")
+            continue
+        local_disks[name] = {"name": name, "host_path": path, "local": True}
+        say(f"  {name}: {path} -> /local/{name}")
+
+    # ~/.cache on a share or local disk. A per-worker subdirectory avoids lock
+    # contention between machines on SMB/rclone shares.
+    targets = [f"/data/{n}" for n in by_name if isinstance(n, str)] + [f"/local/{n}" for n in local_disks]
+    if cache is not None and not any(cache.startswith(t + "/") for t in targets):
+        say(f"WARNING: dropping cache {cache}: not inside a configured storage or local disk")
+        cache = None
+    if targets and tty is not None:
+        while True:
+            answer = ask(f"Put ~/.cache on {', '.join(targets)}? mount point "
+                         f"[{cache or 'no, keep it in the worker home'}]: ")
+            if not answer:
+                break
+            if answer in ("no", "none"):
+                cache = None
+                break
+            root = answer.rstrip("/")
+            if root not in targets:
+                say(f"  {answer} is not one of {', '.join(targets)}")
+                continue
+            subdir = ask(f"Directory inside {root} [.wh-cache/{worker_hostname}] "
+                         "(a path shared by several workers is allowed): ") or f".wh-cache/{worker_hostname}"
+            subdir = subdir.strip("/")
+            if not subdir or os.path.normpath(subdir) != subdir or subdir.startswith(".."):
+                say(f"  invalid directory {subdir!r}")
+                continue
+            cache = f"{root}/{subdir}"
+            break
+    if cache:
+        say(f"~/.cache -> {cache}")
+
+    # Personal workers: chosen folders of the host home, mounted at the same
+    # place in the worker home (~/Work/... keeps working). Hidden folders
+    # (~/.ssh, ~/.config, ...) are never offered.
+    if bundle.get("worker_kind") == "personal" and tty is not None:
+        home = Path.home()
+        folders = sorted(p.name for p in home.iterdir()
+                         if p.is_dir() and not p.name.startswith(".") and NAME.fullmatch(p.name))
+        if folders:
+            say("the worker has its own home; host home folders it may see as ~/<name>:")
+            for number, folder in enumerate(folders, 1):
+                say(f"  {number:>3}) {folder}")
+            while True:
+                answer = ask("Folders to mount (numbers or names, space-separated; empty: none): ") or ""
+                chosen, bad = [], []
+                for item in answer.replace(",", " ").split():
+                    folder = folders[int(item) - 1] if item.isdigit() and 0 < int(item) <= len(folders) else item
+                    (chosen if folder in folders else bad).append(folder)
+                if bad:
+                    say(f"  unknown: {', '.join(bad)}")
+                    continue
+                home_mounts = list(dict.fromkeys(chosen))
+                break
+            say(f"home folders: {', '.join(home_mounts) or 'none'}")
+    worker = json.loads(Path(worker_file).read_text())
+    worker["home_mounts"] = home_mounts
+    tmp = Path(worker_file).with_suffix(".tmp")
+    tmp.write_text(json.dumps(worker, indent=2) + "\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, worker_file)
+
+result = list(by_name.values()) + list(local_disks.values()) + ([{"cache": cache}] if cache else [])
 storages_file.parent.mkdir(parents=True, exist_ok=True)
 tmp = storages_file.with_suffix(".tmp")
-tmp.write_text(json.dumps(list(by_name.values()), indent=2) + "\n")
+tmp.write_text(json.dumps(result, indent=2) + "\n")
 os.chmod(tmp, 0o600)
 os.replace(tmp, storages_file)
 if not required:

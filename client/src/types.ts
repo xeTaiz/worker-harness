@@ -53,6 +53,23 @@ export interface WorkerStorage {
   path_error: string | null;
 }
 
+/** A host disk mounted at `/local/<name>` in the worker container; not shared. */
+export interface LocalVolume {
+  name: string;
+  path: string;
+  total_gb: number | null;
+  free_gb: number | null;
+}
+
+export type OverlayKind = "dir" | "image" | "tmpfs" | "none";
+
+/** The container's root filesystem overlay: `dir`/`image` persist across restarts, `tmpfs` does not. */
+export interface WorkerOverlay {
+  kind: OverlayKind;
+  size_mb: number | null;
+  free_mb: number | null;
+}
+
 export interface WorkerView {
   id: string;
   /** Display name. */
@@ -72,6 +89,13 @@ export interface WorkerView {
   storages: WorkerStorage[];
   missing_storages: StorageView[];
   lease: LeaseView | null;
+  /** Container environment; null (or absent from older servers) when the daemon does not report it. */
+  local_volumes?: LocalVolume[] | null;
+  /** Target of the worker home's `~/.cache` symlink inside `/data` or `/local`. */
+  cache_path?: string | null;
+  /** `$HOME` folders mounted into a personal worker's home; only to the owner. */
+  home_mounts?: string[] | null;
+  overlay?: WorkerOverlay | null;
   last_heartbeat: number | null;
 }
 

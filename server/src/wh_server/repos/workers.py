@@ -10,7 +10,9 @@ from ..database import Conn, Row, Transaction
 
 ACTIVE_JOB_STATES = ("starting", "running", "stopping")
 
-JSON_COLUMNS = ("tailnet_addresses", "tailnet_tags", "health_reasons", "gpus", "cpu", "ram", "disk")
+JSON_COLUMNS = (
+    "tailnet_addresses", "tailnet_tags", "health_reasons", "gpus", "cpu", "ram", "disk", "environment",
+)
 
 def _decode(row: Row) -> Row:
     for column in JSON_COLUMNS:

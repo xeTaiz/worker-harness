@@ -133,6 +133,36 @@ describe("workerCard", () => {
     expect(card.ram).toBe("no data yet");
     expect(JSON.stringify(card)).not.toContain("null");
   });
+
+  test("container environment: local disks, cache, overlay, home folders", () => {
+    const card = workerCard({
+      ...worker,
+      local_volumes: [
+        { name: "nvme", path: "/local/nvme", total_gb: 1800, free_gb: 1200.4 },
+        { name: "scratch", path: "/local/scratch", total_gb: null, free_gb: null },
+      ],
+      cache_path: "/data/datawaha/.wh-cache/gpu1",
+      overlay: { kind: "dir", size_mb: 20480, free_mb: 19456 },
+      home_mounts: ["Work"],
+    }, now);
+    expect(card.localVolumes).toEqual([
+      { name: "nvme", path: "/local/nvme", free: "1200/1800 GB free" },
+      { name: "scratch", path: "/local/scratch", free: "no data yet" },
+    ]);
+    expect(card.cachePath).toBe("/data/datawaha/.wh-cache/gpu1");
+    expect(card.overlay).toBe("persistent overlay directory (19.0 GB free of 20.0 GB)");
+    expect(card.overlayTemporary).toBe(false);
+    expect(card.homeMounts).toEqual(["~/Work"]);
+    const tmpfs = workerCard({ ...worker, overlay: { kind: "tmpfs", size_mb: null, free_mb: null } }, now);
+    expect(tmpfs.overlay).toBe("temporary overlay (system changes lost on restart)");
+    expect(tmpfs.overlayTemporary).toBe(true);
+  });
+
+  test("older daemons without environment fields render nothing", () => {
+    const card = workerCard(worker, now);
+    expect([card.localVolumes, card.cachePath, card.overlay, card.homeMounts]).toEqual([[], "", "", []]);
+    expect(JSON.stringify(card)).not.toContain("undefined");
+  });
 });
 
 describe("jobs", () => {

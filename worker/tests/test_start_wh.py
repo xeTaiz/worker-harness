@@ -114,6 +114,150 @@ def test_persistent_instance_uses_pid_namespace_and_core_binds(world):
     assert [container_env[key] for key in ("SSH_USER", "USER", "LOGNAME")] == [user] * 3
 
 
+def test_persistent_worker_is_contained_in_its_own_home(world):
+    run_start(world)
+    (argv,) = runtime_calls(world, "start")
+    wh_dir = Path(world["env"]["HOME"]) / f".local/share/wh-worker/state/{HOST}"
+    user = pwd.getpwuid(os.getuid()).pw_name
+    assert "--contain" in argv
+    assert "--no-mount=cwd,hostfs,bind-paths" in argv
+    assert argv[argv.index("--home") + 1] == f"{wh_dir / 'home'}:/home/{user}"
+    assert argv[argv.index("--workdir") + 1] == str(wh_dir / "work")
+    assert (wh_dir / "home").is_dir() and (wh_dir / "work").is_dir()
+    host_home = world["env"]["HOME"]
+    # Only the authkey file itself (read-only) comes from ~/.config/wh-worker.
+    sources = [b.split(":")[0] for b in bind_args(argv) if not b.endswith(":/etc/wh/authkey:ro")]
+    assert not any(s == host_home or s.startswith((f"{host_home}/.ssh", f"{host_home}/.config")) for s in sources)
+    container_env = env_file(argv)
+    assert (container_env["WH_LOCAL_VOLUMES"], container_env["WH_HOME_MOUNTS"], container_env["WH_CACHE_TARGET"]) \
+        == ("", "", "")
+
+
+def test_unsupported_host_falls_back_to_writable_tmpfs(world):
+    # buildcfg fails: privilege unknown, no persistent overlay possible.
+    result = run_start(world)
+    (argv,) = runtime_calls(world, "start")
+    assert "--writable-tmpfs" in argv and "--overlay" not in argv
+    assert "overlay: tmpfs" in result.stderr and "lost on restart" in result.stderr
+    assert env_file(argv)["WH_OVERLAY_KIND"] == "tmpfs"
+
+
+def test_rootless_fakeroot_host_gets_overlay_directory(world):
+    run_start(world, **fakeroot_host(world))
+    (argv,) = runtime_calls(world, "start")
+    wh_dir = Path(world["env"]["HOME"]) / f".local/share/wh-worker/state/{HOST}"
+    assert "--fakeroot" in argv
+    assert argv[argv.index("--overlay") + 1] == str(wh_dir / "overlay")
+    assert (wh_dir / "overlay").is_dir()
+    assert "--writable-tmpfs" not in argv
+    assert argv[argv.index("--home") + 1] == f"{wh_dir / 'home'}:/root"
+    assert env_file(argv)["WH_OVERLAY_KIND"] == "dir"
+
+
+def test_rootless_singularity_cannot_use_overlay_directory(world):
+    run_start(world, FAKE_PACKAGE="singularity-ce", **fakeroot_host(world))
+    (argv,) = runtime_calls(world, "start")
+    assert "--writable-tmpfs" in argv and "--overlay" not in argv
+
+
+def test_suid_host_creates_overlay_image_once_and_reuses_it(world):
+    host = fakeroot_host(world, suid="1", setuid_starter=True)
+    data = json.loads((world["config"] / "worker.json").read_text())
+    (world["config"] / "worker.json").write_text(json.dumps({**data, "overlay_size_mb": 128}))
+    run_start(world, FAKE_NO_SPARSE="1", **host)
+    run_start(world, FAKE_NO_SPARSE="1", **host)
+    image = Path(world["env"]["HOME"]) / f".local/share/wh-worker/state/{HOST}/overlay.img"
+    calls = read_calls(world["tmp"] / "calls.jsonl")
+    creates = [c for c in calls if c[1:3] == ["overlay", "create"] and "--help" not in c]
+    assert creates == [["apptainer", "overlay", "create", "--size", "128", f"{image}.tmp"]]
+    assert image.stat().st_size == 128 * 1024 * 1024
+    starts = runtime_calls(world, "start")
+    assert len(starts) == 2
+    for argv in starts:
+        assert "--fakeroot" not in argv
+        assert argv[argv.index("--overlay") + 1] == str(image)
+        assert (env_file(argv)["WH_OVERLAY_KIND"], env_file(argv)["WH_OVERLAY_SIZE_MB"]) == ("image", "128")
+
+
+def test_overlay_image_is_sparse_when_supported(world):
+    run_start(world, **fakeroot_host(world, suid="1", setuid_starter=True))
+    creates = [c for c in read_calls(world["tmp"] / "calls.jsonl")
+               if c[1:3] == ["overlay", "create"] and "--help" not in c]
+    assert creates[0][3:6] == ["--size", "20480", "--sparse"]
+
+
+def test_worker_json_can_force_tmpfs_overlay(world):
+    data = json.loads((world["config"] / "worker.json").read_text())
+    (world["config"] / "worker.json").write_text(json.dumps({**data, "overlay": "tmpfs"}))
+    run_start(world, **fakeroot_host(world, suid="1", setuid_starter=True))
+    (argv,) = runtime_calls(world, "start")
+    assert "--writable-tmpfs" in argv and "--overlay" not in argv
+
+
+def test_lease_has_no_overlay(world):
+    run_start(world, "--lease", str(make_lease(world)), **fakeroot_host(world))
+    (argv,) = runtime_calls(world, "start")
+    assert "--overlay" not in argv and "--writable-tmpfs" not in argv
+    assert env_file(argv)["WH_OVERLAY_KIND"] == "none"
+
+
+def test_local_disks_and_cache_target(world):
+    share = world["tmp"] / "shares" / "datasets"
+    scratch = world["tmp"] / "disks" / "nvme"
+    share.mkdir(parents=True)
+    scratch.mkdir(parents=True)
+    (world["config"] / "storages.json").write_text(json.dumps([
+        {"name": "datasets", "host_path": str(share)},
+        {"name": "scratch", "host_path": str(scratch), "local": True},
+        {"cache": "/data/datasets/.wh-cache/box"},
+    ]))
+    run_start(world)
+    (argv,) = runtime_calls(world, "start")
+    assert bind_args(argv)[-2:] == [f"{share}:/data/datasets", f"{scratch}:/local/scratch"]
+    container_env = env_file(argv)
+    assert container_env["WH_LOCAL_VOLUMES"] == "scratch"
+    assert container_env["WH_CACHE_TARGET"] == "/data/datasets/.wh-cache/box"
+
+
+@pytest.mark.parametrize("cache", ["/data/other/c", "/home/x/.cache", "/data/datasets/../x", "/data", "relative"])
+def test_cache_outside_configured_mounts_is_rejected(world, cache):
+    share = world["tmp"] / "shares" / "datasets"
+    share.mkdir(parents=True)
+    (world["config"] / "storages.json").write_text(json.dumps([
+        {"name": "datasets", "host_path": str(share)}, {"cache": cache},
+    ]))
+    result = run_start(world)
+    assert result.returncode != 0 and "cache" in result.stderr
+    assert runtime_calls(world, "start") == []
+
+
+def test_home_mounts_bind_chosen_folders_into_worker_home(world):
+    home = Path(world["env"]["HOME"])
+    (home / "Work").mkdir()
+    (home / "Documents").mkdir()
+    data = json.loads((world["config"] / "worker.json").read_text())
+    (world["config"] / "worker.json").write_text(json.dumps({**data, "home_mounts": ["Work"]}))
+    run_start(world)
+    (argv,) = runtime_calls(world, "start")
+    user = pwd.getpwuid(os.getuid()).pw_name
+    assert bind_args(argv)[-1] == f"{home / 'Work'}:/home/{user}/Work"
+    assert not any("Documents" in bind for bind in bind_args(argv))
+    assert env_file(argv)["WH_HOME_MOUNTS"] == "Work"
+
+
+@pytest.mark.parametrize("name", [".ssh", ".config", "../etc", "missing", "secrets"])
+def test_home_mounts_never_expose_ssh_or_config(world, name):
+    home = Path(world["env"]["HOME"])
+    (home / ".ssh").mkdir()
+    (home / ".config" / "x").mkdir(parents=True, exist_ok=True)
+    (home / "secrets").symlink_to(home / ".ssh")
+    data = json.loads((world["config"] / "worker.json").read_text())
+    (world["config"] / "worker.json").write_text(json.dumps({**data, "home_mounts": [name]}))
+    result = run_start(world)
+    assert result.returncode != 0 and "home_mounts" in result.stderr
+    assert runtime_calls(world, "start") == []
+
+
 def test_exit_zero_only_when_orchestrator_requested_stop(world):
     result = run_start(world, FAKE_STOP_REQUESTED="1")
     assert result.returncode == 0, result.stderr

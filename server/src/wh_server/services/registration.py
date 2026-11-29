@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -59,6 +59,19 @@ class ReportStorage(_Report):
     storage_id: str = Field(min_length=1, max_length=100)
     path: str = Field(min_length=1, max_length=4096)
 
+class ReportLocalVolume(_Report):
+    name: str = Field(min_length=1, max_length=100)
+    path: str = Field(min_length=1, max_length=4096)
+    total_gb: float | None = None
+    free_gb: float | None = None
+
+class ReportOverlay(_Report):
+    kind: Literal["dir", "image", "tmpfs", "none"]
+    size_mb: int | None = Field(default=None, ge=0)
+    free_mb: int | None = Field(default=None, ge=0)
+
+ENVIRONMENT_FIELDS = ("local_volumes", "cache_path", "home_mounts", "overlay")
+
 class WorkerReport(_Report):
     worker_id: str = Field(min_length=1, max_length=100)
     name: str = Field(min_length=1, max_length=100)
@@ -75,6 +88,11 @@ class WorkerReport(_Report):
     lease_id: str | None = None
     # The daemon refuses to start (e.g. lease GPUs do not match): never ready, lease fails.
     startup_error: str | None = Field(default=None, max_length=2000)
+    # Container environment (ENVIRONMENT_FIELDS); None when an older daemon does not report it.
+    local_volumes: list[ReportLocalVolume] | None = Field(default=None, max_length=256)
+    cache_path: str | None = Field(default=None, max_length=4096)
+    home_mounts: list[str] | None = Field(default=None, max_length=256)
+    overlay: ReportOverlay | None = None
 
 class RegisterResponse(BaseModel):
     worker_id: str
@@ -241,6 +259,10 @@ async def _register(
             "cpu": report.cpu.model_dump(),
             "ram": report.ram.model_dump(),
             "disk": report.disk.model_dump(),
+            "environment": {
+                key: value for key, value in report.model_dump(include=set(ENVIRONMENT_FIELDS)).items()
+                if value is not None
+            },
         }
         if placement.kind != "ephemeral":
             fields["name"] = report.name

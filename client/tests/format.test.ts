@@ -82,3 +82,30 @@ describe("storage paths", () => {
     );
   });
 });
+
+describe("container environment", () => {
+  test("local disks, cache, overlay and home folders render in the detail", () => {
+    const w = worker({
+      local_volumes: [
+        { name: "nvme", path: "/local/nvme", total_gb: 1800, free_gb: 1200.4 },
+        { name: "scratch", path: "/local/scratch", total_gb: null, free_gb: null },
+      ],
+      cache_path: "/data/datawaha/.wh-cache/gpu1",
+      overlay: { kind: "image", size_mb: 20480, free_mb: 19456 },
+      home_mounts: ["Work", "Data"],
+    });
+    const lines = formatWorkerDetail(w, null).split("\n");
+    expect(lines).toContain("  local disk nvme at /local/nvme (1200/1800 GB free)");
+    expect(lines).toContain("  local disk scratch at /local/scratch (free space no data yet)");
+    expect(lines).toContain("  ~/.cache -> /data/datawaha/.wh-cache/gpu1");
+    expect(lines).toContain("  rootfs: persistent overlay image (19.0 GB free of 20.0 GB)");
+    expect(lines).toContain("  home folders: ~/Work, ~/Data");
+  });
+
+  test("tmpfs overlay is flagged as temporary; absent fields render nothing", () => {
+    const tmpfs = formatWorkerDetail(worker({ overlay: { kind: "tmpfs", size_mb: null, free_mb: null } }), null);
+    expect(tmpfs).toContain("  rootfs: temporary overlay (system changes lost on restart)");
+    const old = formatWorkerDetail(worker({}), null);
+    for (const absent of ["local disk", "~/.cache", "rootfs", "home folders", "null", "undefined"]) expect(old).not.toContain(absent);
+  });
+});

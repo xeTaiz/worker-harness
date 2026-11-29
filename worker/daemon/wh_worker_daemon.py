@@ -292,6 +292,59 @@ def disk_usage(path: Path) -> dict[str, float]:
     return {"total_gb": round(usage.total / 1024 ** 3, 1), "used_gb": round(usage.used / 1024 ** 3, 1)}
 
 
+def statvfs_gb(path: str, statvfs: Callable[[str], os.statvfs_result] = os.statvfs) -> tuple[float, float]:
+    """(total_gb, free_gb) of the filesystem holding `path`; free = available to this user."""
+    st = statvfs(path)
+    return round(st.f_blocks * st.f_frsize / 1024 ** 3, 1), round(st.f_bavail * st.f_frsize / 1024 ** 3, 1)
+
+
+def split_names(value: str | None) -> list[str]:
+    return [item for item in (value or "").split(",") if item]
+
+
+def local_volumes(names: Sequence[str], statvfs: Callable[[str], os.statvfs_result] = os.statvfs,
+                  local_dir: str = "/local") -> list[dict[str, Any]]:
+    """Local disks the launcher mounted at /local/<name>; unreadable ones are skipped."""
+    volumes = []
+    for name in names:
+        path = f"{local_dir}/{name}"
+        try:
+            total_gb, free_gb = statvfs_gb(path, statvfs)
+        except OSError as error:
+            log.warning("local volume %s: %s", path, error)
+            continue
+        volumes.append({"name": name, "path": path, "total_gb": total_gb, "free_gb": free_gb})
+    return volumes
+
+
+def cache_path(home: Path) -> str | None:
+    """Target of $HOME/.cache when it is a symlink into /data or /local."""
+    try:
+        target = os.readlink(home / ".cache")
+    except OSError:
+        return None
+    target = os.path.normpath(os.path.join(str(home), target))
+    return target if target.startswith(("/data/", "/local/")) else None
+
+
+OVERLAY_KINDS = ("dir", "image", "tmpfs", "none")
+
+
+def overlay_status(kind: str | None, size_mb: str | None,
+                   statvfs: Callable[[str], os.statvfs_result] = os.statvfs) -> dict[str, Any]:
+    """The writable root filesystem: overlayfs reports its upper layer's
+    filesystem for `/` (the overlay directory's disk, the ext3 image or the tmpfs)."""
+    kind = kind if kind in OVERLAY_KINDS else "none"
+    free_mb = None
+    if kind != "none":
+        try:
+            st = statvfs("/")
+            free_mb = st.f_bavail * st.f_frsize // 1024 ** 2
+        except OSError:
+            pass
+    return {"kind": kind, "size_mb": int(size_mb) if size_mb and size_mb.isdigit() else None, "free_mb": free_mb}
+
+
 # ── Identity ─────────────────────────────────────────────────────────
 
 
@@ -382,6 +435,13 @@ class Config:
     visible_gpus: str | None
     proxy: str | None
     gpu_count: int | None = None
+    # Names of local disks at /local/<name>, home folders bound into the worker
+    # home, and the writable root filesystem (all set by start-wh.sh).
+    local_volumes: tuple[str, ...] = ()
+    home_mounts: tuple[str, ...] = ()
+    overlay_kind: str | None = None
+    overlay_size_mb: str | None = None
+    home: Path = Path("/root")
 
     @property
     def harness_dir(self) -> Path:
@@ -424,6 +484,11 @@ class Config:
             visible_gpus=env.get("WH_VISIBLE_GPUS"),
             proxy=optional("WH_PROXY"),
             gpu_count=int(gpu_count) if gpu_count is not None else None,
+            local_volumes=tuple(split_names(env.get("WH_LOCAL_VOLUMES"))),
+            home_mounts=tuple(split_names(env.get("WH_HOME_MOUNTS"))),
+            overlay_kind=optional("WH_OVERLAY_KIND"),
+            overlay_size_mb=optional("WH_OVERLAY_SIZE_MB"),
+            home=Path(optional("HOME") or "/root"),
         )
 
 
@@ -438,6 +503,9 @@ def build_report(
     ram: dict[str, float],
     disk: dict[str, float],
     storages: Sequence[dict[str, str]],
+    local_volumes: Sequence[dict[str, Any]] = (),
+    cache_path: str | None = None,
+    overlay: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     report: dict[str, Any] = {
         "worker_id": worker_id,
@@ -452,6 +520,10 @@ def build_report(
         "ram": dict(ram),
         "disk": dict(disk),
         "storages": [dict(storage) for storage in storages],
+        "local_volumes": [dict(volume) for volume in local_volumes],
+        "cache_path": cache_path,
+        "home_mounts": list(config.home_mounts),
+        "overlay": dict(overlay) if overlay is not None else {"kind": "none", "size_mb": None, "free_mb": None},
     }
     if config.lease_id:
         report["lease_id"] = config.lease_id
@@ -543,6 +615,9 @@ class TelemetrySampler:
             ram=parse_meminfo(Path("/proc/meminfo").read_text()),
             disk=disk_usage(self.config.wh_dir),
             storages=scan_storages(storage_roots(self.config.storage_roots)),
+            local_volumes=local_volumes(self.config.local_volumes),
+            cache_path=cache_path(self.config.home),
+            overlay=overlay_status(self.config.overlay_kind, self.config.overlay_size_mb),
         )
         if startup_error is not None:
             report["startup_error"] = startup_error

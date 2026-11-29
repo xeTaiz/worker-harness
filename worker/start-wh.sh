@@ -95,24 +95,75 @@ def runtime(data, source):
 
 
 
+STORAGE_NAME = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"
+
+
 def storages(value, source):
+    """Shares → /data/<name>, local disks (`local: true`) → /local/<name>, and at most
+    one `{"cache": "<path>"}` entry: a directory inside one of those mounts that the
+    worker home's ~/.cache links to (the entrypoint creates it)."""
     if not isinstance(value, list):
         fail(f"{source}: storages must be a list of {{name, host_path}}")
     seen = set()
+    cache = None
     for entry in value:
         if not isinstance(entry, dict):
             fail(f"{source}: storages must be a list of {{name, host_path}}")
-        name = text(entry, "name", source, r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+        if "cache" in entry:
+            if cache is not None or set(entry) != {"cache"}:
+                fail(f'{source}: at most one cache entry, exactly {{"cache": "/data/<name>/<dir>"}}')
+            cache = text(entry, "cache", source)
+            continue
+        name = text(entry, "name", source, STORAGE_NAME)
         host_path = text(entry, "host_path", source)
-        if name in seen:
-            fail(f"{source}: duplicate storage name {name}")
-        seen.add(name)
+        local = entry.get("local", False)
+        if not isinstance(local, bool):
+            fail(f"{source}: storage {name}: local must be true or false")
+        root = "/local" if local else "/data"
+        if (root, name) in seen:
+            fail(f"{source}: duplicate {'local disk' if local else 'storage'} name {name}")
+        seen.add((root, name))
         if not os.path.isabs(host_path) or any(c in host_path for c in ":,"):
             fail(f"{source}: storage {name}: host_path must be absolute without ':' or ','")
         resolved = os.path.realpath(host_path)
         if not os.path.isdir(resolved) or any(c in resolved for c in ":,"):
             fail(f"{source}: storage {name}: not a usable directory: {host_path}")
-        print(f"BIND\t{resolved}:/data/{name}")
+        print(f"BIND\t{resolved}:{root}/{name}")
+        if local:
+            print(f"LOCAL\t{name}")
+    if cache is not None:
+        parts = cache.split("/")
+        mounted = len(parts) >= 3 and parts[0] == "" and (f"/{parts[1]}", parts[2]) in seen
+        if not mounted or os.path.normpath(cache) != cache or any(c in cache for c in ":,"):
+            fail(f"{source}: cache must be a normalized path inside a configured /data/<name> "
+                 f"or /local/<name>: {cache!r}")
+        print(f"CACHE\t{cache}")
+
+
+def home_mounts(value, source, home):
+    """Names of directories directly in the host home, bound at <container home>/<name>.
+    Hidden entries (.ssh, .config, ...) are never mounted."""
+    if not isinstance(value, list):
+        fail(f"{source}: home_mounts must be a list of folder names")
+    real_home = os.path.realpath(home)
+    secrets = [os.path.join(real_home, ".ssh"), os.path.join(real_home, ".config")]
+    for name in value:
+        if not isinstance(name, str) or not name or name.startswith(".") or "/" in name \
+                or any(c in name for c in ":,\t\n\r\0"):
+            fail(f"{source}: home_mounts: invalid folder name {name!r}")
+        resolved = os.path.realpath(os.path.join(home, name))
+        if not os.path.isdir(resolved) or any(c in resolved for c in ":,"):
+            fail(f"{source}: home_mounts: {name} is not a directory in {home}")
+        if any(resolved == s or resolved.startswith(s + "/") or s.startswith(resolved + "/") for s in secrets):
+            fail(f"{source}: home_mounts: {name} would expose ~/.ssh or ~/.config")
+        print(f"HOME_MOUNT\t{resolved}:{name}")
+
+
+def overlay_size(data, source):
+    value = data.get("overlay_size_mb", 20480)
+    if type(value) is not int or value < 64:
+        fail(f"{source}: overlay_size_mb must be an integer >= 64")
+    return value
 
 
 def load(path, source):
@@ -178,6 +229,13 @@ else:
     if c.get("runtime") is not None:
         print(f"RUNTIME\t{runtime(c, source)}")
     print(f"NV\t{host_has_gpus}")
+    if c.get("home_mounts") is not None:
+        home_mounts(c["home_mounts"], source, os.environ["HOME"])
+    print(f"OVERLAY_SIZE_MB\t{overlay_size(c, source)}")
+    overlay = c.get("overlay", "auto")
+    if overlay not in ("auto", "dir", "image", "tmpfs"):
+        fail(f"{source}: overlay must be auto, dir, image or tmpfs")
+    print(f"OVERLAY\t{overlay}")
     if storages_file.exists():
         storages(load(storages_file, str(storages_file)), str(storages_file))
 PY
@@ -185,10 +243,19 @@ PY
 
 declare -A cfg=()
 binds=()
+home_binds=()
+local_names=()
+home_names=()
 while IFS=$'\t' read -r key value; do
   [ -n "$key" ] || continue
-  if [ "$key" = BIND ]; then binds+=("$value"); else cfg["$key"]="$value"; fi
+  case "$key" in
+    BIND) binds+=("$value") ;;
+    LOCAL) local_names+=("$value") ;;
+    HOME_MOUNT) home_binds+=("${value%%:*}"); home_names+=("${value#*:}") ;;
+    *) cfg["$key"]="$value" ;;
+  esac
 done <<<"$plan"
+join_names() { local IFS=,; echo "$*"; }
 
 instance="${instance:-${cfg[WORKER_NAME]}}"
 if [ -n "$lease_settings" ]; then
@@ -267,12 +334,12 @@ has_subordinate_range() {
     '($1 == name || $1 == uid) && $3 > 0 { found = 1 } END { exit !found }' "$1"
 }
 
+privilege="$(runtime_privilege)"
 fakeroot=0
 case "${WH_FAKEROOT:-}" in
   1|true|yes|on) fakeroot=1; log "fakeroot: on (WH_FAKEROOT=$WH_FAKEROOT)" ;;
   0|false|no|off) log "fakeroot: off (WH_FAKEROOT=$WH_FAKEROOT)" ;;
   "")
-    privilege="$(runtime_privilege)"
     if [ "$privilege" != rootless ]; then
       log "fakeroot: off ($runtime runtime is $privilege)"
     elif has_subordinate_range "${WH_SUBUID_FILE:-/etc/subuid}" \
@@ -286,9 +353,77 @@ case "${WH_FAKEROOT:-}" in
   *) die "WH_FAKEROOT must be 1 or 0" ;;
 esac
 
-# The account Tailscale SSH logs in as, and its home in lease mode. Under
-# fakeroot that is root, whose home is /root (--fakeroot mounts the host home
-# there outside lease mode).
+# Persistent writable root filesystem, so system-level installs survive
+# restarts (leases are one-shot and get none):
+#   dir    rootless runtime (with or without --fakeroot): an overlay directory
+#          <state>/overlay, mounted with the kernel's unprivileged overlayfs
+#          (Linux >= 5.11) or fuse-overlayfs.
+#   image  SUID runtime: an ext3 image <state>/overlay.img of overlay_size_mb
+#          MiB, created once with `<runtime> overlay create` (sparse when the
+#          runtime supports --sparse) and reused. Without root inside, jobs
+#          can write only what the host user could (apt cannot install).
+#   tmpfs  anything else: --writable-tmpfs, changes are lost on restart.
+# worker.json `overlay` (auto|dir|image|tmpfs) forces a kind.
+
+# True for Apptainer (SingularityCE 3.x cannot use overlay directories
+# unprivileged) when the kernel mounts overlayfs in a user namespace
+# (Linux >= 5.11) or fuse-overlayfs is available.
+dir_overlay_supported() {
+  local buildcfg release major minor libexec
+  buildcfg="$("$runtime" buildcfg 2>/dev/null)" || return 1
+  grep -q '^PACKAGE_NAME=apptainer$' <<<"$buildcfg" || return 1
+  release="$(uname -r)"
+  major="${release%%.*}"; minor="${release#*.}"; minor="${minor%%[!0-9]*}"
+  if [[ "$major" =~ ^[0-9]+$ ]] && [[ "$minor" =~ ^[0-9]+$ ]] \
+    && (( major > 5 || (major == 5 && minor >= 11) )); then
+    return 0
+  fi
+  command -v fuse-overlayfs >/dev/null 2>&1 && return 0
+  libexec="$(sed -n 's/^LIBEXECDIR=//p' <<<"$buildcfg" | head -n1)"
+  [ -n "$libexec" ] && [ -x "$libexec/apptainer/bin/fuse-overlayfs" ]
+}
+
+overlay_kind=none
+overlay_size_mb=""
+if [ -z "$lease_settings" ]; then
+  case "${cfg[OVERLAY]}" in
+    auto)
+      if [ "$privilege" = rootless ] && dir_overlay_supported; then
+        overlay_kind=dir
+      elif [ "$privilege" = suid ] || [ "$privilege" = root ]; then
+        overlay_kind=image
+      else
+        overlay_kind=tmpfs
+        log "overlay: tmpfs, system-level changes are lost on restart ($runtime runtime is $privilege$([ "$privilege" = rootless ] && echo ', no unprivileged overlayfs (kernel < 5.11) or fuse-overlayfs'))"
+      fi
+      ;;
+    *) overlay_kind="${cfg[OVERLAY]}" ;;
+  esac
+  case "$overlay_kind" in
+    dir)
+      mkdir -p "$wh_dir/overlay"
+      log "overlay: dir $wh_dir/overlay"
+      ;;
+    image)
+      overlay_image="$wh_dir/overlay.img"
+      if [ ! -f "$overlay_image" ]; then
+        create=(overlay create --size "${cfg[OVERLAY_SIZE_MB]}")
+        if "$runtime" overlay create --help 2>/dev/null | grep -q -- '--sparse'; then
+          create+=(--sparse)
+        fi
+        log "overlay: creating ${cfg[OVERLAY_SIZE_MB]} MiB ext3 image $overlay_image"
+        "$runtime" "${create[@]}" "$overlay_image.tmp" || { rm -f "$overlay_image.tmp"; die "cannot create overlay image $overlay_image"; }
+        mv -f "$overlay_image.tmp" "$overlay_image"
+      fi
+      overlay_size_mb="$(( $(stat -c %s "$overlay_image") / 1048576 ))"
+      log "overlay: image $overlay_image (${overlay_size_mb} MiB)"
+      ;;
+    tmpfs) [ "${cfg[OVERLAY]}" = auto ] || log "overlay: tmpfs (worker.json), system-level changes are lost on restart" ;;
+  esac
+fi
+
+# The account Tailscale SSH logs in as. Under fakeroot that is root, whose
+# home is /root.
 if (( fakeroot )); then
   container_user=root
   container_home=/root
@@ -309,6 +444,11 @@ env_file="$wh_dir/container.env"
   printf 'WH_LOGIN_SERVER=%q\n' "${cfg[LOGIN_SERVER]}"
   printf 'TS_AUTHKEY_FILE=%q\n' /etc/wh/authkey
   printf 'SSH_USER=%q\nUSER=%q\nLOGNAME=%q\n' "$container_user" "$container_user" "$container_user"
+  # Reported by the daemon (CONTRACTS §5); the entrypoint links ~/.cache.
+  printf 'WH_LOCAL_VOLUMES=%q\n' "$(join_names ${local_names[@]+"${local_names[@]}"})"
+  printf 'WH_HOME_MOUNTS=%q\n' "$(join_names ${home_names[@]+"${home_names[@]}"})"
+  printf 'WH_CACHE_TARGET=%q\n' "${cfg[CACHE]:-}"
+  printf 'WH_OVERLAY_KIND=%q\nWH_OVERLAY_SIZE_MB=%q\n' "$overlay_kind" "$overlay_size_mb"
   if [ -n "$lease_settings" ]; then
     printf 'WH_LEASE_ID=%q\n' "${cfg[LEASE_ID]}"
     printf 'WH_LEASE_TOKEN_FILE=%q\n' /etc/wh/lease.token
@@ -320,7 +460,15 @@ env_file="$wh_dir/container.env"
   fi
 } >"$env_file"
 
+# Every worker is contained: it sees its own home (<state>/home), its own
+# /tmp and /var/tmp (<state>/work), the storages and local disks, and nothing
+# else of the host: no host home (never ~/.ssh or ~/.config), no working
+# directory, no hostfs or site-wide `bind path` entries. Personal workers may
+# add chosen folders of the host home at <container home>/<name>.
+mkdir -p "$wh_dir/work"
 args=(--cleanenv --env-file "$env_file"
+  --contain --no-mount=cwd,hostfs,bind-paths
+  --home "$wh_dir/home:$container_home" --workdir "$wh_dir/work"
   --bind "$wh_dir:$container_wh_dir"
   --bind "${cfg[AUTHKEY_FILE]}:/etc/wh/authkey:ro")
 if [ -r /etc/machine-id ]; then
@@ -329,14 +477,21 @@ fi
 if (( fakeroot )); then
   args=(--fakeroot "${args[@]}")
 fi
+case "$overlay_kind" in
+  dir) args+=(--overlay "$wh_dir/overlay") ;;
+  image) args+=(--overlay "$overlay_image") ;;
+  tmpfs) args+=(--writable-tmpfs) ;;
+esac
 if [ -n "$lease_settings" ]; then
-  # Do not inherit the submit directory, host home or site-wide binds.
-  args+=(--contain --no-mount=cwd,hostfs,bind-paths --home "$wh_dir/home:$container_home"
-    --bind "${cfg[LEASE_TOKEN_FILE]}:/etc/wh/lease.token:ro")
+  args+=(--bind "${cfg[LEASE_TOKEN_FILE]}:/etc/wh/lease.token:ro")
 fi
 [ "${cfg[NV]}" = 1 ] && args+=(--nv)
 for bind in ${binds[@]+"${binds[@]}"}; do
   args+=(--bind "$bind")
+done
+for i in ${home_binds[@]+"${!home_binds[@]}"}; do
+  mkdir -p "$wh_dir/home/${home_names[$i]}"
+  args+=(--bind "${home_binds[$i]}:$container_home/${home_names[$i]}")
 done
 
 instance_running() {

@@ -98,6 +98,7 @@ async def _worker_view(conn: Conn, principal: Principal, row: Row) -> dict[str, 
     ]
     show_machine = row["kind"] == "personal" and row["owner_user_id"] == principal.user_id
     lease = await leases_service.lease_view_for_worker(conn, row["id"]) if row["kind"] == "ephemeral" else None
+    environment = row["environment"]
     return {
         "id": row["id"],
         "name": row["name"],
@@ -116,6 +117,12 @@ async def _worker_view(conn: Conn, principal: Principal, row: Row) -> dict[str, 
             StorageView.of(storage).model_dump() for storage in required if storage["id"] not in seen
         ],
         "lease": lease,
+        # Container environment; null when the daemon did not report it (older daemons).
+        "local_volumes": environment.get("local_volumes"),
+        "cache_path": environment.get("cache_path"),
+        # The owner's home folder names are private to the owner.
+        "home_mounts": environment.get("home_mounts") if show_machine else None,
+        "overlay": environment.get("overlay"),
         "last_heartbeat": row["last_heartbeat"],
     }
 

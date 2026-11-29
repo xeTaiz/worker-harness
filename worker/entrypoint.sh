@@ -4,7 +4,7 @@
 #
 # Inputs (set by start-wh.sh): WH_DIR, WH_WORKER_NAME, WH_LOGIN_SERVER,
 # WH_REGISTRATION_URL, TS_AUTHKEY or TS_AUTHKEY_FILE, optional WH_LEASE_ID,
-# WH_LEASE_TOKEN_FILE, WH_WORKER_ID, WH_STORAGE_ROOTS.
+# WH_LEASE_TOKEN_FILE, WH_WORKER_ID, WH_STORAGE_ROOTS, WH_CACHE_TARGET.
 set -euo pipefail
 
 log() { echo "[entrypoint] $*" >&2; }
@@ -27,6 +27,28 @@ WH_TS_WAIT_SECONDS="${WH_TS_WAIT_SECONDS:-30}"
 TS_STATE_DIR="${WH_DIR}/tailscale/state"
 TS_SOCKET="${WH_DIR}/tailscale/run/tailscaled.sock"
 mkdir -p "$TS_STATE_DIR" "$(dirname "$TS_SOCKET")" "${WH_DIR}/harness"
+
+# ~/.cache on a share (storages.json `{"cache": ...}`): the worker home keeps
+# a symlink, the target directory is created. Without a target a symlink left
+# by an earlier configuration is removed (its target is kept); an existing
+# real ~/.cache directory is moved to ~/.cache.old once, never deleted.
+cache_link="${HOME:?HOME is required}/.cache"
+if [ -n "${WH_CACHE_TARGET:-}" ]; then
+  mkdir -p "$WH_CACHE_TARGET" || die "cannot create cache directory $WH_CACHE_TARGET"
+  if [ -d "$cache_link" ] && [ ! -L "$cache_link" ]; then
+    if [ -e "$cache_link.old" ] || [ -L "$cache_link.old" ]; then
+      log "WARNING: $cache_link is a directory and $cache_link.old exists; ~/.cache stays local"
+    else
+      mv "$cache_link" "$cache_link.old"
+    fi
+  fi
+  if [ ! -e "$cache_link" ] || [ -L "$cache_link" ]; then
+    ln -sfn "$WH_CACHE_TARGET" "$cache_link"
+    log "~/.cache -> $WH_CACHE_TARGET"
+  fi
+elif [ -L "$cache_link" ]; then
+  rm -f "$cache_link"
+fi
 
 # Jobs run in Tailscale SSH sessions, which inherit only TAILSCALE_SSH_DEFAULT_PATH.
 # wh_runner merges this file into every job's environment (job env.json wins).

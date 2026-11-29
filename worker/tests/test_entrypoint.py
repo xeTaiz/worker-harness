@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -119,3 +120,30 @@ def test_missing_required_configuration_fails(container):
     result = subprocess.run(["bash", str(ENTRYPOINT)], env=env, capture_output=True, text=True, timeout=30)
     assert result.returncode != 0
     assert read_calls(container["tmp"] / "calls.jsonl") == []
+
+
+def test_cache_target_becomes_home_cache_symlink(container):
+    home = Path(container["env"]["HOME"])
+    (home / ".cache" / "pip").mkdir(parents=True)
+    target = container["tmp"] / "data" / "share" / ".wh-cache" / "box-1"
+    result = run_entrypoint(container, FAKE_BACKEND_STATE="Running", WH_CACHE_TARGET=str(target))
+    assert result.returncode == 0, result.stderr
+    assert (home / ".cache").is_symlink() and os.readlink(home / ".cache") == str(target)
+    assert target.is_dir()
+    # A pre-existing real cache directory is kept aside, never deleted.
+    assert (home / ".cache.old" / "pip").is_dir()
+    # A restart with the same target keeps the link.
+    assert run_entrypoint(container, FAKE_BACKEND_STATE="Running", WH_CACHE_TARGET=str(target)).returncode == 0
+    assert os.readlink(home / ".cache") == str(target)
+
+
+def test_removed_cache_target_drops_the_symlink_only(container):
+    home = Path(container["env"]["HOME"])
+    target = container["tmp"] / "share-cache"
+    target.mkdir()
+    (target / "keep").write_text("x")
+    (home / ".cache").symlink_to(target)
+    result = run_entrypoint(container, FAKE_BACKEND_STATE="Running", WH_CACHE_TARGET="")
+    assert result.returncode == 0, result.stderr
+    assert not (home / ".cache").is_symlink()
+    assert (target / "keep").exists()

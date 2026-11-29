@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -122,12 +123,15 @@ def test_missing_data_dir_has_no_roots(daemon, tmp_path):
 
 
 def test_report_matches_worker_report_contract(daemon, tmp_path):
-    config = make_config(daemon, tmp_path, lease_id="lease-1")
+    config = make_config(daemon, tmp_path, lease_id="lease-1", home_mounts=("Work",))
     report = daemon.build_report(
         worker_id="w-1", config=config, machine_hash="h", boot_id="b",
         gpus=[{"index": 0}], cpu={"cores": 8, "load1": 0.5, "used_percent": 3.0},
         ram={"total_gb": 16.0, "used_gb": 4.0}, disk={"total_gb": 100.0, "used_gb": 1.0},
         storages=[{"storage_id": "s", "path": "/data/x"}],
+        local_volumes=[{"name": "scratch", "path": "/local/scratch", "total_gb": 2.0, "free_gb": 1.0}],
+        cache_path="/data/x/.wh-cache/box",
+        overlay={"kind": "image", "size_mb": 20480, "free_mb": 100},
     )
     assert report == {
         "worker_id": "w-1", "name": "gpu-box", "ssh_user": "alice",
@@ -136,6 +140,9 @@ def test_report_matches_worker_report_contract(daemon, tmp_path):
         "cpu": {"cores": 8, "load1": 0.5, "used_percent": 3.0},
         "ram": {"total_gb": 16.0, "used_gb": 4.0}, "disk": {"total_gb": 100.0, "used_gb": 1.0},
         "storages": [{"storage_id": "s", "path": "/data/x"}], "lease_id": "lease-1",
+        "local_volumes": [{"name": "scratch", "path": "/local/scratch", "total_gb": 2.0, "free_gb": 1.0}],
+        "cache_path": "/data/x/.wh-cache/box", "home_mounts": ["Work"],
+        "overlay": {"kind": "image", "size_mb": 20480, "free_mb": 100},
     }
 
 
@@ -145,6 +152,52 @@ def test_persistent_report_has_no_lease_id(daemon, tmp_path):
         gpus=[], cpu={}, ram={}, disk={}, storages=[],
     )
     assert "lease_id" not in report
+    assert report["overlay"] == {"kind": "none", "size_mb": None, "free_mb": None}
+    assert (report["local_volumes"], report["cache_path"], report["home_mounts"]) == ([], None, [])
+
+
+def fake_statvfs(sizes):
+    """statvfs stand-in: path → (total bytes, available bytes); unknown paths raise."""
+    def statvfs(path):
+        if path not in sizes:
+            raise FileNotFoundError(path)
+        total, free = sizes[path]
+        return os.statvfs_result((4096, 4096, total // 4096, free // 4096, free // 4096, 0, 0, 0, 0, 255))
+    return statvfs
+
+
+def test_local_volumes_from_statvfs_skip_missing(daemon):
+    gib = 1024 ** 3
+    statvfs = fake_statvfs({"/local/scratch": (100 * gib, 40 * gib)})
+    assert daemon.local_volumes(["scratch", "gone"], statvfs) == [
+        {"name": "scratch", "path": "/local/scratch", "total_gb": 100.0, "free_gb": 40.0},
+    ]
+
+
+def test_overlay_status_reports_root_free_space(daemon):
+    statvfs = fake_statvfs({"/": (20 * 1024 ** 3, 512 * 1024 ** 2)})
+    assert daemon.overlay_status("image", "20480", statvfs) == {"kind": "image", "size_mb": 20480, "free_mb": 512}
+    assert daemon.overlay_status("dir", "", statvfs) == {"kind": "dir", "size_mb": None, "free_mb": 512}
+    assert daemon.overlay_status(None, None, statvfs) == {"kind": "none", "size_mb": None, "free_mb": None}
+
+
+def test_cache_path_only_for_links_into_data_or_local(daemon, tmp_path):
+    assert daemon.cache_path(tmp_path) is None
+    (tmp_path / ".cache").symlink_to("/data/share/.wh-cache/box")
+    assert daemon.cache_path(tmp_path) == "/data/share/.wh-cache/box"
+    (tmp_path / ".cache").unlink()
+    (tmp_path / ".cache").symlink_to("/elsewhere/cache")
+    assert daemon.cache_path(tmp_path) is None
+
+
+def test_config_reads_launcher_isolation_env(daemon):
+    config = daemon.Config.from_env({
+        "WH_REGISTRATION_URL": "http://x", "WH_WORKER_NAME": "n", "HOME": "/home/alice",
+        "WH_LOCAL_VOLUMES": "scratch,fast", "WH_HOME_MOUNTS": "Work", "WH_OVERLAY_KIND": "dir",
+        "WH_OVERLAY_SIZE_MB": "",
+    })
+    assert config.local_volumes == ("scratch", "fast") and config.home_mounts == ("Work",)
+    assert (config.overlay_kind, config.overlay_size_mb, config.home) == ("dir", None, Path("/home/alice"))
 
 
 def test_lease_token_becomes_bearer_header(daemon, tmp_path):

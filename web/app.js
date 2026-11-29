@@ -114,7 +114,13 @@ function workerArticle(card) {
       storage.name,
       storage.pathOk ? storage.path : h("div", {}, h("code", { text: storage.path }), badge(storage.pathProblem, "bad")),
       storage.writeVerified,
-    ])) : null);
+    ])) : null,
+    card.localVolumes.length ? table(["Local disk", "Path", "Free"], card.localVolumes.map((volume) => [
+      volume.name, volume.path, volume.free,
+    ])) : null,
+    card.overlay ? h("p", { class: card.overlayTemporary ? "warning" : "muted", text: `Root filesystem: ${card.overlay}` }) : null,
+    card.cachePath ? h("p", { class: "muted" }, "~/.cache → ", h("code", { text: card.cachePath })) : null,
+    card.homeMounts.length ? h("p", { class: "muted", text: `Home folders: ${card.homeMounts.join(", ")}` }) : null);
 }
 
 function mountWorkers({ api, view, isCurrent }) {

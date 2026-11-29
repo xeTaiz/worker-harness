@@ -107,6 +107,28 @@ function ramText(ram) {
   return known(ram.used_gb) ? `${ram.used_gb}/${ram.total_gb} GB` : `${ram.total_gb} GB`;
 }
 
+function volumeFreeText(volume) {
+  if (!known(volume.free_gb)) return NO_DATA;
+  return known(volume.total_gb) ? `${Math.round(volume.free_gb)}/${Math.round(volume.total_gb)} GB free` : `${Math.round(volume.free_gb)} GB free`;
+}
+
+const OVERLAY_LABELS = {
+  dir: "persistent overlay directory",
+  image: "persistent overlay image",
+  tmpfs: "temporary overlay (system changes lost on restart)",
+  none: "no writable overlay",
+};
+
+/** Root filesystem overlay summary; "" when the daemon did not report one. */
+function overlayText(overlay) {
+  if (!overlay) return "";
+  const label = OVERLAY_LABELS[overlay.kind] ?? overlay.kind;
+  const free = known(overlay.free_mb) ? `${(overlay.free_mb / 1024).toFixed(1)} GB free` : "";
+  const size = known(overlay.size_mb) ? `of ${(overlay.size_mb / 1024).toFixed(1)} GB` : "";
+  const space = [free, size].filter(Boolean).join(" ");
+  return space ? `${label} (${space})` : label;
+}
+
 /** WorkerView → card data. */
 export function workerCard(worker, now) {
   return {
@@ -129,6 +151,15 @@ export function workerCard(worker, now) {
     cpu: cpuText(worker.cpu),
     ram: ramText(worker.ram),
     heartbeat: worker.last_heartbeat == null ? NO_DATA : relativeTime(worker.last_heartbeat, now),
+    localVolumes: (worker.local_volumes ?? []).map((volume) => ({
+      name: volume.name,
+      path: volume.path,
+      free: volumeFreeText(volume),
+    })),
+    cachePath: worker.cache_path ?? "",
+    overlay: overlayText(worker.overlay),
+    overlayTemporary: worker.overlay?.kind === "tmpfs" || worker.overlay?.kind === "none",
+    homeMounts: (worker.home_mounts ?? []).map((name) => `~/${name}`),
   };
 }
 

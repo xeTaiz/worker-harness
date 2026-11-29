@@ -4,11 +4,13 @@ import type {
   InstallTokenView,
   JobView,
   LeaseView,
+  LocalVolume,
   NotebookView,
   QueueBoard,
   StorageView,
   TunnelView,
   UsageReport,
+  WorkerOverlay,
   WorkerView,
 } from "../types.ts";
 
@@ -64,6 +66,25 @@ function gpuState(gpu: WorkerView["gpus"][number]): string {
   return "not usable";
 }
 
+function volumeSpace(volume: LocalVolume): string {
+  if (!known(volume.free_gb)) return `free space ${NO_DATA}`;
+  return known(volume.total_gb) ? `${volume.free_gb.toFixed(0)}/${volume.total_gb.toFixed(0)} GB free` : `${volume.free_gb.toFixed(0)} GB free`;
+}
+
+const OVERLAY_KINDS: Record<WorkerOverlay["kind"], string> = {
+  dir: "persistent overlay directory",
+  image: "persistent overlay image",
+  tmpfs: "temporary overlay (system changes lost on restart)",
+  none: "no writable overlay",
+};
+
+function overlaySummary(overlay: WorkerOverlay): string {
+  const free = known(overlay.free_mb) ? `${(overlay.free_mb / 1024).toFixed(1)} GB free` : null;
+  const size = known(overlay.size_mb) ? `of ${(overlay.size_mb / 1024).toFixed(1)} GB` : null;
+  const space = [free, size].filter(Boolean).join(" ");
+  return `rootfs: ${OVERLAY_KINDS[overlay.kind] ?? overlay.kind}${space ? ` (${space})` : ""}`;
+}
+
 export function formatWorkerLine(worker: WorkerView, localHash: string | null): string {
   const health = worker.health_reasons.length ? ` — ${worker.health_reasons.join("; ")}` : "";
   return (
@@ -91,6 +112,10 @@ export function formatWorkerDetail(worker: WorkerView, localHash: string | null)
     lines.push(`  storage ${storage.name} at ${storage.path} (${verified})${path}`);
   }
   for (const storage of worker.missing_storages) lines.push(`  missing storage ${storage.name} (${storage.id})`);
+  for (const volume of worker.local_volumes ?? []) lines.push(`  local disk ${volume.name} at ${volume.path} (${volumeSpace(volume)})`);
+  if (worker.cache_path) lines.push(`  ~/.cache -> ${worker.cache_path}`);
+  if (worker.overlay) lines.push(`  ${overlaySummary(worker.overlay)}`);
+  if (worker.home_mounts?.length) lines.push(`  home folders: ${worker.home_mounts.map((name) => `~/${name}`).join(", ")}`);
   if (worker.lease) lines.push(`  lease ${worker.lease.id} ${worker.lease.state}, expires ${time(worker.lease.expires_at)}`);
   return lines.join("\n");
 }
