@@ -128,7 +128,7 @@ the tag owns the node). Neither the orchestrator nor workers pass
 ## 3. Prepare the host
 
 Install Docker with the Compose plugin and check out this repository, e.g. at
-`/docker/worker-harness-forreal`. SWAG must be attached to a Docker network
+`/docker/worker-harness`. SWAG must be attached to a Docker network
 that `wh-orch` joins too (default name `proxy`):
 
 ```bash
@@ -142,7 +142,7 @@ If the network has another name, set `WH_PROXY_NETWORK` in the shell or in
 ## 4. Write the env file and secrets
 
 ```bash
-cd /docker/worker-harness-forreal
+cd /docker/worker-harness
 cp deploy/env.example deploy/wh.env && chmod 600 deploy/wh.env
 install -d -m 700 deploy/secrets
 install -m 600 /dev/null deploy/secrets/headscale_api_key
@@ -293,8 +293,8 @@ write probe across all workers reporting the storage.
 
 - Upgrade: `docker compose -f deploy/compose.yml pull && docker compose -f deploy/compose.yml up -d`
   (or `git pull` and `up -d --build` when building locally).
-- Backup: volumes `worker-harness-forreal_wh-data` (SQLite) and
-  `worker-harness-forreal_tailscale-state` (node identity).
+- Backup: volumes `worker-harness_wh-data` (SQLite) and
+  `worker-harness_tailscale-state` (node identity).
 - Lost Tailnet identity: create a new orchestrator pre-auth key (step 2),
   write it to `deploy/secrets/ts_authkey`, and restart. The entrypoint uses it
   once the backend reports `NeedsLogin`.

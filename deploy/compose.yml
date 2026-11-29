@@ -14,7 +14,7 @@
 #   deploy/wh.env                       from deploy/env.example, chmod 600
 #   deploy/secrets/headscale_api_key    Headscale API key, chmod 600
 #   deploy/secrets/ts_authkey           orchestrator pre-auth key, chmod 600
-name: worker-harness-forreal
+name: worker-harness
 
 services:
   wh-orch:

@@ -1,8 +1,8 @@
 {
-  "name": "worker-harness-forreal",
+  "name": "worker-harness",
   "version": "0.1.0",
   "private": true,
-  "description": "Worker Harness OMP/pi extension and MCP server (sources in client/); install with `omp plugin install github:xeTaiz/worker-harness-forreal`",
+  "description": "Worker Harness OMP/pi extension and MCP server (sources in client/); install with `omp plugin install github:xeTaiz/worker-harness`",
   "type": "module",
   "bin": {
     "wh-mcp": "./client/src/mcp/main.ts"

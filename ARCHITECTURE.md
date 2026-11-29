@@ -281,7 +281,7 @@ returns the caller's events.
 ## 15. Repository layout
 
 ```
-worker-harness-forreal/
+worker-harness/
   server/            FastAPI app (routers/, repos/, migrations/, services/)
   runner/            wh-runner (stdlib only, staged onto workers)
   worker/            image (Dockerfile, Singularity.def), entrypoint, daemon, launcher
