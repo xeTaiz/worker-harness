@@ -122,10 +122,25 @@ def _gpu_entry(gpu: dict[str, Any], snap: Snapshot) -> dict[str, Any]:
         "uuid": gpu.get("uuid"),
         "name": gpu.get("name"),
         "memory_total_mb": gpu.get("memory_total_mb"),
+        "memory_nominal_gb": projection.nominal_gb(gpu.get("memory_total_mb")),
         "vram_class": projection.vram_class(gpu.get("memory_total_mb")),
         "usable": gpu_eligibility.gpu_usable(gpu, allocated),
         "external_busy": gpu["index"] in snap.resources.external_busy,
     }
+
+def _new_jobs(now: float, gpus: list[dict[str, Any]], snap: Snapshot) -> list[dict[str, Any]]:
+    """One new-job projection per distinct (GPU model, VRAM class), restricted to those GPUs."""
+    classes: dict[tuple[str | None, str], list[int]] = {}
+    for gpu in gpus:
+        key = (gpu["name"], gpu["vram_class"])
+        classes.setdefault(key, []).append(gpu["index"])
+    pending = _pending(snap.queued)
+    entries = []
+    for (name, vram), indices in classes.items():
+        new = projection.new_job(now, snap.resources, snap.running, pending, tuple(indices))
+        entries.append({"gpu_name": name, "vram_class": vram, "tail_start": new.tail_start,
+                        "head_start": new.head_start, "assumed": new.assumed})
+    return entries
 
 def _delay(rows: list[Row]) -> dict[str, Any]:
     return {
@@ -172,8 +187,7 @@ async def job_board(deps: Deps, principal: Principal | None) -> dict[str, Any]:
     workers = []
     for worker, snap in zip(listed, snaps, strict=True):
         placements = snap.project(now)
-        pending = _pending(snap.queued)
-        new = projection.new_job(now, snap.resources, snap.running, pending)
+        gpus = [_gpu_entry(gpu, snap) for gpu in worker["gpus"] if isinstance(gpu.get("index"), int)]
         workers.append({
             "id": worker["id"],
             "name": worker["name"],
@@ -183,12 +197,12 @@ async def job_board(deps: Deps, principal: Principal | None) -> dict[str, Any]:
             "revision": snap.revision,
             "can_reorder": principal is not None
             and await workers_service.can_reorder(deps.db, principal, worker["id"]),
-            "gpus": [_gpu_entry(gpu, snap) for gpu in worker["gpus"] if isinstance(gpu.get("index"), int)],
+            "gpus": gpus,
             "jobs": [
                 _board_job(job, placements[job["id"]], delays.get(job["id"], []), viewer_id)
                 for job in (*snap.active, *snap.queued)
             ],
-            "new_job": {"tail_start": new.tail_start, "head_start": new.head_start, "assumed": new.assumed},
+            "new_job": _new_jobs(now, gpus, snap),
         })
     return {
         "generated_at": now,

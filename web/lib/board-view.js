@@ -3,26 +3,39 @@
 // the queue preview/commit endpoints. Layout math lives in board.js.
 import { ApiError } from "./api.js";
 import {
-  blockLabel, DAY, dayCount, dayLabel, dropPosition, filterWorkers, formatClock, gpuTypes, isActiveJob,
-  isAssumed, isDraggable, jobAriaLabel, jobDetails, labelMode, previewImpacts, queueSummary, stepPosition,
-  timeTicks, userHue, VRAM_CLASSES, workerLanes,
+  blockLabel, DAY, dayCount, dayLabel, dropPosition, FILTER_KEY, filterWorkers, formatClock, gpuTypes, isActiveJob,
+  isAssumed, isDraggable, jobAriaLabel, jobDetails, labelMode, laneDays, laneNewJob, nominalGb, parseFilter,
+  previewImpacts, queueSummary, stepPosition, timeTicks, toggleValue, trimGpuName, userHue, VRAM_CLASSES,
+  waitChip, workerLanes,
 } from "./board.js";
 import { badge, h, muted, section, showError, showNotice, table } from "./dom.js";
-import { formatDuration, formatEta } from "./format.js";
+import { formatDuration } from "./format.js";
 import { kindBadge, statusTone } from "./models.js";
 
 const REFRESH_MS = 10_000;
 const VRAM_LABELS = { "<24": "< 24 GB", ">=24": "≥ 24 GB", ">=48": "≥ 48 GB", ">=80": "≥ 80 GB" };
 const enc = encodeURIComponent;
 
-function startText(start, now, assumed) {
-  if (start == null) return "—";
-  return `${assumed ? "≈" : ""}${formatEta(start, now)}`;
+function loadFilter() {
+  try { return parseFilter(localStorage.getItem(FILTER_KEY)); } catch { return parseFilter(null); }
+}
+
+function saveFilter(filter) {
+  try {
+    if (filter.gpuTypes.length || filter.vram.length) localStorage.setItem(FILTER_KEY, JSON.stringify(filter));
+    else localStorage.removeItem(FILTER_KEY);
+  } catch { /* storage unavailable: the filter just does not persist */ }
+}
+
+/** Rounded wait chip ("Now", "2h 07m", "≈1d 3h"), colored by how long the wait is. */
+function chip(start, now, assumed, title = "") {
+  const { text, tone } = waitChip(start, now, assumed);
+  return h("span", { class: `wait-chip tone-${tone}`, text, title: title || null });
 }
 
 export function mountBoard({ api, view, isCurrent, session }) {
   const state = {
-    board: null, filter: { gpuType: "", vram: "" }, fetchedAt: 0,
+    board: null, filter: loadFilter(), typesOpen: false, fetchedAt: 0,
     drag: null, modalOpen: false, pendingRender: false,
   };
   const filters = h("div", { class: "board-filters" });
@@ -30,12 +43,21 @@ export function mountBoard({ api, view, isCurrent, session }) {
   const timeline = h("div", { class: "timeline" }, muted("Loading board…"));
   const tooltip = h("div", { class: "board-tip", role: "tooltip", id: "board-tip", hidden: true });
   const dialog = h("dialog", { class: "board-dialog", "aria-labelledby": "board-dialog-title" });
-  view.append(section("Job board",
-    muted("One row per GPU; time runs left to right, 24 h per row. Drag queued jobs to reorder (or focus one and press Alt+←/→). Hatched blocks use estimated durations (≈)."),
-    filters, summary, timeline), tooltip, dialog);
+  view.append(section("Job board", filters, summary, timeline), tooltip, dialog);
 
   const me = () => session?.user?.username ?? null;
   const busy = () => state.drag !== null || state.modalOpen;
+
+  // The GPU type dropdown closes on a click outside it or on Escape.
+  const closeTypes = (event) => {
+    if (!isCurrent()) { removeEventListener("pointerdown", closeTypes); removeEventListener("keydown", closeTypes); return; }
+    const menu = filters.querySelector(".multi-select");
+    if (!menu?.open || (event.type === "pointerdown" && menu.contains(event.target)) || (event.type === "keydown" && event.key !== "Escape")) return;
+    menu.open = false;
+    state.typesOpen = false;
+  };
+  addEventListener("pointerdown", closeTypes);
+  addEventListener("keydown", closeTypes);
 
   // ---- tooltip -------------------------------------------------------------
   function showTip(job, anchor, point) {
@@ -164,7 +186,7 @@ export function mountBoard({ api, view, isCurrent, session }) {
     return block;
   }
 
-  function dayTrack(worker, lane, day, days) {
+  function dayTrack(worker, lane, day, lastDay) {
     const origin = state.board.generated_at;
     const track = h("div", { class: `track day-${day === 0 ? "first" : "later"}` });
     for (const tick of timeTicks(origin + day * DAY)) {
@@ -174,7 +196,7 @@ export function mountBoard({ api, view, isCurrent, session }) {
     }
     if (day === 0) track.append(h("span", { class: "now-line", title: "now" }));
     for (const segment of lane.rows[day]) track.append(jobBlock(worker, segment.job, segment));
-    if (day === days - 1 && lane.beyond) track.append(h("span", { class: "beyond", text: `+${lane.beyond} later` }));
+    if (day === lastDay && lane.beyond) track.append(h("span", { class: "beyond", text: `+${lane.beyond} later` }));
     if (worker.can_reorder) {
       track.addEventListener("dragover", (event) => {
         if (state.drag?.workerId !== worker.id) return;
@@ -219,25 +241,38 @@ export function mountBoard({ api, view, isCurrent, session }) {
     });
   }
 
+  function queueChips(worker, gpu) {
+    const now = state.board.generated_at;
+    const entry = laneNewJob(worker, gpu);
+    const line = (label, start, title) => h("div", { class: "lane-wait" }, h("span", { class: "muted", text: label }),
+      chip(start, now, entry?.assumed === true, title));
+    return [
+      line("Time to queue", entry?.tail_start ?? null, "Start of a new 1-GPU job appended to this queue"),
+      line("Priority", entry?.head_start ?? null, "Start of a new 1-GPU job placed first in this queue"),
+    ];
+  }
+
   function workerSection(worker, days) {
     const origin = state.board.generated_at;
     const { lanes, unplaced } = workerLanes(worker, origin, days);
     const kind = kindBadge(worker.kind);
     const head = h("header", { class: "worker-head" },
       h("h3", { text: worker.name }), badge(kind.label, kind.tone), badge(worker.status, statusTone(worker.status)),
-      h("span", { class: "muted", text: worker.group?.name ?? "" }),
-      worker.can_reorder ? h("span", { class: "muted small", text: "you can reorder" }) : null);
+      h("span", { class: "muted", text: worker.group?.name ?? "" }));
     const rows = [];
     for (const lane of lanes) {
       const gpu = lane.gpu;
+      const gb = nominalGb(gpu);
+      const shown = laneDays(lane);
       rows.push(h("div", { class: "lane" },
         h("div", { class: "lane-label" },
-          h("div", { class: "gpu-name" }, h("strong", { text: `GPU ${gpu.index}` }), ` ${gpu.name ?? ""}`),
-          h("div", { class: "muted small", text: `${Math.round((gpu.memory_total_mb ?? 0) / 1024)} GB · ${VRAM_LABELS[gpu.vram_class] ?? gpu.vram_class}` }),
-          runningCard(lane)),
-        h("div", { class: "lane-days" }, Array.from({ length: days }, (_, day) => h("div", { class: "day-row" },
+          h("div", { class: "gpu-name", title: gpu.name ?? "" }, h("strong", { text: `GPU ${gpu.index}` }), ` ${trimGpuName(gpu.name)}`),
+          h("div", { class: "muted small", text: gb == null ? "memory unknown" : `${gb} GB` }),
+          runningCard(lane),
+          queueChips(worker, gpu)),
+        h("div", { class: "lane-days" }, shown.map((day) => h("div", { class: "day-row" },
           day ? h("span", { class: "day-label", text: dayLabel(origin, day) }) : null,
-          dayTrack(worker, lane, day, days))))));
+          dayTrack(worker, lane, day, shown.at(-1)))))));
     }
     const waiting = unplaced.length ? h("div", { class: "unplaced" },
       h("span", { class: "muted small", text: worker.status === "offline" ? "Queued while offline:" : "Waiting for enough GPUs:" }),
@@ -253,36 +288,65 @@ export function mountBoard({ api, view, isCurrent, session }) {
       label.style.left = `${tick.x * 100}%`;
       scale.append(label);
     }
-    return h("div", { class: "axis" }, h("div", { class: "axis-pad muted small", text: days > 1 ? `${days} days shown` : "next 24 h" }), scale);
+    return h("div", { class: "axis" }, h("div", { class: "axis-pad muted small", text: days > 1 ? `up to ${days} days` : "next 24 h" }), scale);
+  }
+
+  function setFilter(next) {
+    state.filter = next;
+    saveFilter(next);
+    render();
+  }
+
+  /** The stored filter limited to GPU types present on the board (a stale type must not hide everything). */
+  function activeFilter() {
+    const types = gpuTypes(state.board.workers);
+    return { ...state.filter, gpuTypes: state.filter.gpuTypes.filter((type) => types.includes(type)) };
   }
 
   function renderFilters() {
     const types = gpuTypes(state.board.workers);
-    if (state.filter.gpuType && !types.includes(state.filter.gpuType)) state.filter.gpuType = "";
-    const select = (label, key, choices) => h("label", { class: "field inline" }, h("span", { text: label }),
-      h("select", { onchange: (event) => { state.filter[key] = event.target.value; render(); } },
-        choices.map(([value, text]) => h("option", { value, text, selected: state.filter[key] === value }))));
+    const selected = activeFilter().gpuTypes;
+    const focused = document.activeElement?.dataset?.filter ?? null;
+    const summaryText = !selected.length ? "All GPU types" : selected.length <= 2 ? selected.join(", ") : `${selected.length} GPU types`;
+    const typeMenu = h("details", { class: "multi-select", open: state.typesOpen },
+      h("summary", { "data-filter": "types", "aria-label": `GPU types: ${summaryText}` }, h("span", { text: summaryText })),
+      h("div", { class: "multi-select-menu", role: "group", "aria-label": "GPU types" },
+        types.map((type) => h("label", { class: "check" },
+          h("input", {
+            type: "checkbox", checked: selected.includes(type), "data-filter": `type:${type}`,
+            onchange: () => setFilter({ ...state.filter, gpuTypes: toggleValue(selected, type) }),
+          }), h("span", { text: type }))),
+        selected.length ? h("button", {
+          type: "button", class: "link", text: "Clear", "data-filter": "types-clear",
+          onclick: () => setFilter({ ...state.filter, gpuTypes: [] }),
+        }) : null));
+    typeMenu.addEventListener("toggle", () => { state.typesOpen = typeMenu.open; });
+    const vram = h("div", { class: "toggle-row", role: "group", "aria-label": "VRAM classes" },
+      VRAM_CLASSES.map((cls) => h("button", {
+        type: "button", class: "toggle", text: VRAM_LABELS[cls], "aria-pressed": String(state.filter.vram.includes(cls)),
+        "data-filter": `vram:${cls}`,
+        onclick: () => setFilter({ ...state.filter, vram: toggleValue(state.filter.vram, cls, VRAM_CLASSES) }),
+      })));
     filters.replaceChildren(
-      select("GPU type", "gpuType", [["", "All types"], ...types.map((type) => [type, type])]),
-      select("VRAM", "vram", [["", "Any VRAM"], ...VRAM_CLASSES.map((cls) => [cls, VRAM_LABELS[cls]])]),
+      typeMenu, vram,
       h("span", { class: "legend" },
-        h("span", { class: "legend-item prio-high", text: "high priority" }),
-        h("span", { class: "legend-item assumed", text: "≈ estimated" })));
+        h("span", { class: "legend-item running", text: "running" }),
+        h("span", { class: "legend-item assumed", text: "≈ estimated" }),
+        h("span", { class: "legend-item prio-high", text: "high priority" })));
+    if (focused) filters.querySelector(`[data-filter="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
   }
 
   function renderSummary() {
     const now = state.board.generated_at;
-    const { types, vram } = queueSummary(state.board.workers);
-    const pick = (key, value) => () => { state.filter[key] = state.filter[key] === value ? "" : value; render(); };
-    const rows = (entries, key, labelOf) => entries.map((entry) => h("tr", { class: state.filter[key] === entry.key ? "selected" : "" },
-      h("th", { scope: "row" }, h("button", { type: "button", class: "link", text: labelOf(entry.key), onclick: pick(key, entry.key), title: "Filter the board" })),
-      h("td", { text: entry.tail ? startText(entry.tail.start, now, entry.tail.assumed) : "—", title: entry.tail?.worker ?? "" }),
-      h("td", { text: entry.head ? startText(entry.head.start, now, entry.head.assumed) : "—", title: entry.head?.worker ?? "" }),
-      h("td", { class: "muted", text: entry.tail?.worker ?? "—" })));
-    const head = (first) => h("thead", {}, h("tr", {}, [first, "Shortest queue", "With priority", "Best worker"].map((text) => h("th", { text }))));
-    summary.replaceChildren(
-      h("table", { class: "data-table summary-table" }, head("GPU type"), h("tbody", {}, rows(types, "gpuType", (key) => key))),
-      h("table", { class: "data-table summary-table" }, head("VRAM"), h("tbody", {}, rows(vram, "vram", (key) => VRAM_LABELS[key]))));
+    const types = activeFilter().gpuTypes;
+    const rows = queueSummary(state.board.workers, { gpuTypes: types }).map((entry) => h("tr", {},
+      h("th", { scope: "row", text: VRAM_LABELS[entry.key] }),
+      h("td", {}, entry.workers ? chip(entry.tail?.start ?? null, now, entry.tail?.assumed) : h("span", { class: "muted", text: "no GPUs" })),
+      h("td", {}, entry.workers ? chip(entry.head?.start ?? null, now, entry.head?.assumed) : null),
+      h("td", { class: "muted", text: entry.worker ?? "—" })));
+    summary.replaceChildren(h("table", { class: "data-table summary-table" },
+      h("thead", {}, h("tr", {}, ["VRAM class", "Shortest queue", "Priority", "Best worker"].map((text) => h("th", { text })))),
+      h("tbody", {}, rows)));
   }
 
   function fitLabels() {
@@ -301,7 +365,7 @@ export function mountBoard({ api, view, isCurrent, session }) {
     if (!state.board) return;
     renderFilters();
     renderSummary();
-    const workers = filterWorkers(state.board.workers, state.filter);
+    const workers = filterWorkers(state.board.workers, activeFilter());
     if (!workers.length) {
       timeline.replaceChildren(muted(state.board.workers.length ? "No GPUs match these filters." : "No workers to show."));
       return;

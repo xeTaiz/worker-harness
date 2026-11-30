@@ -201,18 +201,20 @@ sees every worker visible to the caller (§6, incl. personal/ephemeral; admins a
 ```
 {generated_at, assumed_seconds: 3600, horizon_seconds: 604800,
  workers: [{id, name, kind, group: {id, name, kind}, status, revision, can_reorder,
-   gpus: [{index, uuid, name, memory_total_mb, vram_class: "<24"|">=24"|">=48"|">=80", usable, external_busy}],
+  gpus: [{index, uuid, name, memory_total_mb, memory_nominal_gb: int|null,
+          vram_class: "<24"|">=24"|">=48"|">=80", usable, external_busy}],
    jobs: [{job_id, owner: {username}, name, priority: "low"|"normal"|"high", gpu_count,
            gpu_indices: [int],          // actual for starting/running/stopping, projected for queued
            state, queue_position: int|null, start: float, end: float,
            start_assumed: bool, end_assumed: bool,
            expected_seconds: int|null, mine,
            delay: {total_seconds: int, moved_ahead: [{username, moves: int, delay_seconds: int}]}}],
-   new_job: {tail_start: float|null, head_start: float|null, assumed: bool}}]}
+   new_job: [{gpu_name: str|null, vram_class, tail_start: float|null, head_start: float|null, assumed: bool}]}]}
 ```
 Workers are ordered by group name, worker name; `jobs` lists active GPU jobs (by start) then queued jobs
-(by `queue_position`); CPU-only jobs are not on the board. `vram_class` is from `memory_total_mb` in GiB
-(`/1024`; unknown counts as `<24`). `external_busy`: a reported GPU neither claimed by a harness job nor
+(by `queue_position`); CPU-only jobs are not on the board. `memory_nominal_gb` is the marketed size,
+`round(memory_total_mb / 1024)` (half up; drivers report a bit less, e.g. A6000 49140 → 48, 4090 24564 → 24;
+`null` when unknown), and `vram_class` uses its thresholds (unknown counts as `<24`). `external_busy`: a reported GPU neither claimed by a harness job nor
 usable (busy, unknown activity or no UUID).
 Projection (one pure module, shared with QueueBoard ETAs and previews): per-GPU slot simulation of the FIFO
 with head-of-line blocking exactly like dispatch: each queued job starts at the latest of the previous job's
@@ -223,9 +225,13 @@ at `generated_at + assumed_seconds` (`end_assumed`). A queued job without `expec
 that waits on an assumed release or follows an assumed start is `start_assumed` (its end too). Jobs that
 cannot be projected (worker offline, `gpu_count` above the worker's GPU count, or behind such a job) get
 `start = generated_at`, `end = start + duration`, `gpu_indices: []`, both flags true. Jobs beyond
-`horizon_seconds` are still returned; the client splits days. `new_job`: start of a hypothetical 1-GPU job
-of unknown duration appended (`tail_start`) or placed first (`head_start`); `null` when unprojectable;
-`assumed` when either start is assumed or null. `delay`: sum of positive `queue_change_impacts` of the job,
+`horizon_seconds` are still returned; the client splits days. `new_job`: one entry per distinct
+(`gpu_name`, `vram_class`) among the worker's `gpus`, in order of first appearance in `gpus`: start of a
+hypothetical 1-GPU job of unknown duration restricted to the GPU indices of that class (the existing FIFO
+still runs on every GPU), appended after the FIFO (`tail_start`) or placed first (`head_start`); `null`
+when unprojectable; `assumed` when either start is assumed or null. Clients aggregate per VRAM class over
+the matching entries only (a free small GPU never makes a busy large class look available) and show each
+GPU row its own class's entry. `delay`: sum of positive `queue_change_impacts` of the job,
 grouped by the actor of each committed change (`moves` = changes that delayed it), largest first.
 `QueueChange {id, worker_id, job_id, job_name, actor: {username}, from_position, to_position, revision, created_at, impacts}`.
 Reorder rules: shared/named workers any member, personal/ephemeral only the owner; previews expire after 60 s and bind actor + revision.

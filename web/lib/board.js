@@ -21,22 +21,75 @@ export function isDraggable(worker, job) {
   return worker.can_reorder === true && job.state === "queued" && job.queue_position != null;
 }
 
-/** "<24" is its own class; ">=N" filters include every larger class. */
-export function vramMatches(gpuClass, filter) {
-  if (!filter) return true;
-  if (filter === "<24") return gpuClass === "<24";
-  return (VRAM_RANK[gpuClass] ?? -1) >= VRAM_RANK[filter];
+/** "<24" is its own class; ">=N" includes every larger class. */
+export function vramMatches(gpuClass, cls) {
+  if (!cls) return true;
+  if (cls === "<24") return gpuClass === "<24";
+  return (VRAM_RANK[gpuClass] ?? -1) >= VRAM_RANK[cls];
 }
 
-export function gpuMatches(gpu, { gpuType = "", vram = "" } = {}) {
-  return (!gpuType || gpu.name === gpuType) && vramMatches(gpu.vram_class, vram);
+const NAME_NOISE = /\b(?:NVIDIA|GeForce|RTX|Tesla|Workstation Edition|Server Edition|Generation)\b/gi;
+
+/** Display name without vendor/brand noise: "NVIDIA GeForce RTX 3090" → "3090". */
+export function trimGpuName(name) {
+  if (!name) return "";
+  const trimmed = String(name).replace(NAME_NOISE, " ").replace(/\s+/g, " ").trim();
+  return trimmed || String(name).trim();
 }
 
-/** Distinct GPU model names for the type filter. */
+/** Marketed size in GB: drivers report a bit less (A6000: 49140 MiB → 48). Prefers the server's value. */
+export function nominalGb(gpu) {
+  if (Number.isFinite(gpu?.memory_nominal_gb)) return gpu.memory_nominal_gb;
+  const mb = gpu?.memory_total_mb;
+  return Number.isFinite(mb) && mb > 0 ? Math.round(mb / 1024) : null;
+}
+
+/** VRAM class from a nominal size in GB (unknown counts as "<24"), as on the server. */
+export function vramClassOf(gb) {
+  if (gb >= 80) return ">=80";
+  if (gb >= 48) return ">=48";
+  if (gb >= 24) return ">=24";
+  return "<24";
+}
+
+export function gpuVramClass(gpu) {
+  const gb = nominalGb(gpu);
+  return gb == null ? gpu?.vram_class ?? "<24" : vramClassOf(gb);
+}
+
+/**
+ * Filter: `gpuTypes` trimmed names, `vram` classes; each multi-select, empty = all.
+ * A GPU matches when its type is selected and it matches any selected class.
+ */
+export function gpuMatches(gpu, { gpuTypes = [], vram = [] } = {}) {
+  return (!gpuTypes.length || gpuTypes.includes(trimGpuName(gpu.name)))
+    && (!vram.length || vram.some((cls) => vramMatches(gpuVramClass(gpu), cls)));
+}
+
+export const FILTER_KEY = "wh-board-filter";
+
+/** Stored filter (JSON) → `{gpuTypes, vram}` with only known values; garbage → empty filter. */
+export function parseFilter(text) {
+  let raw = null;
+  try { raw = JSON.parse(text ?? "null"); } catch { raw = null; }
+  const strings = (value) => (Array.isArray(value) ? [...new Set(value.filter((item) => typeof item === "string" && item))] : []);
+  return {
+    gpuTypes: strings(raw?.gpuTypes),
+    vram: strings(raw?.vram).filter((cls) => VRAM_CLASSES.includes(cls)),
+  };
+}
+
+/** Toggles `value` in a multi-select list, keeping `order` (if given) for stable storage. */
+export function toggleValue(list, value, order = null) {
+  const next = list.includes(value) ? list.filter((item) => item !== value) : [...list, value];
+  return order ? order.filter((item) => next.includes(item)) : next.sort((a, b) => a.localeCompare(b));
+}
+
+/** Distinct trimmed GPU model names for the type filter. */
 export function gpuTypes(workers) {
   const names = new Set();
-  for (const worker of workers ?? []) for (const gpu of worker.gpus ?? []) if (gpu.name) names.add(gpu.name);
-  return [...names].sort((a, b) => a.localeCompare(b));
+  for (const worker of workers ?? []) for (const gpu of worker.gpus ?? []) if (gpu.name) names.add(trimGpuName(gpu.name));
+  return [...names].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
 }
 
 /** Workers ordered by group then name, GPUs reduced to the filter; workers without matching GPUs drop out. */
@@ -52,6 +105,11 @@ export function dayCount(workers, origin) {
   let last = origin;
   for (const worker of workers ?? []) for (const job of worker.jobs ?? []) if (Number.isFinite(job.end)) last = Math.max(last, job.end);
   return Math.min(MAX_DAYS, Math.max(1, Math.ceil((last - origin) / DAY)));
+}
+
+/** Day rows a lane shows: day 0 always, later days only when the GPU has a job in them. */
+export function laneDays(lane) {
+  return lane.rows.map((row, day) => day).filter((day) => day === 0 || lane.rows[day].length > 0);
 }
 
 /**
@@ -200,36 +258,69 @@ export function jobAriaLabel(job, now) {
   return `${job.name} by ${job.owner?.username ?? "unknown"}, ${job.priority} priority, ${when}`;
 }
 
-function earliest(current, start, worker) {
-  if (start == null) return current;
-  if (current && current.start <= start) return current;
-  return { start, worker: worker.name, assumed: worker.new_job?.assumed === true };
+const byStart = (a, b) => (a ?? Infinity) - (b ?? Infinity);
+
+/** Best `new_job` entry: shortest queue (`tail_start`), tie → earliest `head_start`; null starts last. */
+export function bestEntry(entries) {
+  let best = null;
+  for (const entry of entries ?? []) {
+    if (entry.tail_start == null && entry.head_start == null) continue;
+    if (!best || byStart(entry.tail_start, best.tail_start) < 0
+      || (byStart(entry.tail_start, best.tail_start) === 0 && byStart(entry.head_start, best.head_start) < 0)) best = entry;
+  }
+  return best;
+}
+
+/** The worker's `new_job` entry for one GPU row (its own model and VRAM class). */
+export function laneNewJob(worker, gpu) {
+  return (worker.new_job ?? []).find((entry) => entry.gpu_name === gpu.name && entry.vram_class === gpu.vram_class) ?? null;
 }
 
 /**
- * Shortest queue per GPU type and VRAM class: earliest `new_job.tail_start`
- * (append a 1-GPU job) and `head_start` (placed first, i.e. with priority)
- * over the workers having a matching GPU.
+ * One row per VRAM class: shortest queue (earliest `tail_start`), priority
+ * (earliest `head_start`) and the best worker (shortest queue, tie → earliest
+ * head). Only `new_job` entries of a matching class (and selected GPU type)
+ * count: each is projected on that class's GPUs only, so a free small GPU never
+ * makes a busy large class look available.
  */
-export function queueSummary(workers) {
-  const types = new Map();
-  const vram = new Map(VRAM_CLASSES.map((cls) => [cls, null]));
-  const add = (map, key, worker) => {
-    const entry = map.get(key) ?? { key, workers: 0, tail: null, head: null };
-    entry.workers += 1;
-    entry.tail = earliest(entry.tail, worker.new_job?.tail_start, worker);
-    entry.head = earliest(entry.head, worker.new_job?.head_start, worker);
-    map.set(key, entry);
-  };
-  for (const worker of workers ?? []) {
-    const gpus = worker.gpus ?? [];
-    for (const name of new Set(gpus.map((gpu) => gpu.name).filter(Boolean))) add(types, name, worker);
-    for (const cls of VRAM_CLASSES) if (gpus.some((gpu) => vramMatches(gpu.vram_class, cls))) add(vram, cls, worker);
-  }
-  return {
-    types: [...types.values()].sort((a, b) => a.key.localeCompare(b.key)),
-    vram: [...vram.values()].filter(Boolean),
-  };
+export function queueSummary(workers, { gpuTypes = [] } = {}) {
+  return VRAM_CLASSES.map((cls) => {
+    const entries = (workers ?? []).flatMap((worker) => (worker.new_job ?? [])
+      .filter((entry) => vramMatches(entry.vram_class, cls) && (!gpuTypes.length || gpuTypes.includes(trimGpuName(entry.gpu_name))))
+      .map((entry) => ({ ...entry, worker: worker.name })));
+    const best = bestEntry(entries);
+    const head = entries.filter((entry) => entry.head_start != null).sort((a, b) => a.head_start - b.head_start)[0] ?? null;
+    return {
+      key: cls,
+      workers: new Set(entries.map((entry) => entry.worker)).size,
+      tail: best?.tail_start != null ? { start: best.tail_start, assumed: best.assumed === true } : null,
+      head: head ? { start: head.head_start, assumed: head.assumed === true } : null,
+      worker: best?.worker ?? null,
+    };
+  });
+}
+
+const HOUR = 3600;
+
+/**
+ * Color bucket of a wait in seconds: "now" (≤ 0), "lt3h", "lt8h", "lt1d", then
+ * "d1"…"d7" (whole days waited, capped at 7). null → "none" (cannot be projected).
+ */
+export function waitTone(seconds) {
+  if (seconds == null || !Number.isFinite(seconds)) return "none";
+  if (seconds <= 0) return "now";
+  if (seconds < 3 * HOUR) return "lt3h";
+  if (seconds < 8 * HOUR) return "lt8h";
+  if (seconds < DAY) return "lt1d";
+  return `d${Math.min(MAX_DAYS, Math.floor(seconds / DAY))}`;
+}
+
+/** Chip for a projected start: text ("Now", "≈2h 07m", "—") and color tone. */
+export function waitChip(start, now, assumed = false) {
+  if (start == null) return { text: "—", tone: "none" };
+  const wait = start - now;
+  const prefix = assumed ? "≈" : "";
+  return { text: `${prefix}${wait <= 0 ? "Now" : formatDuration(wait)}`, tone: waitTone(wait) };
 }
 
 function queueOrder(jobs) {

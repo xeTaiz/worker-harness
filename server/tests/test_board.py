@@ -25,6 +25,7 @@ from wh_server.services.board_projection import (
     Resources,
     RunningClaim,
     new_job,
+    nominal_gb,
     project,
     start_delays,
     vram_class,
@@ -103,17 +104,34 @@ def test_new_job_tail_and_head() -> None:
     assert (unknown.tail_start, unknown.head_start, unknown.assumed) == (NOW + 100 + H, NOW + 100, True)
     assert new_job(NOW, Resources(False, (0,)), [], []).tail_start is None
 
+def test_new_job_restricted_to_a_gpu_class() -> None:
+    # mixed worker: GPU 0 small and idle, GPU 1 large and busy until NOW+500
+    running = [RunningClaim("r", (1,), NOW, 500)]
+    small = new_job(NOW, TWO, running, [], (0,))
+    large = new_job(NOW, TWO, running, [], (1,))
+    assert (small.tail_start, small.head_start, small.assumed) == (NOW, NOW, False)
+    assert (large.tail_start, large.head_start, large.assumed) == (NOW + 500, NOW + 500, False)
+    # the FIFO still runs on every GPU: a queued small job takes GPU 0 first
+    queued = [PendingRequest("a", 1, 300)]
+    small_behind = new_job(NOW, TWO, running, queued, (0,))
+    assert (small_behind.tail_start, small_behind.head_start) == (NOW + 300, NOW)
+    # a class without GPUs on an online worker is unprojectable
+    assert new_job(NOW, TWO, running, [], (7,)).tail_start is None
+
 def test_start_delays_skip_blocked() -> None:
     a = Placement(NOW, NOW + 1, False, False, (0,))
     later = Placement(NOW + 5, NOW + 6, False, False, (0,))
     blocked = Placement(NOW, NOW, True, True, (), blocked=True)
     assert start_delays({"a": a, "b": a}, {"a": later, "b": blocked}, ["a", "b"]) == {"a": 5.0}
 
-def test_vram_class_boundaries() -> None:
-    gib = 1024
-    assert [vram_class(x * gib) for x in (23.9, 24, 47.9, 48, 79.9, 80, 141)] == [
-        "<24", ">=24", ">=24", ">=48", ">=48", ">=80", ">=80"]
-    assert vram_class(None) == "<24"
+def test_vram_class_uses_nominal_size() -> None:
+    # real memory_total_mb reports: 3060/A2000, 4090, 3090/L4, A6000 Ada, A6000, A100 80GB, PRO 6000 Blackwell
+    reported = (12282, 24564, 24576, 48935, 49140, 81920, 97887)
+    assert [nominal_gb(mb) for mb in reported] == [12, 24, 24, 48, 48, 80, 96]
+    assert [vram_class(mb) for mb in reported] == ["<24", ">=24", ">=24", ">=48", ">=48", ">=80", ">=80"]
+    # rounding boundary: 23.5 GiB is nominally 24, just below is 23
+    assert (vram_class(23.5 * 1024), vram_class(23.5 * 1024 - 1)) == (">=24", "<24")
+    assert (nominal_gb(None), nominal_gb(0), vram_class(None)) == (None, None, "<24")
 
 # ── Route ─────────────────────────────────────────────────────────────
 
@@ -146,7 +164,8 @@ async def test_anonymous_board_shows_shared_only(deps: Deps, control: httpx.Asyn
     (worker,) = board["workers"]
     assert worker["id"] == shared and worker["group"]["name"] == "shared" and worker["can_reorder"] is False
     assert worker["gpus"][0] == {"index": 0, "uuid": "GPU-0", "name": "A100", "memory_total_mb": 81920,
-                                 "vram_class": ">=80", "usable": False, "external_busy": False}
+                                 "memory_nominal_gb": 80, "vram_class": ">=80", "usable": False,
+                                 "external_busy": False}
     running, queued = worker["jobs"]
     now = deps.clock()
     assert running["state"] in ("starting", "running") and running["gpu_indices"] == [0]
@@ -157,7 +176,8 @@ async def test_anonymous_board_shows_shared_only(deps: Deps, control: httpx.Asyn
     assert not queued["start_assumed"] and not queued["end_assumed"]
     assert all(job["mine"] is False and "command" not in job for job in worker["jobs"])
     assert queued["delay"] == {"total_seconds": 0, "moved_ahead": []}
-    assert worker["new_job"] == {"tail_start": queued["end"], "head_start": running["end"], "assumed": False}
+    assert worker["new_job"] == [{"gpu_name": "A100", "vram_class": ">=80", "tail_start": queued["end"],
+                                  "head_start": running["end"], "assumed": False}]
     assert now <= running["end"]
 
 async def test_signed_in_board_shows_visible_workers(deps: Deps, control: httpx.AsyncClient,
@@ -220,14 +240,44 @@ async def test_delay_stats_aggregate_by_actor(deps: Deps, control: httpx.AsyncCl
 async def test_board_gpu_vram_classes_and_external_busy(deps: Deps, control: httpx.AsyncClient,
                                                         setup: dict[str, Any]) -> None:
     worker = await add_worker(deps, group_id=setup["shared"], gpus=0)
-    sizes = (23.9, 24, 48, 80)
-    gpus = [{**gpu(i), "memory_total_mb": size * 1024} for i, size in enumerate(sizes)]
+    sizes = (12282, 24564, 49140, 81920)
+    gpus = [{**gpu(i), "memory_total_mb": size} for i, size in enumerate(sizes)]
     gpus[3] = {**gpus[3], "busy": True, "workload_process_count": 1}
     await set_gpus(deps, worker, gpus)
     entry = _worker(await _board(control), worker)
+    assert [g["memory_nominal_gb"] for g in entry["gpus"]] == [12, 24, 48, 80]
     assert [g["vram_class"] for g in entry["gpus"]] == ["<24", ">=24", ">=48", ">=80"]
     assert [g["external_busy"] for g in entry["gpus"]] == [False, False, False, True]
-    assert entry["new_job"] == {"tail_start": deps.clock(), "head_start": deps.clock(), "assumed": False}
+    now = deps.clock()
+    assert entry["new_job"] == [
+        {"gpu_name": "A100", "vram_class": "<24", "tail_start": now, "head_start": now, "assumed": False},
+        {"gpu_name": "A100", "vram_class": ">=24", "tail_start": now, "head_start": now, "assumed": False},
+        {"gpu_name": "A100", "vram_class": ">=48", "tail_start": now, "head_start": now, "assumed": False},
+        {"gpu_name": "A100", "vram_class": ">=80", "tail_start": now + 3600, "head_start": now + 3600,
+         "assumed": True},
+    ]
+
+async def test_mixed_worker_new_job_per_gpu_class(deps: Deps, control: httpx.AsyncClient,
+                                                  setup: dict[str, Any]) -> None:
+    """KW61633-like worker: the large GPU runs a job, the small one is idle. The large class must
+    not look free because of the small GPU."""
+    worker = await add_worker(deps, group_id=setup["shared"], gpus=0)
+    large = {**gpu(0), "name": "NVIDIA RTX PRO 5000 Blackwell", "memory_total_mb": 48935}
+    small = {**gpu(1), "name": "NVIDIA RTX A2000 12GB", "memory_total_mb": 12282}
+    await set_gpus(deps, worker, [large, small])
+    script_runner(deps, "launch", RUNNING)
+    await submit(deps, setup["alice"], worker, gpu_count=1, expected_seconds=500)
+    entry = _worker(await _board(control), worker)
+    (running,) = entry["jobs"]
+    assert running["gpu_indices"] == [0]
+    now = deps.clock()
+    assert entry["new_job"] == [
+        {"gpu_name": "NVIDIA RTX PRO 5000 Blackwell", "vram_class": ">=48",
+         "tail_start": running["end"], "head_start": running["end"], "assumed": False},
+        {"gpu_name": "NVIDIA RTX A2000 12GB", "vram_class": "<24", "tail_start": now, "head_start": now,
+         "assumed": False},
+    ]
+    assert running["end"] > now
 
 async def test_offline_worker_projects_queued_jobs_at_now(deps: Deps, control: httpx.AsyncClient,
                                                           setup: dict[str, Any]) -> None:
@@ -238,4 +288,5 @@ async def test_offline_worker_projects_queued_jobs_at_now(deps: Deps, control: h
     now = deps.clock()
     assert (job["start"], job["end"], job["gpu_indices"]) == (now, now + 60, [])
     assert job["start_assumed"] and job["end_assumed"]
-    assert entry["new_job"] == {"tail_start": None, "head_start": None, "assumed": True}
+    assert entry["new_job"] == [
+        {"gpu_name": "A100", "vram_class": ">=80", "tail_start": None, "head_start": None, "assumed": True}]

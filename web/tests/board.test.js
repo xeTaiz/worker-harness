@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
-  blockLabel, DAY, dayCount, delaySummary, dropPosition, filterWorkers, gpuTypes, isDraggable, jobDetails, labelMode,
-  MAX_DAYS, previewImpacts, queueSummary, splitInterval, stepPosition, timeTicks, userHue, USER_HUES, vramMatches, workerLanes,
+  bestEntry, blockLabel, DAY, dayCount, delaySummary, dropPosition, filterWorkers, gpuTypes, gpuVramClass, isDraggable,
+  jobDetails, labelMode, laneDays, laneNewJob, MAX_DAYS, nominalGb, parseFilter, previewImpacts, queueSummary, splitInterval,
+  stepPosition, timeTicks, toggleValue, trimGpuName, userHue, USER_HUES, vramClassOf, vramMatches, waitChip, waitTone, workerLanes,
 } from "../lib/board.js";
 
 const T0 = 1_800_000_000;
@@ -21,7 +22,8 @@ function gpu(index, name, memoryMb, vramClass) {
 function worker(overrides) {
   return {
     id: "w", name: "w", kind: "shared", group: { id: "g", name: "g", kind: "shared" }, status: "online", revision: 1,
-    can_reorder: true, gpus: [gpu(0, "A100", 81920, ">=80")], jobs: [], new_job: { tail_start: T0, head_start: T0, assumed: false },
+    can_reorder: true, gpus: [gpu(0, "A100", 81920, ">=80")], jobs: [],
+    new_job: [{ gpu_name: "A100", vram_class: ">=80", tail_start: T0, head_start: T0, assumed: false }],
     ...overrides,
   };
 }
@@ -120,12 +122,55 @@ describe("labels", () => {
   });
 });
 
+describe("laneDays", () => {
+  test("day 1 always, later days only when the GPU has a job in them", () => {
+    const w = worker({
+      gpus: [gpu(0, "A100", 81920, ">=80"), gpu(1, "A100", 81920, ">=80"), gpu(2, "A100", 81920, ">=80")],
+      jobs: [
+        job({ job_id: "long", gpu_indices: [0], start: T0 + 3600, end: T0 + DAY + 3600 }),
+        job({ job_id: "gap", gpu_indices: [1], start: T0 + 3 * DAY, end: T0 + 3 * DAY + 60 }),
+      ],
+    });
+    const { lanes } = workerLanes(w, T0, 5);
+    expect(lanes.map(laneDays)).toEqual([[0, 1], [0, 3], [0]]);
+    expect(laneDays({ rows: [[]] })).toEqual([0]);
+  });
+});
+
+describe("GPU names and VRAM", () => {
+  test("vendor and brand noise is trimmed", () => {
+    expect(trimGpuName("NVIDIA GeForce RTX 3090")).toBe("3090");
+    expect(trimGpuName("NVIDIA RTX A6000")).toBe("A6000");
+    expect(trimGpuName("NVIDIA RTX A2000 12GB")).toBe("A2000 12GB");
+    expect(trimGpuName("NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition")).toBe("PRO 6000 Blackwell Max-Q");
+    expect(trimGpuName("NVIDIA RTX 6000 Ada Generation")).toBe("6000 Ada");
+    expect(trimGpuName("NVIDIA A100-SXM4-80GB")).toBe("A100-SXM4-80GB");
+    expect(trimGpuName("Tesla V100-PCIE-32GB")).toBe("V100-PCIE-32GB");
+    expect(trimGpuName("NVIDIA GeForce RTX 4090")).toBe("4090");
+    expect(trimGpuName("NVIDIA")).toBe("NVIDIA");
+    expect(trimGpuName(null)).toBe("");
+  });
+
+  test("nominal size from reported MiB, class on the nominal size", () => {
+    const reported = [12282, 24564, 24576, 48935, 49140, 81920, 97887];
+    expect(reported.map((mb) => nominalGb({ memory_total_mb: mb }))).toEqual([12, 24, 24, 48, 48, 80, 96]);
+    expect(reported.map((mb) => vramClassOf(nominalGb({ memory_total_mb: mb })))).toEqual(["<24", ">=24", ">=24", ">=48", ">=48", ">=80", ">=80"]);
+    expect([23, 24, 47, 48, 79, 80].map(vramClassOf)).toEqual(["<24", ">=24", ">=24", ">=48", ">=48", ">=80"]);
+    expect(nominalGb({ memory_total_mb: 49140, memory_nominal_gb: 48 })).toBe(48);
+    expect(nominalGb({ memory_total_mb: null })).toBeNull();
+    // an older server classed the A6000 ">=24": the client uses the nominal size
+    expect(gpuVramClass({ memory_total_mb: 49140, vram_class: ">=24" })).toBe(">=48");
+    expect(gpuVramClass({ memory_total_mb: null, vram_class: "<24" })).toBe("<24");
+  });
+});
+
 describe("filters", () => {
   const workers = [
-    worker({ id: "b", name: "beta", gpus: [gpu(0, "RTX 4090", 24564, ">=24"), gpu(1, "RTX 3060", 12288, "<24")] }),
-    worker({ id: "a", name: "alpha", gpus: [gpu(0, "A100", 81920, ">=80")] }),
-    worker({ id: "c", name: "gamma", gpus: [gpu(0, "L40S", 46068, ">=24")] }),
+    worker({ id: "b", name: "beta", gpus: [gpu(0, "NVIDIA GeForce RTX 4090", 24564, ">=24"), gpu(1, "NVIDIA GeForce RTX 3060", 12288, "<24")] }),
+    worker({ id: "a", name: "alpha", gpus: [gpu(0, "NVIDIA A100-SXM4-80GB", 81920, ">=80")] }),
+    worker({ id: "c", name: "gamma", gpus: [gpu(0, "NVIDIA RTX A6000", 49140, ">=48")] }),
   ];
+  const names = (list) => list.map((w) => [w.name, w.gpus.map((g) => trimGpuName(g.name))]);
 
   test("VRAM classes: <24 exact, >=N inclusive", () => {
     expect(vramMatches("<24", "<24")).toBe(true);
@@ -135,30 +180,90 @@ describe("filters", () => {
     expect(vramMatches("<24", "")).toBe(true);
   });
 
-  test("filtering keeps matching GPUs, drops empty workers, sorts by group/name", () => {
-    expect(gpuTypes(workers)).toEqual(["A100", "L40S", "RTX 3060", "RTX 4090"]);
+  test("type list uses trimmed names", () => {
+    expect(gpuTypes(workers)).toEqual(["3060", "4090", "A100-SXM4-80GB", "A6000"]);
+  });
+
+  test("multi-select: none = all, any selected type and any selected class", () => {
     expect(filterWorkers(workers).map((w) => w.name)).toEqual(["alpha", "beta", "gamma"]);
-    const big = filterWorkers(workers, { vram: ">=24" });
-    expect(big.map((w) => [w.name, w.gpus.map((g) => g.name)])).toEqual([["alpha", ["A100"]], ["beta", ["RTX 4090"]], ["gamma", ["L40S"]]]);
-    expect(filterWorkers(workers, { gpuType: "A100", vram: "<24" })).toEqual([]);
+    expect(filterWorkers(workers, { gpuTypes: [], vram: [] }).map((w) => w.name)).toEqual(["alpha", "beta", "gamma"]);
+    expect(names(filterWorkers(workers, { vram: [">=48"] }))).toEqual([["alpha", ["A100-SXM4-80GB"]], ["gamma", ["A6000"]]]);
+    expect(names(filterWorkers(workers, { vram: ["<24", ">=80"] }))).toEqual([["alpha", ["A100-SXM4-80GB"]], ["beta", ["3060"]]]);
+    expect(names(filterWorkers(workers, { gpuTypes: ["4090", "A6000"] }))).toEqual([["beta", ["4090"]], ["gamma", ["A6000"]]]);
+    expect(names(filterWorkers(workers, { gpuTypes: ["4090", "A6000"], vram: [">=48"] }))).toEqual([["gamma", ["A6000"]]]);
+    expect(filterWorkers(workers, { gpuTypes: ["A100-SXM4-80GB"], vram: ["<24"] })).toEqual([]);
+  });
+
+  test("toggling and stored filters", () => {
+    expect(toggleValue([], ">=48", ["<24", ">=24", ">=48", ">=80"])).toEqual([">=48"]);
+    expect(toggleValue([">=48"], "<24", ["<24", ">=24", ">=48", ">=80"])).toEqual(["<24", ">=48"]);
+    expect(toggleValue(["<24", ">=48"], "<24", ["<24", ">=24", ">=48", ">=80"])).toEqual([">=48"]);
+    expect(toggleValue(["A6000"], "4090")).toEqual(["4090", "A6000"]);
+    expect(parseFilter(JSON.stringify({ gpuTypes: ["4090", 3, "4090"], vram: [">=48", "huge"] }))).toEqual({ gpuTypes: ["4090"], vram: [">=48"] });
+    expect(parseFilter("{not json")).toEqual({ gpuTypes: [], vram: [] });
+    expect(parseFilter(null)).toEqual({ gpuTypes: [], vram: [] });
   });
 });
 
-describe("queueSummary", () => {
-  test("earliest tail and head start per GPU type and VRAM class", () => {
+describe("queue summary", () => {
+  const entry = (gpu_name, vram_class, tail_start, head_start, assumed = false) => ({ gpu_name, vram_class, tail_start, head_start, assumed });
+
+  test("best entry: shortest queue, tie → earliest head, unprojectable last", () => {
+    const a = entry("X", "<24", T0 + 100, T0 + 50);
+    const b = entry("X", "<24", T0 + 100, T0 + 10);
+    const c = entry("X", "<24", T0 + 200, T0);
+    expect(bestEntry([a, b, c])).toBe(b);
+    expect(bestEntry([c, a])).toBe(a);
+    expect(bestEntry([entry("X", "<24", null, null), c])).toBe(c);
+    expect(bestEntry([entry("X", "<24", null, null)])).toBeNull();
+    expect(bestEntry([])).toBeNull();
+  });
+
+  test("one row per VRAM class; a free small GPU does not make a mixed worker's large class look free", () => {
     const workers = [
-      worker({ name: "a", gpus: [gpu(0, "A100", 81920, ">=80")], new_job: { tail_start: T0 + 500, head_start: T0 + 100, assumed: false } }),
-      worker({ name: "b", gpus: [gpu(0, "A100", 81920, ">=80"), gpu(1, "RTX 3060", 12288, "<24")], new_job: { tail_start: T0 + 200, head_start: T0 + 150, assumed: true } }),
-      worker({ name: "c", gpus: [gpu(0, "RTX 3060", 12288, "<24")], new_job: { tail_start: null, head_start: null, assumed: true } }),
+      worker({ name: "mixed", new_job: [entry("NVIDIA RTX PRO 5000 Blackwell", ">=48", T0 + 7200, T0 + 3600), entry("NVIDIA RTX A2000 12GB", "<24", T0, T0)] }),
+      worker({ name: "a6000", new_job: [entry("NVIDIA RTX A6000", ">=48", T0 + 7200, T0 + 1800, true)] }),
+      worker({ name: "a100", new_job: [entry("NVIDIA A100-SXM4-80GB", ">=80", T0 + 9000, T0 + 9000)] }),
+      worker({ name: "off", new_job: [entry("NVIDIA GeForce RTX 3090", ">=24", null, null, true)] }),
     ];
-    const { types, vram } = queueSummary(workers);
-    const a100 = types.find((t) => t.key === "A100");
-    expect(a100).toMatchObject({ workers: 2, tail: { start: T0 + 200, worker: "b", assumed: true }, head: { start: T0 + 100, worker: "a", assumed: false } });
-    const rtx = types.find((t) => t.key === "RTX 3060");
-    expect(rtx.tail.worker).toBe("b");
-    expect(vram.map((v) => v.key)).toEqual(["<24", ">=24", ">=48", ">=80"]);
-    expect(vram.find((v) => v.key === ">=24").tail.start).toBe(T0 + 200);
-    expect(queueSummary([worker({ gpus: [gpu(0, "X", 8000, "<24")], new_job: { tail_start: null, head_start: null } })]).types[0].tail).toBeNull();
+    const rows = queueSummary(workers);
+    expect(rows.map((row) => row.key)).toEqual(["<24", ">=24", ">=48", ">=80"]);
+    const [small, mid, large, huge] = rows;
+    expect(small).toEqual({ key: "<24", workers: 1, tail: { start: T0, assumed: false }, head: { start: T0, assumed: false }, worker: "mixed" });
+    // ">=24" includes larger classes but not "<24": the A2000 never counts
+    expect(mid.tail.start).toBe(T0 + 7200);
+    expect(mid.workers).toBe(4);
+    // tie on the shortest queue → the worker with the earlier priority start wins
+    expect(large).toEqual({ key: ">=48", workers: 3, tail: { start: T0 + 7200, assumed: true }, head: { start: T0 + 1800, assumed: true }, worker: "a6000" });
+    expect(huge).toEqual({ key: ">=80", workers: 1, tail: { start: T0 + 9000, assumed: false }, head: { start: T0 + 9000, assumed: false }, worker: "a100" });
+    // type filter narrows the entries
+    expect(queueSummary(workers, { gpuTypes: ["PRO 5000 Blackwell"] })[2].worker).toBe("mixed");
+    expect(queueSummary(workers, { gpuTypes: ["3090"] })[1]).toEqual({ key: ">=24", workers: 1, tail: null, head: null, worker: null });
+    expect(queueSummary([])[0]).toEqual({ key: "<24", workers: 0, tail: null, head: null, worker: null });
+  });
+
+  test("lane entry matches the GPU's model and class", () => {
+    const w = worker({ new_job: [entry("A", "<24", T0, T0), entry("B", ">=48", T0 + 5, T0 + 1)] });
+    expect(laneNewJob(w, { name: "B", vram_class: ">=48" }).tail_start).toBe(T0 + 5);
+    expect(laneNewJob(w, { name: "C", vram_class: "<24" })).toBeNull();
+  });
+});
+
+describe("wait chips", () => {
+  const H = 3600;
+  test("color buckets at the boundaries", () => {
+    expect([-5, 0, 1, 3 * H - 1, 3 * H, 8 * H - 1, 8 * H, DAY - 1, DAY].map(waitTone))
+      .toEqual(["now", "now", "lt3h", "lt3h", "lt8h", "lt8h", "lt1d", "lt1d", "d1"]);
+    expect([2 * DAY - 1, 2 * DAY, 6 * DAY, 7 * DAY - 1, 7 * DAY, 30 * DAY].map(waitTone))
+      .toEqual(["d1", "d2", "d6", "d6", "d7", "d7"]);
+    expect(waitTone(null)).toBe("none");
+  });
+
+  test("chip text: Now, duration, assumed and unknown", () => {
+    expect(waitChip(T0 - 10, T0)).toEqual({ text: "Now", tone: "now" });
+    expect(waitChip(T0 + 2 * H + 7 * 60, T0, true)).toEqual({ text: "≈2h 07m", tone: "lt3h" });
+    expect(waitChip(T0 + DAY + 3 * H, T0)).toEqual({ text: "1d 3h", tone: "d1" });
+    expect(waitChip(null, T0, true)).toEqual({ text: "—", tone: "none" });
   });
 });
 

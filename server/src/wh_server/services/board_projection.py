@@ -37,6 +37,8 @@ class PendingRequest:
     job_id: str
     gpu_count: int
     expected_seconds: float | None
+    # Only these GPU indices may be used (None: any GPU of the worker).
+    gpu_subset: tuple[int, ...] | None = None
 
 @dataclass(frozen=True)
 class Resources:
@@ -96,14 +98,15 @@ def project(
     for request in pending:
         known = _duration(request.expected_seconds)
         duration = known if known is not None else float(assumed_seconds)
-        if blocked or request.gpu_count > len(free):
+        pool = free if request.gpu_subset is None else {i: free[i] for i in request.gpu_subset if i in free}
+        if blocked or request.gpu_count > len(pool):
             blocked = True
             placements[request.job_id] = Placement(now, now + duration, True, True, (), blocked=True)
             continue
         count = max(request.gpu_count, 0)
-        times = sorted(time for time, _ in free.values())
+        times = sorted(time for time, _ in pool.values())
         start = max(admission, times[count - 1]) if count else admission
-        chosen = tuple(index for index in sorted(free) if free[index][0] <= start)[:count]
+        chosen = tuple(index for index in sorted(pool) if pool[index][0] <= start)[:count]
         start_assumed = admission_assumed or any(free[index][1] for index in chosen)
         end_assumed = start_assumed or known is None
         end = start + duration
@@ -120,11 +123,13 @@ def new_job(
     resources: Resources,
     running: list[RunningClaim],
     pending: list[PendingRequest],
+    gpu_indices: tuple[int, ...] | None = None,
     *,
     assumed_seconds: float = ASSUMED_SECONDS,
 ) -> NewJob:
-    """Where a new 1-GPU job (unknown duration) would start at the tail and at the head."""
-    probe = PendingRequest(NEW_JOB_ID, 1, None)
+    """Where a new 1-GPU job (unknown duration) would start at the tail and at the head
+    of the FIFO, using only ``gpu_indices`` (default: any GPU of the worker)."""
+    probe = PendingRequest(NEW_JOB_ID, 1, None, gpu_indices)
     starts: list[float | None] = []
     assumed = False
     for order in (pending + [probe], [probe] + pending):
@@ -148,13 +153,20 @@ def start_delays(
             result[job_id] = new.start - old.start
     return result
 
+def nominal_gb(memory_total_mb: float | None) -> int | None:
+    """Marketed size in GB: drivers report usable memory slightly below the nominal
+    size (A6000: 49140 MiB, 4090: 24564 MiB), so round to the nearest GiB."""
+    if memory_total_mb is None or memory_total_mb <= 0:
+        return None
+    return int(memory_total_mb / 1024 + 0.5)  # half up, like the web client's Math.round
+
 def vram_class(memory_total_mb: float | None) -> str:
-    """``<24`` / ``>=24`` / ``>=48`` / ``>=80`` GiB (unknown memory counts as ``<24``)."""
-    gib = (memory_total_mb or 0) / 1024
-    if gib >= 80:
+    """``<24`` / ``>=24`` / ``>=48`` / ``>=80`` on the nominal size (unknown memory counts as ``<24``)."""
+    nominal = nominal_gb(memory_total_mb) or 0
+    if nominal >= 80:
         return ">=80"
-    if gib >= 48:
+    if nominal >= 48:
         return ">=48"
-    if gib >= 24:
+    if nominal >= 24:
         return ">=24"
     return "<24"
