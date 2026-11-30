@@ -1,11 +1,12 @@
 // Offline shell only. Network first so a deploy is visible on the next load;
 // the cache is a fallback. API, auth and install traffic is never cached;
 // tunnels and notebooks live on their own origins, outside this worker's scope.
-const CACHE = "wh-shell-v1";
+const CACHE = "wh-shell-v2";
 const SHELL = [
   "/", "/index.html", "/app.css", "/app.js", "/manifest.webmanifest", "/icon.svg",
   "/admin/", "/admin/index.html", "/admin/admin.js",
-  "/lib/api.js", "/lib/dom.js", "/lib/format.js", "/lib/models.js", "/lib/session.js", "/lib/shell.js",
+  "/lib/api.js", "/lib/board.js", "/lib/board-view.js", "/lib/dom.js", "/lib/format.js", "/lib/models.js",
+  "/lib/session.js", "/lib/shell.js", "/lib/theme.js", "/lib/theme-init.js",
 ];
 const SHELL_PATHS = new Set(SHELL);
 

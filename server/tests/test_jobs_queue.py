@@ -1,4 +1,4 @@
-"""Jobs, dispatch, reconciliation, idle handoff, queue reorder, usage and board (CONTRACTS §4.4, §6)."""
+"""Jobs, dispatch, reconciliation, idle handoff, queue reorder, usage (CONTRACTS §4.4, §6)."""
 
 from __future__ import annotations
 
@@ -21,7 +21,6 @@ from wh_server.services import jobs as jobs_service
 from wh_server.services import reconcile, runner_staging
 from wh_server.services import usage as usage_service
 from wh_server.services import workers as workers_service
-from wh_server.services.queue import PendingRequest, Resources, RunningClaim, estimate_starts
 from wh_server.ports import TransportResult
 from wh_server.testing.fakes import FakeClock, FakeWorkerTransport
 
@@ -442,38 +441,6 @@ async def test_no_idle_handoff_on_private_workers(
     await reconcile.reconcile_once(deps)
     assert (await jobs_repo.get_job(deps.db, job["id"]))["state"] == "running"
 
-# ── Estimator ─────────────────────────────────────────────────────────
-
-def test_estimator_fifo_cases() -> None:
-    now = 1000.0
-    res = Resources(online=True, gpu_count=2)
-    running = [RunningClaim("r", (0,), started_at=900.0, expected_seconds=300.0)]  # frees at 1200
-    pending = [PendingRequest("a", 2, 100.0), PendingRequest("b", 1, 50.0), PendingRequest("c", 1, None)]
-    starts = estimate_starts(now, res, running, pending)
-    assert starts == {"a": 1200.0, "b": 1300.0, "c": 1300.0}
-
-    # an empty worker admits the head now; a later head never starts before an earlier one
-    assert estimate_starts(now, res, [], [PendingRequest("a", 1, 10.0), PendingRequest("b", 1, 10.0)]) == {
-        "a": now, "b": now}
-
-    # unknown release (no estimate) blocks every later start
-    unknown = [RunningClaim("r", (0, 1), started_at=900.0, expected_seconds=None)]
-    assert estimate_starts(now, res, unknown, [PendingRequest("a", 1, 10.0), PendingRequest("b", 0, 1.0)]) == {
-        "a": None, "b": None}
-
-    # overrun, offline, too many GPUs, external busy
-    overrun = [RunningClaim("r", (0, 1), started_at=0.0, expected_seconds=10.0)]
-    assert estimate_starts(now, res, overrun, [PendingRequest("a", 1, 1.0)]) == {"a": None}
-    assert estimate_starts(now, Resources(False, 2), [], [PendingRequest("a", 1, 1.0)]) == {"a": None}
-    assert estimate_starts(now, res, [], [PendingRequest("a", 3, 1.0)]) == {"a": None}
-    busy = Resources(True, 2, frozenset({1}))
-    assert estimate_starts(now, busy, [], [PendingRequest("a", 1, 5.0), PendingRequest("b", 2, 1.0)]) == {
-        "a": now, "b": None}
-
-    # a job without an estimate holds its GPU forever
-    assert estimate_starts(now, Resources(True, 1), [], [PendingRequest("a", 1, None), PendingRequest("b", 1, 1.0)]) == {
-        "a": now, "b": None}
-
 # ── Queue board and reorder ───────────────────────────────────────────
 
 async def _busy_queue(deps: Deps, setup: dict[str, Any]) -> tuple[str, dict[str, Any], dict[str, Any], dict[str, Any]]:
@@ -568,7 +535,7 @@ async def test_reorder_permission_on_personal_worker(deps: Deps, control: httpx.
     assert (ok.json()["job_id"], ok.json()["from_position"]) == (second["id"], 2)
     assert first["state"] == "queued"
 
-# ── Usage and board ───────────────────────────────────────────────────
+# ── Usage ─────────────────────────────────────────────────────────────
 
 def test_usage_math() -> None:
     rows = [
@@ -596,23 +563,6 @@ async def test_usage_endpoint(deps: Deps, clock: FakeClock, control: httpx.Async
     report = (await control.get("/api/v1/usage", headers=bearer(token))).json()
     assert report["per_user"][0]["gpu_seconds"] == 100.0
     assert report["per_worker"][0]["worker_id"] == worker
-
-async def test_public_board_lists_only_shared_without_commands(
-    deps: Deps, control: httpx.AsyncClient, setup: dict[str, Any]
-) -> None:
-    alice = setup["alice"]
-    shared = await add_worker(deps, group_id=setup["shared"], gpus=0, name="shared1")
-    personal = await groups_repo.get_personal_group(deps.db, alice["id"])
-    private = await add_worker(deps, group_id=personal["id"], kind="personal", owner=alice["id"], name="laptop")
-    await submit(deps, alice, shared, gpu_count=1)
-    await submit(deps, alice, private, gpu_count=1)
-    response = await control.get("/api/v1/board")
-    assert response.status_code == 200
-    cards = response.json()
-    assert [card["worker"]["id"] for card in cards] == [shared]
-    assert cards[0]["worker"]["group"]["name"] == "shared"
-    (entry,) = cards[0]["queue"]["entries"]
-    assert "command" not in entry and entry["mine"] is False and entry["owner"] == {"username": "alice"}
 
 # ── Review fixes: ambiguous launches (R2) ─────────────────────────────
 
@@ -673,7 +623,8 @@ async def test_dispatch_forecast_and_view_share_gpu_eligibility(
     view = (await control.get(f"/api/v1/workers/{worker}", headers=bearer(token))).json()
     assert [g["usable"] for g in view["gpus"]] == [False, False]
     board = (await control.get(f"/api/v1/workers/{worker}/queue", headers=bearer(token))).json()
-    assert board["entries"][0]["eta_start"] is None  # forecast agrees with dispatch
+    entry = board["entries"][0]  # forecast agrees with dispatch: no GPU is free before the assumed release
+    assert entry["eta_start"] == deps.clock() + 3600 and entry["eta_assumed"] is True
 
     await set_gpus(deps, worker, [gpu(0, busy=True, procs=1), gpu(1)])
     view = (await control.get(f"/api/v1/workers/{worker}", headers=bearer(token))).json()

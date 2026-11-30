@@ -1,11 +1,9 @@
-"""Queue boards, ETA forecasts and audited reordering (CONTRACTS §4.4, ARCHITECTURE §9).
+"""Queue boards, ETA forecasts, the job board and audited reordering (CONTRACTS §4.4, ARCHITECTURE §9).
 
-The estimator is a pure strict-FIFO simulation (ported from the multi-user
-branch): queued jobs are admitted in order on the lowest free GPU slots, a
-head that cannot be forecast makes every later start unknown, and unknown
-release times never imply free capacity. Reorders are two-step: a preview
-binds actor, worker revision and the forecast delays it causes; a commit by
-the same actor within 60 s at the same revision applies it and records the
+Every forecast (QueueBoard ETAs, reorder previews, the per-GPU job board) comes
+from the one pure projection in ``board_projection``. Reorders are two-step: a
+preview binds actor, worker revision and the forecast delays it causes; a commit
+by the same actor within 60 s at the same revision applies it and records the
 change with its impacts.
 """
 
@@ -23,90 +21,12 @@ from ..repos import groups as groups_repo
 from ..repos import jobs as jobs_repo
 from ..repos import queue as queue_repo
 from ..repos import workers as workers_repo
+from . import board_projection as projection
 from . import dispatch, gpu_eligibility
 from . import workers as workers_service
 
 PREVIEW_TTL_SECONDS = 60.0
 BOARD_STATES = ("queued", "starting", "running", "stopping")
-
-# ── Estimator (pure) ──────────────────────────────────────────────────
-
-@dataclass(frozen=True)
-class RunningClaim:
-    job_id: str
-    gpu_slots: tuple[int, ...]
-    started_at: float
-    expected_seconds: float | None
-
-@dataclass(frozen=True)
-class PendingRequest:
-    job_id: str
-    gpu_count: int
-    expected_seconds: float | None
-
-@dataclass(frozen=True)
-class Resources:
-    online: bool
-    gpu_count: int
-    external_busy: frozenset[int] = frozenset()
-
-def estimate_starts(
-    now: float, resources: Resources, running: list[RunningClaim], pending: list[PendingRequest]
-) -> dict[str, float | None]:
-    """Forecast admission time per pending job (None = unknown) under strict FIFO.
-
-    GPU slots are ``0..gpu_count-1``. A running claim releases its slots at
-    ``started_at + expected_seconds``; without an estimate, or once overrun,
-    the release is unknown. Slots busy outside harness jobs are unknown too.
-    """
-    releases: list[float | None] = [now] * resources.gpu_count
-    for claim in running:
-        finish: float | None = None
-        if claim.expected_seconds is not None and claim.expected_seconds > 0:
-            finish = claim.started_at + claim.expected_seconds
-            if finish < now:
-                finish = None
-        for slot in claim.gpu_slots:
-            if 0 <= slot < resources.gpu_count:
-                releases[slot] = finish
-    for slot in resources.external_busy:
-        if 0 <= slot < resources.gpu_count:
-            releases[slot] = None
-
-    starts: dict[str, float | None] = {}
-    admission = now
-    blocked = False
-    for request in pending:
-        known = sorted(time for time in releases if time is not None)
-        if (
-            blocked
-            or not resources.online
-            or request.gpu_count > resources.gpu_count
-            or request.gpu_count > len(known)
-        ):
-            starts[request.job_id] = None
-            blocked = True
-            continue
-        start = max(admission, known[request.gpu_count - 1] if request.gpu_count else now)
-        slots = [slot for slot, time in enumerate(releases) if time is not None and time <= start]
-        finish = start + request.expected_seconds if request.expected_seconds else None
-        for slot in slots[: request.gpu_count]:
-            releases[slot] = finish
-        starts[request.job_id] = start
-        admission = start
-    return starts
-
-def start_delays(
-    before: dict[str, float | None], after: dict[str, float | None], job_ids: list[str]
-) -> dict[str, float | None]:
-    """Signed admission-time change per job; None when either forecast is unknown."""
-    result: dict[str, float | None] = {}
-    for job_id in job_ids:
-        start_before, start_after = before.get(job_id), after.get(job_id)
-        result[job_id] = (
-            start_after - start_before if start_before is not None and start_after is not None else None
-        )
-    return result
 
 # ── Snapshot of one worker ────────────────────────────────────────────
 
@@ -116,29 +36,29 @@ class Snapshot:
     revision: int
     active: list[Row]
     queued: list[Row]
-    resources: Resources
-    running: list[RunningClaim]
+    resources: projection.Resources
+    running: list[projection.RunningClaim]
 
-def _pending(rows: list[Row]) -> list[PendingRequest]:
-    return [PendingRequest(row["id"], row["gpu_count"], row["expected_seconds"]) for row in rows]
+    def project(self, now: float, order: list[Row] | None = None) -> dict[str, projection.Placement]:
+        """Placements of the active jobs and of ``order`` (default: the current queue)."""
+        return projection.project(now, self.resources, self.running, _pending(self.queued if order is None else order))
+
+def _pending(rows: list[Row]) -> list[projection.PendingRequest]:
+    return [projection.PendingRequest(row["id"], row["gpu_count"], row["expected_seconds"]) for row in rows]
 
 async def snapshot(conn: Conn, worker: Row) -> Snapshot:
     jobs = await jobs_repo.list_worker_jobs(conn, worker["id"], BOARD_STATES)
     active = [job for job in jobs if job["state"] != "queued" and job["gpu_count"] > 0]
     queued = [job for job in jobs if job["state"] == "queued"]
     indices = gpu_eligibility.reported_indices(worker)
-    slot_of = {index: slot for slot, index in enumerate(indices)}
     allocated = {index for job in active for index in job["gpu_indices"]}
     usable = set(gpu_eligibility.usable_indices(worker, allocated))
     # A GPU neither claimed by a harness job nor usable (busy outside the harness,
-    # unknown activity, no UUID) has an unknown release time: same rule as dispatch.
-    external = frozenset(slot_of[index] for index in indices if index not in allocated and index not in usable)
+    # unknown activity, no UUID) cannot be dispatched to: it frees at an assumed time.
+    external = frozenset(index for index in indices if index not in allocated and index not in usable)
     running = [
-        RunningClaim(
-            job["id"],
-            tuple(slot_of[index] for index in job["gpu_indices"] if index in slot_of),
-            job["started_at"] or job["created_at"],
-            job["expected_seconds"],
+        projection.RunningClaim(
+            job["id"], tuple(job["gpu_indices"]), job["started_at"] or job["created_at"], job["expected_seconds"]
         )
         for job in active
     ]
@@ -147,11 +67,12 @@ async def snapshot(conn: Conn, worker: Row) -> Snapshot:
         revision=worker["queue_revision"],
         active=active,
         queued=queued,
-        resources=Resources(worker["status"] != "offline", len(indices), external),
+        resources=projection.Resources(worker["status"] != "offline", tuple(indices), external),
         running=running,
     )
 
-def _entry(job: Row, position: int | None, eta: float | None, viewer_id: str | None) -> dict[str, Any]:
+def _entry(job: Row, position: int | None, eta: float | None, eta_assumed: bool,
+           viewer_id: str | None) -> dict[str, Any]:
     mine = viewer_id is not None and job["owner_user_id"] == viewer_id
     entry: dict[str, Any] = {
         "job_id": job["id"],
@@ -161,6 +82,7 @@ def _entry(job: Row, position: int | None, eta: float | None, viewer_id: str | N
         "gpu_count": job["gpu_count"],
         "expected_seconds": job["expected_seconds"],
         "eta_start": eta,
+        "eta_assumed": eta_assumed,
         "state": job["state"],
         "mine": mine,
     }
@@ -169,12 +91,14 @@ def _entry(job: Row, position: int | None, eta: float | None, viewer_id: str | N
     return entry
 
 def board_of(snap: Snapshot, *, now: float, viewer_id: str | None) -> dict[str, Any]:
-    """QueueBoard; only the viewer's own entries carry a command."""
-    starts = estimate_starts(now, snap.resources, snap.running, _pending(snap.queued))
-    entries = [_entry(job, None, job["started_at"], viewer_id) for job in snap.active]
-    entries += [
-        _entry(job, job["queue_position"], starts.get(job["id"]), viewer_id) for job in snap.queued
-    ]
+    """QueueBoard; ETAs come from the same projection as the job board. Only the
+    viewer's own entries carry a command."""
+    placements = snap.project(now)
+    entries = [_entry(job, None, job["started_at"], False, viewer_id) for job in snap.active]
+    for job in snap.queued:
+        placement = placements[job["id"]]
+        eta = None if placement.blocked else placement.start
+        entries.append(_entry(job, job["queue_position"], eta, placement.start_assumed, viewer_id))
     return {"worker_id": snap.worker["id"], "revision": snap.revision, "entries": entries}
 
 async def _visible_worker_row(conn: Conn, principal: Principal, worker_id: str) -> Row:
@@ -189,32 +113,97 @@ async def get_board(deps: Deps, principal: Principal, worker_id: str) -> dict[st
     worker = await _visible_worker_row(deps.db, principal, worker_id)
     return board_of(await snapshot(deps.db, worker), now=deps.clock(), viewer_id=principal.user_id)
 
-async def public_board(deps: Deps) -> list[dict[str, Any]]:
-    """Redacted boards of shared/named workers (no commands, nobody is ``mine``)."""
+# ── Job board (per-GPU timeline) ──────────────────────────────────────
+
+def _gpu_entry(gpu: dict[str, Any], snap: Snapshot) -> dict[str, Any]:
+    allocated = {index for claim in snap.running for index in claim.gpu_indices}
+    return {
+        "index": gpu["index"],
+        "uuid": gpu.get("uuid"),
+        "name": gpu.get("name"),
+        "memory_total_mb": gpu.get("memory_total_mb"),
+        "vram_class": projection.vram_class(gpu.get("memory_total_mb")),
+        "usable": gpu_eligibility.gpu_usable(gpu, allocated),
+        "external_busy": gpu["index"] in snap.resources.external_busy,
+    }
+
+def _delay(rows: list[Row]) -> dict[str, Any]:
+    return {
+        "total_seconds": round(sum(row["delay_seconds"] for row in rows)),
+        "moved_ahead": [
+            {"username": row["actor_username"], "moves": row["moves"], "delay_seconds": round(row["delay_seconds"])}
+            for row in rows
+        ],
+    }
+
+def _board_job(job: Row, placement: projection.Placement, delays: list[Row], viewer_id: str | None) -> dict[str, Any]:
+    expected = job["expected_seconds"]
+    return {
+        "job_id": job["id"],
+        "owner": {"username": job["owner_username"]},
+        "name": job["name"],
+        "priority": job["priority"],
+        "gpu_count": job["gpu_count"],
+        "gpu_indices": list(placement.gpu_indices),
+        "state": job["state"],
+        "queue_position": job["queue_position"],
+        "start": placement.start,
+        "end": placement.end,
+        "start_assumed": placement.start_assumed,
+        "end_assumed": placement.end_assumed,
+        "expected_seconds": round(expected) if expected is not None else None,
+        "mine": viewer_id is not None and job["owner_user_id"] == viewer_id,
+        "delay": _delay(delays),
+    }
+
+async def job_board(deps: Deps, principal: Principal | None) -> dict[str, Any]:
+    """Per-GPU timeline of every board worker the caller may see (CONTRACTS §4.4 ``GET /board``).
+    Anonymous callers see shared/named workers only, never ``mine`` or ``can_reorder``."""
     now = deps.clock()
-    cards = []
-    for listed in await queue_repo.list_board_workers(deps.db):
-        worker = await workers_repo.get_worker(deps.db, listed["id"])
-        if worker is None:
-            continue
-        cards.append({
-            "worker": {
-                "id": listed["id"],
-                "name": listed["name"],
-                "kind": listed["kind"],
-                "group": {"id": listed["group_id"], "name": listed["group_name"], "kind": listed["group_kind"]},
-            },
-            "queue": board_of(await snapshot(deps.db, worker), now=now, viewer_id=None),
+    viewer_id = principal.user_id if principal else None
+    listed = await queue_repo.list_board_workers(
+        deps.db, user_id=viewer_id, all_workers=principal is not None and principal.is_admin
+    )
+    snaps = [await snapshot(deps.db, worker) for worker in listed]
+    job_ids = [job["id"] for snap in snaps for job in (*snap.active, *snap.queued)]
+    delays: dict[str, list[Row]] = {}
+    for row in await queue_repo.list_delays_by_actor(deps.db, job_ids):
+        delays.setdefault(row["job_id"], []).append(row)
+    workers = []
+    for worker, snap in zip(listed, snaps, strict=True):
+        placements = snap.project(now)
+        pending = _pending(snap.queued)
+        new = projection.new_job(now, snap.resources, snap.running, pending)
+        workers.append({
+            "id": worker["id"],
+            "name": worker["name"],
+            "kind": worker["kind"],
+            "group": {"id": worker["group_id"], "name": worker["group_name"], "kind": worker["group_kind"]},
+            "status": worker["status"],
+            "revision": snap.revision,
+            "can_reorder": principal is not None
+            and await workers_service.can_reorder(deps.db, principal, worker["id"]),
+            "gpus": [_gpu_entry(gpu, snap) for gpu in worker["gpus"] if isinstance(gpu.get("index"), int)],
+            "jobs": [
+                _board_job(job, placements[job["id"]], delays.get(job["id"], []), viewer_id)
+                for job in (*snap.active, *snap.queued)
+            ],
+            "new_job": {"tail_start": new.tail_start, "head_start": new.head_start, "assumed": new.assumed},
         })
-    return cards
+    return {
+        "generated_at": now,
+        "assumed_seconds": projection.ASSUMED_SECONDS,
+        "horizon_seconds": projection.HORIZON_SECONDS,
+        "workers": workers,
+    }
 
 # ── Preview / commit ──────────────────────────────────────────────────
 
 def _impacts(snap: Snapshot, order: list[Row], now: float) -> list[dict[str, Any]]:
-    before = estimate_starts(now, snap.resources, snap.running, _pending(snap.queued))
-    after = estimate_starts(now, snap.resources, snap.running, _pending(order))
+    before = snap.project(now)
+    after = snap.project(now, order)
     owners = {job["id"]: job["owner_username"] for job in snap.queued}
-    delays = start_delays(before, after, [job["id"] for job in snap.queued])
+    delays = projection.start_delays(before, after, [job["id"] for job in snap.queued])
     return [
         {"job_id": job_id, "owner": {"username": owners[job_id]}, "delay_seconds": delay}
         for job_id, delay in delays.items()

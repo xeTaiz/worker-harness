@@ -145,6 +145,17 @@ async def require_user(request: Request, deps: Deps = Depends(get_deps)) -> Prin
     return principal
 
 
+async def optional_user(request: Request, deps: Deps = Depends(get_deps)) -> Principal | None:
+    """The caller's principal on public read-only routes, or None. Missing, invalid or
+    expired credentials of any kind make the caller anonymous: never a 401."""
+    try:
+        return await authenticate(request, deps)
+    except ApiError as error:
+        if error.status_code != 401:
+            raise
+        return None
+
+
 async def require_web_user(principal: Principal = Depends(require_user)) -> Principal:
     if principal.credential_kind != "web_session":
         raise ApiError(403, "WEB_SESSION_REQUIRED", "this operation requires a browser session")

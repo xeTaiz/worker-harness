@@ -148,7 +148,7 @@ Client credential lookup (extension and MCP): `WH_API_KEY`, then
 | Events stream | own events | own events (orchestrator logs hold the rest) |
 | Tunnels, notebooks | own | all |
 | Storages | storages of their groups | all |
-| Public job board | redacted board, no auth (dummy-test phase) | n/a |
+| Job board (per-GPU timeline) | anonymous: shared/named workers, read-only; signed in: every visible worker, reorder where allowed | all |
 
 ## 7. Workers
 

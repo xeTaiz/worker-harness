@@ -185,15 +185,48 @@ Ephemeral registration without a valid lease token: 401 `LEASE_TOKEN_REQUIRED` /
 | POST `/workers/{id}/queue/commit` | same actor | `{preview_id}` → `QueueBoard` |
 | GET `/queue/changes` | user | `?worker_id` → `[QueueChange]` |
 | GET `/usage` | user | → `{per_user: [...], per_worker: [...]}` (gpu_seconds, cpu_job_seconds) |
-| GET `/board` | public (stage 1) | → `[{worker: {id,name,kind,group}, queue: QueueBoard}]` for shared/named workers |
+| GET `/board` | optional | → `JobBoard` (anonymous: shared/named workers only) |
 
 `JobCreate {worker_id, name, command, gpu_count=0, cwd?, expected_seconds?, priority="normal" (low|normal|high), submission_key?, recipient?}`.
 CPU job on an offline or never-registered worker: 409 `WORKER_UNAVAILABLE`.
 `gpu_count == 0` starts immediately; `> 0` enters the worker FIFO.
 `JobView {id, worker_id, owner: {id, username}, name, command, cwd, gpu_count, gpu_indices, state, queue_position, priority, expected_seconds, submission_key, created_at, started_at, finished_at, exit_code, stop_reason, lease_id}`.
 States: `queued`, `starting`, `running`, `stopping`, `finished`, `failed`, `stopped`, `lost`, `waiting_for_worker` (lease initial job only).
-`QueueBoard {worker_id, revision, entries: [{job_id, position, owner: {username}, name, gpu_count, expected_seconds, eta_start, state, mine}]}` (others' entries: no command; active jobs have `position: null`, `eta_start = started_at`).
-`QueuePreview {preview_id, worker_id, job_id, from_position, to_position, revision, impacts: [{job_id, owner: {username}, delay_seconds}], expires_at}` (only jobs whose forecast start changes).
+`QueueBoard {worker_id, revision, entries: [{job_id, position, owner: {username}, name, gpu_count, expected_seconds, eta_start, eta_assumed, state, mine}]}` (others' entries: no command; active jobs have `position: null`, `eta_start = started_at`, `eta_assumed: false`; queued `eta_start` is the `JobBoard` projection's `start`, `null` when the worker is offline or the job cannot be projected; `eta_assumed` = the projection's `start_assumed`).
+`QueuePreview {preview_id, worker_id, job_id, from_position, to_position, revision, impacts: [{job_id, owner: {username}, delay_seconds}], expires_at}` (only jobs whose projected start changes; projected with the `JobBoard` rules).
+`JobBoard`, the per-GPU timeline (`GET /board`). Optional auth: anonymous callers see shared workers of
+shared/named groups only, with `can_reorder: false` and `mine: false`; a valid session cookie or API key
+sees every worker visible to the caller (§6, incl. personal/ephemeral; admins all) with `can_reorder` and
+`mine` filled. Invalid or expired credentials of any kind are treated as anonymous (never 401 on this route).
+```
+{generated_at, assumed_seconds: 3600, horizon_seconds: 604800,
+ workers: [{id, name, kind, group: {id, name, kind}, status, revision, can_reorder,
+   gpus: [{index, uuid, name, memory_total_mb, vram_class: "<24"|">=24"|">=48"|">=80", usable, external_busy}],
+   jobs: [{job_id, owner: {username}, name, priority: "low"|"normal"|"high", gpu_count,
+           gpu_indices: [int],          // actual for starting/running/stopping, projected for queued
+           state, queue_position: int|null, start: float, end: float,
+           start_assumed: bool, end_assumed: bool,
+           expected_seconds: int|null, mine,
+           delay: {total_seconds: int, moved_ahead: [{username, moves: int, delay_seconds: int}]}}],
+   new_job: {tail_start: float|null, head_start: float|null, assumed: bool}}]}
+```
+Workers are ordered by group name, worker name; `jobs` lists active GPU jobs (by start) then queued jobs
+(by `queue_position`); CPU-only jobs are not on the board. `vram_class` is from `memory_total_mb` in GiB
+(`/1024`; unknown counts as `<24`). `external_busy`: a reported GPU neither claimed by a harness job nor
+usable (busy, unknown activity or no UUID).
+Projection (one pure module, shared with QueueBoard ETAs and previews): per-GPU slot simulation of the FIFO
+with head-of-line blocking exactly like dispatch: each queued job starts at the latest of the previous job's
+start and the time its `gpu_count`-th GPU frees, on the lowest-index GPUs free then. Active jobs keep their
+`started_at` (else `created_at`) and end at `started_at + expected_seconds`; if unknown or already past,
+at `generated_at + assumed_seconds` (`end_assumed`). A queued job without `expected_seconds` runs
+`assumed_seconds` (`end_assumed`). `external_busy` GPUs free at `generated_at + assumed_seconds`. A start
+that waits on an assumed release or follows an assumed start is `start_assumed` (its end too). Jobs that
+cannot be projected (worker offline, `gpu_count` above the worker's GPU count, or behind such a job) get
+`start = generated_at`, `end = start + duration`, `gpu_indices: []`, both flags true. Jobs beyond
+`horizon_seconds` are still returned; the client splits days. `new_job`: start of a hypothetical 1-GPU job
+of unknown duration appended (`tail_start`) or placed first (`head_start`); `null` when unprojectable;
+`assumed` when either start is assumed or null. `delay`: sum of positive `queue_change_impacts` of the job,
+grouped by the actor of each committed change (`moves` = changes that delayed it), largest first.
 `QueueChange {id, worker_id, job_id, job_name, actor: {username}, from_position, to_position, revision, created_at, impacts}`.
 Reorder rules: shared/named workers any member, personal/ephemeral only the owner; previews expire after 60 s and bind actor + revision.
 Queue errors: `JOB_NOT_QUEUED`, `INVALID_POSITION`, `REORDER_FORBIDDEN` (403), `PREVIEW_ACTOR_MISMATCH` (403), `PREVIEW_EXPIRED`, `PREVIEW_COMMITTED`, `QUEUE_CHANGED` (409).

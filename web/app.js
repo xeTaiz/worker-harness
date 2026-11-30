@@ -3,38 +3,14 @@ import { query } from "./lib/api.js";
 import { badge, button, copyBlock, copyText, field, form, h, muted, section, showNotice, table } from "./lib/dom.js";
 import { formatDuration, formatTimestamp, nowSeconds, relativeTime } from "./lib/format.js";
 import {
-  boardCards, installTokenView, isStoppable, jobOutcome, jobRuntime, jobTone,
+  installTokenView, isStoppable, jobOutcome, jobRuntime, jobTone,
   manualSetupCommands, partitionJobs, safeHttpUrl, setupTokenView, stateLabel, workerCard,
 } from "./lib/models.js";
+import { mountBoard } from "./lib/board-view.js";
 import { startShell } from "./lib/shell.js";
 
 const enc = encodeURIComponent;
 const HOUR = 3600;
-
-function queueTable(rows) {
-  return table(["#", "Job", "Owner", "GPUs", "State", "Expected", "Start"], rows.map((row) => [
-    row.position,
-    row.mine ? h("a", { href: `#job/${enc(row.jobId)}`, text: row.name }) : row.name,
-    row.owner, String(row.gpus), badge(row.state, row.tone), row.expected, row.eta,
-  ]));
-}
-
-function mountBoard({ api, view, isCurrent }) {
-  const cards = h("div", { class: "cards" }, muted("Loading board…"));
-  view.append(section("Job board", muted("GPU queues of shared workers. Commands and logs stay private."), cards));
-  return async () => {
-    const board = await api("/board");
-    if (!isCurrent()) return;
-    const now = nowSeconds();
-    const rendered = boardCards(board, now).map((card) => h("article", { class: "card" },
-      h("header", { class: "card-head" },
-        h("h3", { text: card.name }), badge(card.kind.label, card.kind.tone), h("span", { class: "muted", text: card.group })),
-      h("p", { class: "muted", text: card.summary }),
-      card.active.length ? queueTable(card.active) : null,
-      card.waiting.length ? queueTable(card.waiting) : muted("Queue empty.")));
-    cards.replaceChildren(...(rendered.length ? rendered : [muted("No shared workers.")]));
-  };
-}
 
 function stopButton(api, job, after) {
   return button("Stop", async () => {

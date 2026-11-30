@@ -10,13 +10,43 @@ from . import workers as workers_repo
 async def get_worker_row(conn: Conn, worker_id: str) -> Row | None:
     return await workers_repo.get_worker(conn, worker_id)
 
-async def list_board_workers(conn: Conn) -> list[Row]:
-    """Workers of ``shared``/``named`` groups with their group, for the public board."""
+async def list_board_workers(conn: Conn, *, user_id: str | None, all_workers: bool = False) -> list[Row]:
+    """Workers on the job board with their group (``group_name``, ``group_kind``): the ``shared``
+    workers of ``shared``/``named`` groups, plus every worker of ``user_id``'s groups
+    (``all_workers``: every worker). Ordered by group name, worker name."""
+    public = "(w.kind = 'shared' AND g.kind IN ('shared', 'named'))"
+    if all_workers:
+        where, params = "1", ()
+    elif user_id is None:
+        where, params = public, ()
+    else:
+        where = f"{public} OR w.group_id IN (SELECT group_id FROM group_members WHERE user_id=?)"
+        params = (user_id,)
+    rows = await conn.fetchall(
+        f"""SELECT w.*, g.name AS group_name, g.kind AS group_kind
+            FROM workers AS w JOIN worker_groups AS g ON g.id = w.group_id
+            WHERE {where}
+            ORDER BY g.name, w.name, w.id""",
+        params,
+    )
+    return [workers_repo.decode(row) for row in rows]
+
+async def list_delays_by_actor(conn: Conn, job_ids: list[str]) -> list[Row]:
+    """Positive recorded delays per (job, actor): ``job_id``, ``actor_username``, ``moves``,
+    ``delay_seconds`` (sum), from committed reorders' impacts."""
+    if not job_ids:
+        return []
+    marks = ",".join("?" for _ in job_ids)
     return await conn.fetchall(
-        """SELECT w.id, w.name, w.kind, w.group_id, g.name AS group_name, g.kind AS group_kind
-           FROM workers AS w JOIN worker_groups AS g ON g.id = w.group_id
-           WHERE w.kind = 'shared' AND g.kind IN ('shared', 'named')
-           ORDER BY g.name, w.name, w.id"""
+        f"""SELECT i.job_id, u.username AS actor_username, COUNT(*) AS moves,
+                   SUM(i.delay_seconds) AS delay_seconds
+            FROM queue_change_impacts AS i
+            JOIN queue_changes AS c ON c.id = i.change_id
+            LEFT JOIN users AS u ON u.id = c.actor_user_id
+            WHERE i.delay_seconds > 0 AND i.job_id IN ({marks})
+            GROUP BY i.job_id, c.actor_user_id
+            ORDER BY i.job_id, delay_seconds DESC, actor_username""",
+        tuple(job_ids),
     )
 
 async def get_revision(conn: Conn, worker_id: str) -> int:

@@ -1,76 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import {
-  boardCards, installTokenView, isStoppable, manualSetupCommands, setupTokenView, jobOutcome, jobRuntime, partitionJobs, queueEntryRow, queueSections,
+  installTokenView, isStoppable, manualSetupCommands, setupTokenView, jobOutcome, jobRuntime, partitionJobs,
   safeHttpUrl, shellQuote, storageMarkerCommand, STORAGE_NAME_PATTERN, storagesJsonEntry, USERNAME_MAX_LENGTH, USERNAME_PATTERN, verificationSummary, workerCard,
 } from "../lib/models.js";
 
 const now = 10_000;
-
-function entry(overrides) {
-  return {
-    job_id: "j", position: 1, owner: { username: "ana" }, name: "train", gpu_count: 1,
-    expected_seconds: 600, eta_start: now + 60, state: "queued", mine: false, ...overrides,
-  };
-}
-
-describe("queueSections", () => {
-  test("running work is separated and waiting work is ordered by position", () => {
-    const queue = { worker_id: "w", revision: 3, entries: [
-      entry({ job_id: "c", position: 3 }),
-      entry({ job_id: "r", position: null, state: "running", eta_start: null }),
-      entry({ job_id: "a", position: 1 }),
-      entry({ job_id: "s", position: null, state: "stopping" }),
-      entry({ job_id: "b", position: 2, mine: true }),
-    ] };
-    const { active, waiting } = queueSections(queue, now);
-    expect(active.map((row) => row.jobId)).toEqual(["r", "s"]);
-    expect(active.every((row) => row.position === "active" && row.eta === "running")).toBe(true);
-    expect(waiting.map((row) => row.jobId)).toEqual(["a", "b", "c"]);
-    expect(waiting.map((row) => row.mine)).toEqual([false, true, false]);
-  });
-
-  test("unknown estimates and ETA are explicit", () => {
-    const [row] = queueSections({ entries: [entry({ expected_seconds: null, eta_start: null })] }, now).waiting;
-    expect(row.expected).toBe("unknown");
-    expect(row.eta).toBe("unknown");
-  });
-
-  test("entry state labels and missing owner", () => {
-    const [row] = queueSections({ entries: [entry({ state: "waiting_for_worker", owner: null })] }, now).waiting;
-    expect(row.state).toBe("waiting for worker");
-    expect(row.owner).toBe("—");
-  });
-
-  test("missing queue yields empty sections", () => {
-    expect(queueSections(undefined, now)).toEqual({ active: [], waiting: [] });
-  });
-
-  test("entry without position never renders 'null'", () => {
-    const row = queueEntryRow(entry({ position: null, state: "queued" }), now);
-    expect(row.position).toBe("active");
-  });
-});
-
-describe("boardCards", () => {
-  test("orders by group then worker and summarises counts", () => {
-    const board = [
-      { worker: { id: "2", name: "zeta", kind: "shared", group: { name: "shared" } }, queue: { revision: 1, entries: [entry({})] } },
-      { worker: { id: "1", name: "alpha", kind: "shared", group: { name: "vision" } }, queue: { revision: 0, entries: [] } },
-      { worker: { id: "3", name: "beta", kind: "shared", group: { name: "shared" } },
-        queue: { revision: 5, entries: [entry({ state: "running", position: null })] } },
-    ];
-    const cards = boardCards(board, now);
-    expect(cards.map((card) => card.name)).toEqual(["beta", "zeta", "alpha"]);
-    expect(cards[0].summary).toBe("1 running · 0 waiting");
-    expect(cards[1].summary).toBe("0 running · 1 waiting");
-    expect(cards[0].kind).toEqual({ label: "Shared", tone: "kind-shared" });
-  });
-
-  test("empty board", () => {
-    expect(boardCards([], now)).toEqual([]);
-    expect(boardCards(null, now)).toEqual([]);
-  });
-});
 
 describe("workerCard", () => {
   const worker = {

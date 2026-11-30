@@ -14,7 +14,7 @@ JSON_COLUMNS = (
     "tailnet_addresses", "tailnet_tags", "health_reasons", "gpus", "cpu", "ram", "disk", "environment",
 )
 
-def _decode(row: Row) -> Row:
+def decode(row: Row) -> Row:
     for column in JSON_COLUMNS:
         row[column] = json.loads(row[column])
     row["stop_requested"] = bool(row["stop_requested"])
@@ -26,7 +26,7 @@ def worker_hostname(kind: str, worker_id: str) -> str:
 
 async def get_worker_by_node(conn: Conn, node_id: str) -> Row | None:
     row = await conn.fetchone("SELECT * FROM workers WHERE tailnet_node_id=?", (node_id,))
-    return _decode(row) if row else None
+    return decode(row) if row else None
 
 async def count_active_jobs(conn: Conn, worker_id: str) -> int:
     row = await conn.fetchone(
@@ -46,11 +46,11 @@ async def supersede(tx: Transaction, worker_id: str, *, by_worker_id: str) -> No
 
 async def get_worker(conn: Conn, worker_id: str) -> Row | None:
     row = await conn.fetchone("SELECT * FROM workers WHERE id=?", (worker_id,))
-    return _decode(row) if row else None
+    return decode(row) if row else None
 
 async def list_workers(conn: Conn) -> list[Row]:
     rows = await conn.fetchall("SELECT * FROM workers ORDER BY name, id")
-    return [_decode(row) for row in rows]
+    return [decode(row) for row in rows]
 
 async def list_workers_in_user_groups(conn: Conn, user_id: str) -> list[Row]:
     rows = await conn.fetchall(
@@ -58,7 +58,7 @@ async def list_workers_in_user_groups(conn: Conn, user_id: str) -> list[Row]:
            WHERE m.user_id=? ORDER BY w.name, w.id""",
         (user_id,),
     )
-    return [_decode(row) for row in rows]
+    return [decode(row) for row in rows]
 
 async def insert_worker(
     tx: Transaction,
@@ -138,7 +138,7 @@ async def list_online_storage_holders(conn: Conn, storage_id: str) -> list[Row]:
            ORDER BY w.registered_at, w.id""",
         (storage_id,),
     )
-    return [_decode(row) for row in rows]
+    return [decode(row) for row in rows]
 
 async def set_write_verified(conn: Conn, worker_id: str, storage_id: str, *, now: float) -> None:
     await conn.execute(

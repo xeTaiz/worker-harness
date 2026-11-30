@@ -1,7 +1,6 @@
 // Pure data transforms from API shapes (CONTRACTS §4) to display rows.
-import { formatDuration, formatEta, relativeTime } from "./format.js";
+import { formatDuration, relativeTime } from "./format.js";
 
-const ACTIVE_QUEUE_STATES = new Set(["starting", "running", "stopping"]);
 const STOPPABLE_JOB_STATES = new Set(["queued", "starting", "running", "waiting_for_worker"]);
 const TERMINAL_JOB_STATES = new Set(["finished", "failed", "stopped", "lost"]);
 const KIND_LABELS = { personal: "Personal", shared: "Shared", ephemeral: "Ephemeral" };
@@ -33,55 +32,6 @@ export function isStoppable(job) {
 
 export function isTerminal(job) {
   return TERMINAL_JOB_STATES.has(job.state);
-}
-
-/** One queue entry as shown on the board. */
-export function queueEntryRow(entry, now) {
-  const active = ACTIVE_QUEUE_STATES.has(entry.state);
-  return {
-    jobId: entry.job_id,
-    position: active || entry.position == null ? "active" : String(entry.position),
-    owner: entry.owner?.username ?? "—",
-    name: entry.name,
-    gpus: entry.gpu_count,
-    state: stateLabel(entry.state),
-    tone: jobTone(entry.state),
-    expected: entry.expected_seconds == null ? "unknown" : formatDuration(entry.expected_seconds),
-    eta: active ? "running" : formatEta(entry.eta_start, now),
-    mine: entry.mine === true,
-  };
-}
-
-/** Splits a QueueBoard into active and waiting rows, waiting ordered by position. */
-export function queueSections(queue, now) {
-  const entries = queue?.entries ?? [];
-  const active = entries.filter((entry) => ACTIVE_QUEUE_STATES.has(entry.state));
-  const waiting = entries
-    .filter((entry) => !ACTIVE_QUEUE_STATES.has(entry.state))
-    .sort((a, b) => (a.position ?? Infinity) - (b.position ?? Infinity));
-  return {
-    active: active.map((entry) => queueEntryRow(entry, now)),
-    waiting: waiting.map((entry) => queueEntryRow(entry, now)),
-  };
-}
-
-/** GET /board → cards ordered by group then worker name. */
-export function boardCards(board, now) {
-  return [...(board ?? [])]
-    .sort((a, b) => (a.worker.group?.name ?? "").localeCompare(b.worker.group?.name ?? "")
-      || a.worker.name.localeCompare(b.worker.name))
-    .map(({ worker, queue }) => {
-      const sections = queueSections(queue, now);
-      return {
-        workerId: worker.id,
-        name: worker.name,
-        kind: kindBadge(worker.kind),
-        group: worker.group?.name ?? "—",
-        revision: queue?.revision ?? 0,
-        summary: `${sections.active.length} running · ${sections.waiting.length} waiting`,
-        ...sections,
-      };
-    });
 }
 
 /** Server-side eligibility (`Gpu.usable`); unknown activity is never counted as free. */

@@ -2,6 +2,7 @@
 import { ApiError } from "./api.js";
 import { field, form, h, section, showError, showNotice } from "./dom.js";
 import { createSession } from "./session.js";
+import { startThemeToggle } from "./theme.js";
 
 const POLL_MS = 5000;
 
@@ -16,6 +17,7 @@ export function parseHash(hash, fallback) {
  * mount may return a refresh function that is polled while the route is visible.
  */
 export function startShell({ routes, fallback, signedInFallback }) {
+  startThemeToggle();
   const view = document.getElementById("view");
   const nav = document.getElementById("nav");
   const connection = document.getElementById("connection");
