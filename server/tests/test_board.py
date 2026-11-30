@@ -165,7 +165,9 @@ async def test_anonymous_board_shows_shared_only(deps: Deps, control: httpx.Asyn
     assert worker["id"] == shared and worker["group"]["name"] == "shared" and worker["can_reorder"] is False
     assert worker["gpus"][0] == {"index": 0, "uuid": "GPU-0", "name": "A100", "memory_total_mb": 81920,
                                  "memory_nominal_gb": 80, "vram_class": ">=80", "usable": False,
-                                 "external_busy": False}
+                                 "external_busy": False,
+                                 "new_job": {"tail_start": worker["jobs"][1]["end"],
+                                             "head_start": worker["jobs"][0]["end"], "assumed": False}}
     running, queued = worker["jobs"]
     now = deps.clock()
     assert running["state"] in ("starting", "running") and running["gpu_indices"] == [0]
@@ -278,6 +280,24 @@ async def test_mixed_worker_new_job_per_gpu_class(deps: Deps, control: httpx.Asy
          "assumed": False},
     ]
     assert running["end"] > now
+
+async def test_identical_gpus_get_their_own_lane_projection(deps: Deps, control: httpx.AsyncClient,
+                                                            setup: dict[str, Any]) -> None:
+    """Two identical GPUs freeing at different times: each lane shows its own wait, the class entry
+    (summary) the earliest."""
+    worker = await add_worker(deps, group_id=setup["shared"], gpus=2)
+    script_runner(deps, "launch", RUNNING)
+    await submit(deps, setup["alice"], worker, gpu_count=1, expected_seconds=500)
+    await submit(deps, setup["alice"], worker, gpu_count=1, expected_seconds=900)
+    entry = _worker(await _board(control), worker)
+    ends = {job["gpu_indices"][0]: job["end"] for job in entry["jobs"]}
+    assert ends[0] < ends[1]
+    assert [g["new_job"] for g in entry["gpus"]] == [
+        {"tail_start": ends[0], "head_start": ends[0], "assumed": False},
+        {"tail_start": ends[1], "head_start": ends[1], "assumed": False},
+    ]
+    assert entry["new_job"] == [{"gpu_name": "A100", "vram_class": ">=80", "tail_start": ends[0],
+                                 "head_start": ends[0], "assumed": False}]
 
 async def test_offline_worker_projects_queued_jobs_at_now(deps: Deps, control: httpx.AsyncClient,
                                                           setup: dict[str, Any]) -> None:

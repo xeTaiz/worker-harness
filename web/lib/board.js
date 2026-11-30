@@ -271,9 +271,9 @@ export function bestEntry(entries) {
   return best;
 }
 
-/** The worker's `new_job` entry for one GPU row (its own model and VRAM class). */
-export function laneNewJob(worker, gpu) {
-  return (worker.new_job ?? []).find((entry) => entry.gpu_name === gpu.name && entry.vram_class === gpu.vram_class) ?? null;
+/** The GPU row's own `new_job` projection (a 1-GPU job on exactly that GPU). */
+export function laneNewJob(gpu) {
+  return gpu.new_job ?? null;
 }
 
 /**

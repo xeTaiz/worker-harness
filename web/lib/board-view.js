@@ -241,9 +241,9 @@ export function mountBoard({ api, view, isCurrent, session }) {
     });
   }
 
-  function queueChips(worker, gpu) {
+  function queueChips(gpu) {
     const now = state.board.generated_at;
-    const entry = laneNewJob(worker, gpu);
+    const entry = laneNewJob(gpu);
     const line = (label, start, title) => h("div", { class: "lane-wait" }, h("span", { class: "muted", text: label }),
       chip(start, now, entry?.assumed === true, title));
     return [
@@ -269,7 +269,7 @@ export function mountBoard({ api, view, isCurrent, session }) {
           h("div", { class: "gpu-name", title: gpu.name ?? "" }, h("strong", { text: `GPU ${gpu.index}` }), ` ${trimGpuName(gpu.name)}`),
           h("div", { class: "muted small", text: gb == null ? "memory unknown" : `${gb} GB` }),
           runningCard(lane),
-          queueChips(worker, gpu)),
+          queueChips(gpu)),
         h("div", { class: "lane-days" }, shown.map((day) => h("div", { class: "day-row" },
           day ? h("span", { class: "day-label", text: dayLabel(origin, day) }) : null,
           dayTrack(worker, lane, day, shown.at(-1)))))));

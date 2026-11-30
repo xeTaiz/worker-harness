@@ -202,7 +202,8 @@ sees every worker visible to the caller (§6, incl. personal/ephemeral; admins a
 {generated_at, assumed_seconds: 3600, horizon_seconds: 604800,
  workers: [{id, name, kind, group: {id, name, kind}, status, revision, can_reorder,
   gpus: [{index, uuid, name, memory_total_mb, memory_nominal_gb: int|null,
-          vram_class: "<24"|">=24"|">=48"|">=80", usable, external_busy}],
+          vram_class: "<24"|">=24"|">=48"|">=80", usable, external_busy,
+          new_job: {tail_start: float|null, head_start: float|null, assumed: bool}}],
    jobs: [{job_id, owner: {username}, name, priority: "low"|"normal"|"high", gpu_count,
            gpu_indices: [int],          // actual for starting/running/stopping, projected for queued
            state, queue_position: int|null, start: float, end: float,
@@ -229,9 +230,10 @@ cannot be projected (worker offline, `gpu_count` above the worker's GPU count, o
 (`gpu_name`, `vram_class`) among the worker's `gpus`, in order of first appearance in `gpus`: start of a
 hypothetical 1-GPU job of unknown duration restricted to the GPU indices of that class (the existing FIFO
 still runs on every GPU), appended after the FIFO (`tail_start`) or placed first (`head_start`); `null`
-when unprojectable; `assumed` when either start is assumed or null. Clients aggregate per VRAM class over
-the matching entries only (a free small GPU never makes a busy large class look available) and show each
-GPU row its own class's entry. `delay`: sum of positive `queue_change_impacts` of the job,
+when unprojectable; `assumed` when either start is assumed or null. `gpus[].new_job`: the same projection
+restricted to that single GPU index. Clients aggregate per VRAM class over the matching worker-level entries
+only (a free small GPU never makes a busy large class look available) and show each GPU row its own
+`gpus[].new_job` (identical GPUs freeing at different times get different waits). `delay`: sum of positive `queue_change_impacts` of the job,
 grouped by the actor of each committed change (`moves` = changes that delayed it), largest first.
 `QueueChange {id, worker_id, job_id, job_name, actor: {username}, from_position, to_position, revision, created_at, impacts}`.
 Reorder rules: shared/named workers any member, personal/ephemeral only the owner; previews expire after 60 s and bind actor + revision.

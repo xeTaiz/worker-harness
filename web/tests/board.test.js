@@ -242,10 +242,16 @@ describe("queue summary", () => {
     expect(queueSummary([])[0]).toEqual({ key: "<24", workers: 0, tail: null, head: null, worker: null });
   });
 
-  test("lane entry matches the GPU's model and class", () => {
-    const w = worker({ new_job: [entry("A", "<24", T0, T0), entry("B", ">=48", T0 + 5, T0 + 1)] });
-    expect(laneNewJob(w, { name: "B", vram_class: ">=48" }).tail_start).toBe(T0 + 5);
-    expect(laneNewJob(w, { name: "C", vram_class: "<24" })).toBeNull();
+  test("lane entry is the GPU's own projection, not its class minimum", () => {
+    const own = (tail_start, head_start) => ({ tail_start, head_start, assumed: false });
+    const w = worker({
+      gpus: [{ ...gpu(0, "A6000", 49140, ">=48"), new_job: own(T0, T0) },
+        { ...gpu(1, "A6000", 49140, ">=48"), new_job: own(T0 + 900, T0 + 600) }],
+      new_job: [entry("A6000", ">=48", T0, T0)],
+    });
+    expect(w.gpus.map((g) => laneNewJob(g).tail_start)).toEqual([T0, T0 + 900]);
+    expect(laneNewJob(w.gpus[1]).head_start).toBe(T0 + 600);
+    expect(laneNewJob({ index: 2, name: "A6000", vram_class: ">=48" })).toBeNull();
   });
 });
 
