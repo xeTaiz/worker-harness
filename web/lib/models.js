@@ -245,6 +245,29 @@ export function installTokenView(token, now) {
   };
 }
 
+/** One-command setup panel data (SetupTokenView, CONTRACTS §4.1). */
+export function setupTokenView(token, now) {
+  return {
+    command: token.command,
+    expires: token.expires_at <= now ? "expired" : `expires ${relativeTime(token.expires_at, now)}`,
+    includes: token.worker === "persistent"
+      ? "API key, OMP extension, Claude Code MCP server and this machine as your personal worker"
+      : "API key, OMP extension and Claude Code MCP server",
+  };
+}
+
+/** Manual client setup commands (CONTRACTS §10) for people who skip the one-liner. */
+export function manualSetupCommands(origin) {
+  return [
+    "mkdir -p ~/.config/worker-harness && chmod 700 ~/.config/worker-harness",
+    "(umask 077; read -rsp 'API key: ' key && printf '%s\\n' \"$key\" > ~/.config/worker-harness/api-key)",
+    `printf '{"orchestrator_url": %s}\\n' ${shellQuote(JSON.stringify(origin))} > ~/.config/worker-harness/config.json`,
+    "omp plugin install github:xeTaiz/worker-harness",
+    "git clone --depth 1 https://github.com/xeTaiz/worker-harness ~/.local/share/worker-harness/repo && (cd ~/.local/share/worker-harness/repo/client && bun install --production)",
+    "claude mcp add -s user worker-harness -- bun ~/.local/share/worker-harness/repo/client/src/mcp/main.ts --client-key claude-$(hostname -s)",
+  ];
+}
+
 /** Invite code panel data. */
 export function inviteView(invite, now) {
   return { code: invite.code, expires: `expires ${relativeTime(invite.expires_at, now)}` };

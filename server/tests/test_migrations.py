@@ -12,7 +12,7 @@ EXPECTED_TABLES = {
     "users", "api_keys", "web_sessions", "invites", "worker_groups", "group_members",
     "storages", "group_storages", "workers", "worker_storages", "install_tokens", "leases",
     "jobs", "queue_changes", "queue_change_impacts", "queue_previews", "events", "tunnels",
-    "notebooks", "settings",
+    "notebooks", "settings", "setup_tokens",
 }
 
 

@@ -34,7 +34,7 @@ registration `WH_REGISTRATION_PORT` (default 12888). The control app also serves
 | `WH_HEADSCALE_URL`, `WH_HEADSCALE_API_KEY_FILE`, `WH_HEADSCALE_USER` | Headscale (>= 0.28) admin API; user named as owner of the harness tags in the policy (`<user>@`) |
 | `WH_WORKER_IMAGE` | image reference installers download (docker ref or SIF URL) |
 | `WH_TRUSTED_PROXY_HOPS` | number of trusted reverse-proxy hops for client IP |
-| `WH_ASSETS_DIR` | installer/runner assets (default `/opt/wh/assets`: `worker/` without tests, `runner/wh_runner.py`) |
+| `WH_ASSETS_DIR` | installer/runner assets (default `/opt/wh/assets`: `worker/` without tests, `runner/wh_runner.py`, `client/install/` without tests) |
 | `WH_REGISTRATION_URL` | base URL workers use for `/register` (default `http://wh-orchestrator:<WH_REGISTRATION_PORT>`); returned in install bundles and lease grants |
 | `WH_TUNNEL_DOMAIN` | parent domain of tunnel origins `<label>.<WH_TUNNEL_DOMAIN>` (§4.7; default `t.<host of WH_PUBLIC_URL>`; must not contain the `WH_WEB_ORIGIN` host); scheme and port of tunnel origins follow `WH_PUBLIC_URL` |
 
@@ -108,9 +108,21 @@ Timestamps are Unix seconds (float). IDs are UUID strings.
 | POST `/auth/keys` | web | `{label}` → 201 `{key: ApiKeyView, token}` (token shown once) |
 | DELETE `/auth/keys/{id}` | web | → 204 |
 | POST `/enroll` | public, one-time invite | `{invite_code, label, password?}` → `{user, api_key: {key, token}, orchestrator_url}`; sets password if given |
+| POST `/setup-tokens` | web | `{label?, worker: "none"\|"persistent" = "none"}` → `SetupTokenView` (single use, 1 h) |
+| GET `/setup/{token}` (no `/api/v1`) | public | → `text/x-shellscript` client setup script (does not consume) |
+| POST `/setup/{token}/redeem` | public, single use | `{hostname, label?}` → `SetupBundle` |
 
 `UserView {id, username, display_name, is_admin, disabled, created_at}`.
 `ApiKeyView {id, label, prefix, created_at, last_used_at, revoked_at}`.
+`SetupTokenView {token, command, expires_at, worker}` where
+`command = "curl -fsSL <WH_PUBLIC_URL>/setup/<token> | bash"`.
+`SetupBundle {api_key, orchestrator_url, worker_install_command: str|null}`: redeeming issues a
+new API key for the token's user (label: request `label`, else the token's, else
+`setup <hostname>`) and, for `worker: "persistent"`, a personal persistent install token
+(§4.3, 1 h) whose `command` is `worker_install_command`. Tokens are stored hashed; unknown,
+used, expired tokens and tokens of disabled users are 404 (a disabled user's token is not
+consumed). The script is `WH_ASSETS_DIR/client/install/setup.sh.tmpl` with `{{PUBLIC_URL}}`
+and `{{TOKEN}}` replaced; it is described in §10.
 
 ### 4.2 Admin (`require_admin_web`)
 
@@ -428,3 +440,28 @@ writes nothing when the policy is up to date. `wh-server sync-policy` runs
   personal worker's `machine_id_hash` → labelled `this machine`.
 - Slurm client state: `${XDG_STATE_HOME:-~/.local/state}/worker-harness/slurm/`,
   cluster profiles `~/.config/worker-harness/clusters.json`.
+
+### 10.1 Client install (`client/install/setup.sh.tmpl`)
+
+`curl -fsSL <WH_PUBLIC_URL>/setup/<token> | bash` (web "Get started" tab, §4.1), run as the
+user on their own machine:
+
+1. Checks `curl` and `python3` before redeeming. If `claude` is on PATH and `bun` is not, asks
+   on the terminal whether to run the official bun installer; otherwise the Claude Code part is
+   skipped.
+2. Redeems the token (`{hostname}`) and writes `~/.config/worker-harness/api-key` (0600) and
+   merges `orchestrator_url` into `config.json`. An existing different key is replaced only if
+   the user agrees on the terminal; otherwise (or without a terminal) it is kept and the new key
+   is written to `api-key.new` with a warning.
+3. OMP (`omp` on PATH): `omp plugin install github:xeTaiz/worker-harness`; only after that
+   succeeds, the old `pi-worker-harness` plugin is uninstalled if present.
+4. Claude Code (`claude` on PATH, bun available): a copy of `client/` from the public repo
+   (`git clone --depth 1`, or the `main` tarball without git) with `bun install --production`
+   at `${XDG_DATA_HOME:-~/.local/share}/worker-harness/client`, then
+   `claude mcp remove -s user worker-harness` and
+   `claude mcp add -s user worker-harness -- <bun> <dir>/src/mcp/main.ts --client-key claude-<hostname>`.
+5. Runs `worker_install_command` if present (the worker installer, §4.3).
+6. Prints a summary and how to verify (`omp`: tools `wh_read`/`wh_dispatch`; `claude mcp list`).
+
+Reruns update in place (one key file, one client copy, one MCP entry). Optional parts that fail
+are reported in the summary; the exit status is nonzero only when no key was stored.

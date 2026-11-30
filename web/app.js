@@ -4,7 +4,7 @@ import { badge, button, copyBlock, copyText, field, form, h, muted, section, sho
 import { formatDuration, formatTimestamp, nowSeconds, relativeTime } from "./lib/format.js";
 import {
   boardCards, installTokenView, isStoppable, jobOutcome, jobRuntime, jobTone,
-  partitionJobs, safeHttpUrl, stateLabel, workerCard,
+  manualSetupCommands, partitionJobs, safeHttpUrl, setupTokenView, stateLabel, workerCard,
 } from "./lib/models.js";
 import { startShell } from "./lib/shell.js";
 
@@ -135,7 +135,30 @@ function mountWorkers({ api, view, isCurrent }) {
   };
 }
 
-function mountInstall({ api, view }) {
+function mountGetStarted({ api, view }) {
+  const result = h("div");
+  view.append(section("Get started",
+    muted("One command sets up this computer: it stores a new API key in ~/.config/worker-harness, installs the OMP extension (tools wh_read and wh_dispatch) if omp is installed, registers the MCP server with Claude Code if claude is installed and, if you tick the box, installs this machine as your personal worker. Rerunning it updates instead of duplicating."),
+    form([field("Also set up this machine as my personal worker", "worker", { type: "checkbox" })],
+      "Create setup command", async (values) => {
+        const body = { worker: values.worker ? "persistent" : "none" };
+        const token = setupTokenView(await api("/setup-tokens", { method: "POST", body }), nowSeconds());
+        result.replaceChildren(
+          h("p", { text: `Sets up: ${token.includes}. Single use, ${token.expires}.` }),
+          copyBlock(token.command, { warning: "Paste it into a terminal on the machine to set up, as your own user. Anyone with this command gets an API key for your account until it is used or expires." }),
+          muted("Afterwards: start omp and ask for your workers, or run `claude mcp list` and look for worker-harness."));
+      }),
+    result));
+  view.append(h("details", { class: "panel" },
+    h("summary", { text: "Advanced: separate worker install and manual client setup" }),
+    personalWorkerInstall(api),
+    h("h3", { text: "Manual client setup" }),
+    muted("Create a key under API keys, then run these commands (needs bun for the MCP server):"),
+    copyBlock(manualSetupCommands(location.origin).join("\n"))));
+  return null;
+}
+
+function personalWorkerInstall(api) {
   const result = h("div");
   const kind = field("Kind", "kind", { choices: [["persistent", "Persistent (systemd user service)"], ["ephemeral", "Ephemeral (one lease on this host)"]] });
   const leaseFields = h("div", { class: "form-grid nested" },
@@ -145,7 +168,8 @@ function mountInstall({ api, view }) {
   const syncKind = () => { leaseFields.hidden = kind.querySelector("select").value !== "ephemeral"; };
   kind.querySelector("select").addEventListener("change", syncKind);
   syncKind();
-  view.append(section("Install a personal worker",
+  return h("div", {},
+    h("h3", { text: "Install a personal worker" }),
     muted("Run the command as the user that should own the worker. Only you (and admins) see personal and ephemeral workers."),
     form([kind, field("Token valid for (minutes)", "ttl_minutes", { type: "number", value: 60, min: 5 }), leaseFields],
       "Create install command", async (values) => {
@@ -160,8 +184,7 @@ function mountInstall({ api, view }) {
         result.replaceChildren(h("p", { text: `${token.kind} installer, ${token.expires}` }),
           copyBlock(token.command, { warning: "Anyone with this command can join a worker to your personal group until it expires." }));
       }),
-    result));
-  return null;
+    result);
 }
 
 function workerChoices(workers) {
@@ -304,10 +327,10 @@ startShell({
   signedInFallback: "jobs",
   routes: {
     board: { label: "Board", auth: "public", mount: mountBoard },
+    start: { label: "Get started", auth: "user", mount: mountGetStarted },
     jobs: { label: "My jobs", auth: "user", mount: mountJobs },
     job: { auth: "user", mount: mountJob },
     workers: { label: "Workers", auth: "user", mount: mountWorkers },
-    install: { label: "Install worker", auth: "user", mount: mountInstall },
     services: { label: "Tunnels & notebooks", auth: "user", mount: mountServices },
     keys: { label: "API keys", auth: "user", mount: mountKeys },
     account: { label: "Account", auth: "user", mount: mountAccount },

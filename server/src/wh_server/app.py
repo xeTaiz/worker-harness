@@ -29,7 +29,7 @@ from .errors import install_error_handlers
 from .routers import admin_users, auth, enroll, health
 from .routers import events as events_router
 from .routers import leases as leases_router
-from .routers import admin_groups, admin_storages, install, registration, workers
+from .routers import admin_groups, admin_storages, install, registration, setup, workers
 from .routers import board, jobs, queue, usage
 from .routers import notebooks, tunnel_origin, tunnels
 from .services.proxy import tunnel_host_label
@@ -45,6 +45,7 @@ CONTROL_ROUTERS: tuple[APIRouter, ...] = (
     admin_groups.router,
     admin_storages.router,
     install.router,
+    setup.router,
     jobs.router,
     queue.router,
     usage.router,

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
-  boardCards, installTokenView, isStoppable, jobOutcome, jobRuntime, partitionJobs, queueEntryRow, queueSections,
+  boardCards, installTokenView, isStoppable, manualSetupCommands, setupTokenView, jobOutcome, jobRuntime, partitionJobs, queueEntryRow, queueSections,
   safeHttpUrl, shellQuote, storageMarkerCommand, STORAGE_NAME_PATTERN, storagesJsonEntry, USERNAME_MAX_LENGTH, USERNAME_PATTERN, verificationSummary, workerCard,
 } from "../lib/models.js";
 
@@ -273,6 +273,33 @@ describe("installTokenView", () => {
     const token = { token: "t", command: "curl -fsSL https://wh.example/install/t | bash", expires_at: now + 3600, kind: "persistent", group_id: "g" };
     expect(installTokenView(token, now)).toEqual({ command: token.command, kind: "persistent", expires: "expires in 1h" });
     expect(installTokenView({ ...token, expires_at: now }, now).expires).toBe("expired");
+  });
+});
+
+describe("setupTokenView", () => {
+  const token = { token: "t", command: "curl -fsSL https://wh.example/setup/t | bash", expires_at: now + 3600, worker: "none" };
+
+  test("shows the one command, its expiry and what it sets up", () => {
+    expect(setupTokenView(token, now)).toEqual({
+      command: "curl -fsSL https://wh.example/setup/t | bash",
+      expires: "expires in 1h",
+      includes: "API key, OMP extension and Claude Code MCP server",
+    });
+    expect(setupTokenView({ ...token, expires_at: now }, now).expires).toBe("expired");
+  });
+
+  test("mentions the personal worker when requested", () => {
+    expect(setupTokenView({ ...token, worker: "persistent" }, now).includes).toContain("personal worker");
+  });
+});
+
+describe("manualSetupCommands", () => {
+  test("write the client config for this origin and register both clients", () => {
+    const commands = manualSetupCommands("https://wh.example");
+    expect(commands).toContain(`printf '{"orchestrator_url": %s}\\n' '"https://wh.example"' > ~/.config/worker-harness/config.json`);
+    expect(commands).toContain("omp plugin install github:xeTaiz/worker-harness");
+    expect(commands.some((command) => command.startsWith("claude mcp add -s user worker-harness -- bun "))).toBe(true);
+    expect(commands.join("\n")).not.toContain("whk_");
   });
 });
 

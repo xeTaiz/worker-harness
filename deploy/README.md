@@ -31,7 +31,7 @@ worker/image/build-sif.sh --push   # docker build + apptainer build + apptainer 
 | Path / env | Content |
 | --- | --- |
 | `WH_WEB_DIR=/opt/wh/web` | copy of `web/` |
-| `WH_ASSETS_DIR=/opt/wh/assets` | `worker/` → `assets/worker/` (`start-wh.sh`, `entrypoint.sh`, daemon, Slurm wrapper, installer templates); `runner/wh_runner.py` → `assets/runner/wh_runner.py` |
+| `WH_ASSETS_DIR=/opt/wh/assets` | `worker/` → `assets/worker/` (`start-wh.sh`, `entrypoint.sh`, daemon, Slurm wrapper, installer templates); `runner/wh_runner.py` → `assets/runner/wh_runner.py`; `client/install/` → `assets/client/install/` (`setup.sh.tmpl`, the one-command client setup) |
 | `WH_DB_PATH=/var/lib/wh/wh.sqlite` | database, volume `wh-data` |
 | `/var/lib/tailscale` | Tailnet identity, volume `tailscale-state` |
 | `WH_TAILSCALE_SOCKET=/var/run/tailscale/tailscaled.sock` | tailscaled socket used by WhoIs and `tailscale ssh` |
@@ -288,6 +288,20 @@ loginctl enable-linger "$USER"
 The worker appears as `online` under Workers in the web UI within about 30 s.
 After that, `POST /admin/storages/{id}/verify` (the "verify" button) runs the
 write probe across all workers reporting the storage.
+
+## 9. Onboard users
+
+Each user signs in to the web UI, opens **Get started**, optionally ticks "also
+set up this machine as my personal worker", and runs the shown command on their
+own machine:
+
+```bash
+curl -fsSL https://worker-harness.d0me.xyz/setup/<token> | bash
+```
+
+It stores a new API key, installs the OMP extension and/or registers the Claude
+Code MCP server (whichever is installed) and, if ticked, runs the personal
+worker installer. The token is single use and valid for one hour.
 
 ## Operations
 

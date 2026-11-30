@@ -6,6 +6,8 @@
 #   /opt/wh/assets/worker   worker launcher, entrypoint, daemon, Slurm wrapper,
 #                           installer templates (WH_ASSETS_DIR/worker)
 #   /opt/wh/assets/runner   wh_runner.py staged onto workers (WH_ASSETS_DIR/runner)
+#   /opt/wh/assets/client/install  one-command client setup template
+#                           (WH_ASSETS_DIR/client/install/setup.sh.tmpl)
 #   /var/lib/tailscale      tailscaled identity (volume)
 #   /var/lib/wh             SQLite database (volume)
 
@@ -33,6 +35,7 @@ RUN pip install /src/server && rm -rf /src
 COPY web /opt/wh/web
 COPY worker /opt/wh/assets/worker
 COPY runner/wh_runner.py /opt/wh/assets/runner/wh_runner.py
+COPY client/install /opt/wh/assets/client/install
 
 COPY deploy/orchestrator/entrypoint.sh /usr/local/bin/wh-entrypoint
 COPY deploy/orchestrator/healthcheck.sh /usr/local/bin/wh-healthcheck

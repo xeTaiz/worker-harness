@@ -117,6 +117,7 @@ class Stack:
         shutil.copytree(REPO / "worker", assets / "worker", ignore=shutil.ignore_patterns("tests", "__pycache__"))
         (assets / "runner").mkdir()
         shutil.copy(REPO / "runner" / "wh_runner.py", assets / "runner" / "wh_runner.py")
+        shutil.copytree(REPO / "client" / "install", assets / "client" / "install", ignore=shutil.ignore_patterns("tests", "__pycache__"))
         (tmp / "headscale-key").write_text("unused\n")
         self._control_sock, self._registration_sock = bound_socket(), bound_socket()
         control_port = self._control_sock.getsockname()[1]

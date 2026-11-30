@@ -126,7 +126,7 @@ Dropped versus the old systems: `pi_sessions*`, `failures` (folded into events),
 | Credential | Who | How issued | Used for |
 | --- | --- | --- | --- |
 | Web session (cookie + CSRF) | humans in browser | login | web pages, key management |
-| API key `whk_…` | humans via clients | web page, or invite redemption | extension, MCP, CLI |
+| API key `whk_…` | humans via clients | web page, one-command setup (`/setup/<token>`), or invite redemption | extension, MCP, CLI |
 | Invite code (one-time) | new user's client | admin web page | `POST /enroll` (stage 2: also registers the tailcat client key) |
 | Worker identity | workers | Tailnet node + tag (WhoIs) | registration, heartbeat |
 | Lease token | ephemeral workers | client generates, server stores hash | first registration of a lease |
@@ -287,6 +287,10 @@ returns the caller's events.
   units, joins with a short-lived single-use pre-auth key for the group tag,
   lists the group's required storages and reports which markers it sees.
 - Personal worker installer: same, with `tag:wh-personal-<user>`.
+- Client setup ("Get started" tab): `curl -fsSL https://<orch>/setup/<one-time-token> | bash`
+  stores a new API key, installs the OMP extension and the Claude Code MCP server
+  where those clients exist and optionally chains into the personal worker installer
+  (CONTRACTS §4.1, §10.1).
 - Ephemeral nodes: ephemeral pre-auth keys, removed by Headscale when offline.
 - Minimum Headscale version to be confirmed against: database policy mode,
   tags on pre-auth keys, WhoIs.

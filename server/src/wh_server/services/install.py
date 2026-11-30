@@ -123,7 +123,7 @@ async def create_personal_token(
         lease_spec=None if req.lease is None else req.lease.model_dump(),
     )
 
-def _asset(deps: Deps, relative: Path) -> str:
+def asset(deps: Deps, relative: Path) -> str:
     path = deps.config.assets_dir / relative
     try:
         return path.read_text()
@@ -134,7 +134,7 @@ async def render_installer(deps: Deps, token: str) -> str:
     """The installer script for a redeemable token (does not consume it); 404 otherwise."""
     if await tokens_repo.get_redeemable(deps.db, hash_token(token), now=deps.clock()) is None:
         raise not_found("install token")
-    template = _asset(deps, INSTALL_TEMPLATE)
+    template = asset(deps, INSTALL_TEMPLATE)
     return template.replace("{{PUBLIC_URL}}", deps.config.public_url).replace("{{TOKEN}}", token)
 
 async def _creator_is_active(deps: Deps, row: Row) -> bool:
@@ -144,8 +144,8 @@ async def _creator_is_active(deps: Deps, row: Row) -> bool:
 async def redeem(deps: Deps, token: str, req: RedeemRequest) -> dict[str, Any]:
     """Consume a token once and return the ``InstallBundle``; 404 for unknown, used or expired tokens."""
     files = {
-        "start-wh.sh": _asset(deps, START_SCRIPT),
-        "wh-worker.service": _asset(deps, SERVICE_TEMPLATE),
+        "start-wh.sh": asset(deps, START_SCRIPT),
+        "wh-worker.service": asset(deps, SERVICE_TEMPLATE),
     }
     if deps.config.worker_image is None:
         raise ApiError(503, "WORKER_IMAGE_UNSET", "WH_WORKER_IMAGE is not configured")

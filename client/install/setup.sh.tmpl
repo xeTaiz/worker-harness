@@ -1,0 +1,315 @@
+#!/usr/bin/env bash
+# Worker Harness client setup, served by GET /setup/<token>:
+#   curl -fsSL <public url>/setup/<token> | bash
+# Redeems the one-time token for an API key and sets up, where present, the OMP
+# extension, the Claude Code MCP server and optionally a personal worker.
+# The script arrives on stdin: everything lives in main (called on the last
+# line), children get </dev/null and prompts read the terminal directly.
+set -euo pipefail
+umask 077
+
+PUBLIC_URL='{{PUBLIC_URL}}'
+TOKEN='{{TOKEN}}'
+
+log() { echo "[wh-setup] $*" >&2; }
+warn() { log "WARNING: $*"; }
+die() { log "ERROR: $*"; exit 1; }
+
+# ask PROMPT: 0 = yes, 1 = no, 2 = no terminal.
+ask() {
+  local answer=""
+  [ "$HAVE_TTY" = 1 ] || return 2
+  printf '[wh-setup] %s ' "$1" >&2
+  IFS= read -r answer <&3 || answer=""
+  case "$answer" in
+    [yY] | [yY][eE][sS]) return 0 ;;
+  esac
+  return 1
+}
+
+# write_file SRC DEST: atomic copy, mode 0600.
+write_file() {
+  local tmp
+  tmp="$(dirname "$2")/.$(basename "$2").tmp"
+  cp "$1" "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$2"
+}
+
+setup_key() {
+  local new="$WORK/api-key"
+  if [ ! -e "$KEY_FILE" ] || cmp -s "$new" "$KEY_FILE"; then
+    if [ -e "$KEY_FILE" ]; then
+      SUMMARY_KEY="unchanged ($KEY_FILE already holds this key)"
+    else
+      SUMMARY_KEY="written to $KEY_FILE"
+    fi
+    write_file "$new" "$KEY_FILE" || die "cannot write $KEY_FILE"
+    return 0
+  fi
+  local rc=0
+  ask "Replace the existing API key in $KEY_FILE? [y/N]" || rc=$?
+  if [ "$rc" = 0 ]; then
+    write_file "$new" "$KEY_FILE" || die "cannot write $KEY_FILE"
+    log "replaced $KEY_FILE; the old key remains valid on the server, revoke it in the web UI if unused"
+    SUMMARY_KEY="replaced in $KEY_FILE (old key still valid on the server; revoke it in the web UI)"
+    return 0
+  fi
+  write_file "$new" "$KEY_FILE.new" || die "cannot write $KEY_FILE.new"
+  if [ "$rc" = 2 ]; then
+    warn "$KEY_FILE holds a different key and there is no terminal to ask; kept it"
+  fi
+  warn "kept the existing key; the new key is in $KEY_FILE.new (to use it: mv $KEY_FILE.new $KEY_FILE)"
+  SUMMARY_KEY="kept existing $KEY_FILE; new key stored in $KEY_FILE.new"
+}
+
+setup_config() {
+  python3 - "$CONFIG_FILE" "$ORCHESTRATOR_URL" <<'PY'
+import json
+import os
+import shutil
+import sys
+
+path, url = sys.argv[1:]
+data = {}
+if os.path.exists(path):
+    try:
+        with open(path) as handle:
+            data = json.load(handle)
+        if not isinstance(data, dict):
+            raise ValueError("not a JSON object")
+    except ValueError as error:
+        shutil.copyfile(path, path + ".bak")
+        os.chmod(path + ".bak", 0o600)
+        print(f"[wh-setup] WARNING: {path} is invalid ({error}); backed up to {path}.bak", file=sys.stderr)
+        data = {}
+data["orchestrator_url"] = url
+temporary = os.path.join(os.path.dirname(path), "." + os.path.basename(path) + ".tmp")
+with open(temporary, "w") as handle:
+    handle.write(json.dumps(data, indent=2) + "\n")
+os.chmod(temporary, 0o600)
+os.replace(temporary, path)
+PY
+}
+
+setup_omp() {
+  log "installing the OMP extension"
+  if ! omp plugin install github:xeTaiz/worker-harness </dev/null; then
+    warn "omp plugin install github:xeTaiz/worker-harness failed"
+    SUMMARY_OMP="FAILED (retry: omp plugin install github:xeTaiz/worker-harness)"
+    return 0
+  fi
+  SUMMARY_OMP="extension installed"
+  local listing
+  listing="$(omp plugin list --json </dev/null 2>/dev/null)" || listing=""
+  if printf '%s' "$listing" | python3 -c '
+import json, sys
+try:
+    npm = json.load(sys.stdin).get("npm") or []
+except (ValueError, AttributeError):
+    sys.exit(1)
+sys.exit(0 if any(isinstance(e, dict) and e.get("name") == "pi-worker-harness" for e in npm) else 1)
+'; then
+    log "removing the old pi-worker-harness plugin"
+    if omp plugin uninstall pi-worker-harness </dev/null; then
+      SUMMARY_OMP="$SUMMARY_OMP (old pi-worker-harness removed)"
+    else
+      warn "omp plugin uninstall pi-worker-harness failed"
+      SUMMARY_OMP="$SUMMARY_OMP (removing old pi-worker-harness FAILED)"
+    fi
+  fi
+}
+
+# Fetch the public repo and swap in a fresh copy of client/ with its dependencies.
+install_client() {
+  local repo="$WORK/repo" revision=""
+  if command -v git >/dev/null 2>&1; then
+    git clone --quiet --depth 1 "${WH_SETUP_REPO:-https://github.com/xeTaiz/worker-harness}" "$repo" </dev/null \
+      || { warn "git clone failed"; return 1; }
+    revision="$(git -C "$repo" rev-parse HEAD </dev/null)" || revision=""
+  else
+    curl -fsSL -o "$WORK/repo.tar.gz" \
+      "${WH_SETUP_TARBALL:-https://codeload.github.com/xeTaiz/worker-harness/tar.gz/refs/heads/main}" \
+      || { warn "downloading the client failed"; return 1; }
+    mkdir -p "$repo"
+    tar -xzf "$WORK/repo.tar.gz" -C "$repo" --strip-components=1 </dev/null \
+      || { warn "extracting the client failed"; return 1; }
+  fi
+  [ -f "$repo/client/src/mcp/main.ts" ] || { warn "the downloaded repository has no client/src/mcp/main.ts"; return 1; }
+  mkdir -p "$(dirname "$CLIENT_DIR")"
+  rm -rf "$CLIENT_DIR.new"
+  cp -R "$repo/client" "$CLIENT_DIR.new" || { warn "cannot copy the client to $CLIENT_DIR.new"; return 1; }
+  (cd "$CLIENT_DIR.new" && "$BUN" install --production </dev/null) \
+    || { warn "bun install --production failed"; rm -rf "$CLIENT_DIR.new"; return 1; }
+  if [ -n "$revision" ]; then
+    echo "$revision" >"$CLIENT_DIR.new/.wh-revision"
+  fi
+  rm -rf "$CLIENT_DIR"
+  mv "$CLIENT_DIR.new" "$CLIENT_DIR" || { warn "cannot move $CLIENT_DIR.new to $CLIENT_DIR"; return 1; }
+}
+
+setup_claude() {
+  log "installing the MCP server for Claude Code into $CLIENT_DIR"
+  if ! install_client; then
+    SUMMARY_CLAUDE="FAILED (client download/install failed; previous copy kept)"
+    return 0
+  fi
+  local short
+  short="$(hostname -s 2>/dev/null)" || short=""
+  short="${short//[^A-Za-z0-9-]/-}"
+  [ -n "$short" ] || short="host"
+  claude mcp remove -s user worker-harness </dev/null >/dev/null 2>&1 || true
+  if claude mcp add -s user worker-harness -- "$BUN" "$CLIENT_DIR/src/mcp/main.ts" \
+    --client-key "claude-$short" </dev/null; then
+    SUMMARY_CLAUDE="MCP server worker-harness registered (user scope)"
+  else
+    warn "claude mcp add failed"
+    SUMMARY_CLAUDE="FAILED (claude mcp add)"
+  fi
+}
+
+setup_worker() {
+  local pattern='^curl -fsSL https?://[A-Za-z0-9._~:/%-]+/install/[A-Za-z0-9_-]+ [|] bash$'
+  if ! [[ $WORKER_COMMAND =~ $pattern ]]; then
+    warn "ignoring an unexpected worker install command from the server"
+    SUMMARY_WORKER="skipped (unexpected install command)"
+    return 0
+  fi
+  log "installing the personal worker"
+  if bash -c "$WORKER_COMMAND" </dev/null; then
+    SUMMARY_WORKER="installed"
+  else
+    warn "the worker installation failed (the API key and clients are set up)"
+    SUMMARY_WORKER="FAILED (install tokens are single use: create a new worker install command in the web UI under Get started -> advanced)"
+  fi
+}
+
+main() {
+  for tool in curl python3; do
+    command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
+  done
+
+  HAVE_TTY=0
+  if { exec 3<"${WH_SETUP_TTY:-/dev/tty}"; } 2>/dev/null; then HAVE_TTY=1; fi
+
+  # Every check happens before the token is redeemed: it cannot be used again.
+  HAVE_OMP=0 HAVE_CLAUDE=0 BUN="" CLAUDE_SKIP=""
+  command -v omp >/dev/null 2>&1 && HAVE_OMP=1
+  command -v claude >/dev/null 2>&1 && HAVE_CLAUDE=1
+  WORK="$(mktemp -d)"
+  trap 'rm -rf "$WORK"' EXIT
+  if [ "$HAVE_CLAUDE" = 1 ]; then
+    if ! command -v bun >/dev/null 2>&1; then
+      rc=0
+      ask "Claude Code needs bun for the MCP server. Install bun with the official installer (https://bun.sh/install)? [y/N]" || rc=$?
+      if [ "$rc" = 0 ]; then
+        if curl -fsSL -o "$WORK/bun-install.sh" "${WH_SETUP_BUN_INSTALLER:-https://bun.sh/install}" \
+          && bash "$WORK/bun-install.sh" </dev/null; then
+          export PATH="$HOME/.bun/bin:$PATH"
+          hash -r
+        else
+          warn "installing bun failed"
+        fi
+        command -v bun >/dev/null 2>&1 || CLAUDE_SKIP="bun installation failed"
+      elif [ "$rc" = 2 ]; then
+        CLAUDE_SKIP="bun not found and no terminal to ask; install it from https://bun.sh"
+      else
+        CLAUDE_SKIP="bun not installed; install it from https://bun.sh"
+      fi
+      [ -z "$CLAUDE_SKIP" ] || warn "skipping Claude Code: $CLAUDE_SKIP"
+    fi
+    [ -n "$CLAUDE_SKIP" ] || BUN="$(command -v bun)"
+  fi
+  if [ "$HAVE_OMP" = 0 ] && [ "$HAVE_CLAUDE" = 0 ]; then
+    log "neither OMP (omp) nor Claude Code (claude) was found; storing the API key and config only"
+  fi
+
+  python3 - "$(hostname)" >"$WORK/redeem.json" <<'PY'
+import json
+import sys
+
+print(json.dumps({"hostname": sys.argv[1]}))
+PY
+  log "redeeming setup token at $PUBLIC_URL"
+  status="$(curl -sS -o "$WORK/response.json" -w '%{http_code}' -X POST \
+    -H 'Content-Type: application/json' --data-binary "@$WORK/redeem.json" \
+    "$PUBLIC_URL/api/v1/setup/$TOKEN/redeem" </dev/null)" || die "cannot reach $PUBLIC_URL"
+  case "$status" in
+    2??) ;;
+    *) die "redeem failed (HTTP $status): $(head -c 500 "$WORK/response.json" 2>/dev/null)" ;;
+  esac
+
+  plan="$(python3 - "$WORK/response.json" "$WORK/api-key" <<'PY'
+import json
+import os
+import re
+import shlex
+import sys
+
+response_path, key_path = sys.argv[1:]
+try:
+    with open(response_path) as handle:
+        response = json.load(handle)
+except ValueError:
+    raise SystemExit("[wh-setup] ERROR: the server response is not JSON")
+if not isinstance(response, dict):
+    raise SystemExit("[wh-setup] ERROR: the server response is not a JSON object")
+key = response.get("api_key")
+url = response.get("orchestrator_url")
+command = response.get("worker_install_command")
+if not isinstance(key, str) or not re.fullmatch(r"whk_[A-Za-z0-9_-]+", key):
+    raise SystemExit("[wh-setup] ERROR: the server returned no valid API key")
+if not isinstance(url, str) or not re.fullmatch(r"https?://[^\s'\"]+", url):
+    raise SystemExit("[wh-setup] ERROR: the server returned no valid orchestrator_url")
+if command is not None and not isinstance(command, str):
+    raise SystemExit("[wh-setup] ERROR: invalid worker_install_command")
+with open(key_path, "w") as handle:
+    handle.write(key + "\n")
+os.chmod(key_path, 0o600)
+print(f"ORCHESTRATOR_URL={shlex.quote(url)}")
+print(f"WORKER_COMMAND={shlex.quote(command or '')}")
+PY
+)" || die "cannot use the server response"
+  eval "$plan"
+
+  CONFIG_DIR="$HOME/.config/worker-harness"
+  KEY_FILE="$CONFIG_DIR/api-key"
+  CONFIG_FILE="$CONFIG_DIR/config.json"
+  CLIENT_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/worker-harness/client"
+  mkdir -p "$CONFIG_DIR" || die "cannot create $CONFIG_DIR"
+  chmod 700 "$CONFIG_DIR"
+  setup_key
+  SUMMARY_CONFIG="orchestrator_url set in $CONFIG_FILE"
+  if ! setup_config; then
+    warn "cannot update $CONFIG_FILE"
+    SUMMARY_CONFIG="FAILED to update $CONFIG_FILE"
+  fi
+
+  SUMMARY_OMP="not found (later: omp plugin install github:xeTaiz/worker-harness)"
+  [ "$HAVE_OMP" = 0 ] || setup_omp
+
+  SUMMARY_CLAUDE="not found"
+  if [ "$HAVE_CLAUDE" = 1 ]; then
+    if [ -n "$CLAUDE_SKIP" ]; then
+      SUMMARY_CLAUDE="skipped ($CLAUDE_SKIP)"
+    else
+      setup_claude
+    fi
+  fi
+
+  SUMMARY_WORKER="not requested"
+  [ -z "$WORKER_COMMAND" ] || setup_worker
+
+  log ""
+  log "Summary"
+  log "  API key:     $SUMMARY_KEY"
+  log "  config:      $SUMMARY_CONFIG"
+  log "  OMP:         $SUMMARY_OMP"
+  log "  Claude Code: $SUMMARY_CLAUDE"
+  log "  worker:      $SUMMARY_WORKER"
+  if [ "$HAVE_OMP" = 0 ] && [ "$HAVE_CLAUDE" = 0 ]; then
+    log "No client found. Later: after installing OMP run 'omp plugin install github:xeTaiz/worker-harness';"
+    log "for Claude Code (needs bun) create a new setup command in the web UI under Get started and run it."
+  fi
+  log "Verify: in omp the tools wh_read / wh_dispatch are available; 'claude mcp list' shows worker-harness."
+}
+
+main "$@"

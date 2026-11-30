@@ -6,6 +6,7 @@
 !web/**
 !worker/**
 !runner/wh_runner.py
+!client/install/**
 !deploy/orchestrator/entrypoint.sh
 !deploy/orchestrator/healthcheck.sh
 **/*.sif
