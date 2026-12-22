@@ -114,7 +114,7 @@ function mountWorkers({ api, view, isCurrent }) {
 function mountGetStarted({ api, view }) {
   const result = h("div");
   view.append(section("Get started",
-    muted("One command sets up this computer: it stores a new API key in ~/.config/worker-harness, installs the OMP extension (tools wh_read and wh_dispatch) if omp is installed, registers the MCP server with Claude Code if claude is installed and, if you tick the box, installs this machine as your personal worker. Rerunning it updates instead of duplicating."),
+    muted("One command sets up this computer: it stores a new API key in ~/.config/agent-secrets/worker-harness.api-key, installs the OMP extension (tools wh_read and wh_dispatch) if omp is installed, registers the MCP server with Claude Code if claude is installed and, if you tick the box, installs this machine as your personal worker. Rerunning it updates instead of duplicating."),
     form([field("Also set up this machine as my personal worker", "worker", { type: "checkbox" })],
       "Create setup command", async (values) => {
         const body = { worker: values.worker ? "persistent" : "none" };
