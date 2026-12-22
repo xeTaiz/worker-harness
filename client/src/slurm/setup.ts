@@ -10,7 +10,7 @@ import type { CommandUI } from "../extension/registry.ts";
 import type { StorageView, WorkerView, JobCreate, JobView } from "../types.ts";
 import { discoverCluster, normalizeRuntimeSetup, type DiscoveryResult, type DiscoveryTarget } from "./discovery.ts";
 import {
-  CONTROL_CHARACTERS, exists, managedConfigPath, prepareManagedConnection, privateFile, privateRead, replacePrivateJson, resolveSetupSsh,
+  CONTROL_CHARACTERS, exists, managedConfigPath, migrateLegacyClusterKey, prepareManagedConnection, privateFile, privateRead, replacePrivateJson, resolveSetupSsh,
   safeRead, sharedKeyPaths, sshInstructions, sshLayout, validateKey, withConfigLock, type Connection,
 } from "./managed-ssh.ts";
 import { DEFAULT_ALLOCATION_WALLTIME_SECONDS, IDENTIFIER, loadClusterProfiles, parseClusterProfiles, type ClusterProfile, type Environment, type StorageMapping } from "./profiles.ts";
@@ -189,6 +189,8 @@ export async function runClusterAdd(ui: CommandUI, args: string, options: SetupO
     const { key } = sharedKeyPaths(env);
     // Reject a symlink/non-regular config before any prompt or credential creation.
     await safeRead(configPath);
+    // Relocates an already-consented legacy key; the consent text below then names the real path.
+    await migrateLegacyClusterKey(env);
     const existing = await loadClusterProfiles(env);
     const drafts = await readDrafts(env);
     const requested = args.trim();

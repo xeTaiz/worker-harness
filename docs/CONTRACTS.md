@@ -480,16 +480,18 @@ writes nothing when the policy is up to date. `wh-server sync-policy` runs
 - "This machine": sha256 hex of `/etc/machine-id` contents (trimmed) equals a
   personal worker's `machine_id_hash` → labelled `this machine`.
 - Slurm client state: `${XDG_STATE_HOME:-~/.local/state}/worker-harness/slurm/`,
-  cluster profiles `~/.config/worker-harness/clusters.json`.
+  cluster profiles `~/.config/worker-harness/clusters.json` with managed SSH configs, known_hosts,
+  setup drafts and lock files beside it. The per-machine cluster SSH key pair is
+  `${AGENT_SECRETS_DIR:-~/.config/agent-secrets}/worker-harness-cluster.ed25519{,.pub}` (0600, directory 0700).
+  A key left at the old `<clusters.json dir>/id_ed25519` is moved there once (managed configs are
+  repointed, then the old pair is deleted) on the next `/cluster-add`, `cluster_submit` or lease poll.
 
 ### 10.1 Client install (`client/install/setup.sh.tmpl`)
 
 `curl -fsSL <WH_PUBLIC_URL>/setup/<token> | bash` (web "Get started" tab, §4.1), run as the
 user on their own machine:
 
-1. Checks `curl` and `python3` and that `${AGENT_SECRETS_DIR:-~/.config/agent-secrets}` is
-   writable before redeeming (a read-only sandbox mount fails with "run enrollment on the host"
-   and leaves the token unused). If `claude` is on PATH and `bun` is not, asks
+1. Checks `curl` and `python3` before redeeming. If `claude` is on PATH and `bun` is not, asks
    on the terminal whether to run the official bun installer; otherwise the Claude Code part is
    skipped.
 2. Redeems the token (`{hostname}`) and writes `${AGENT_SECRETS_DIR:-~/.config/agent-secrets}/worker-harness.api-key` (0600) and

@@ -8,6 +8,7 @@ import {
   observationFromScheduler, RUN_FILES, sbatchArguments, schedulerComment, schedulerJobName, type ClusterSubmitRequest, type RuntimeAssets,
 } from "./lease.ts";
 import { journalDirectory, JournalStore, validRequestId, type SubmissionJournal } from "./journal.ts";
+import { migrateLegacyClusterKey } from "./managed-ssh.ts";
 import { loadClusterProfiles, type ClusterProfile, type Environment } from "./profiles.ts";
 import { INVENTORY, LEASE_PARENT, READ_RECEIPT, runJson, SCHEDULER_ROWS, STAGE, SUBMIT, type SchedulerRow, type SubmitReceipt } from "./remote.ts";
 import { parseInventory, sizeResources, type InventorySource } from "./resources.ts";
@@ -88,6 +89,9 @@ export class SlurmClient {
   }
 
   async profile(id: string): Promise<ClusterProfile> {
+    // Best effort: until the move succeeds the managed configs still name the legacy
+    // key, so SSH keeps working; /cluster-add reports why the move failed.
+    await migrateLegacyClusterKey(this.env).catch(() => false);
     const profile = (await loadClusterProfiles(this.env)).find((entry) => entry.id === id);
     if (!profile) throw new SlurmClientError("CLUSTER_NOT_FOUND", `unknown cluster profile ${JSON.stringify(id)}; add one with /cluster-add`);
     return profile;
@@ -228,6 +232,7 @@ export class SlurmClient {
   async pollOnce(signal?: AbortSignal): Promise<void> {
     const store = this.journals();
     const active = await store.active();
+    if (active.length) await migrateLegacyClusterKey(this.env).catch(() => false);
     const byProfile: Record<string, SubmissionJournal[]> = {};
     for (const journal of active) (byProfile[journal.profile.id] ??= []).push(journal);
     for (const journals of Object.values(byProfile)) {

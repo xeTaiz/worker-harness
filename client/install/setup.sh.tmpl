@@ -191,15 +191,6 @@ main() {
   if { exec 3<"${WH_SETUP_TTY:-/dev/tty}"; } 2>/dev/null; then HAVE_TTY=1; fi
 
   # Every check happens before the token is redeemed: it cannot be used again.
-  SECRETS_DIR="${AGENT_SECRETS_DIR:-$HOME/.config/agent-secrets}"
-  probe="$SECRETS_DIR"
-  while [ ! -e "$probe" ] && [ "$probe" != "/" ] && [ "$probe" != "." ]; do
-    probe="$(dirname "$probe")"
-  done
-  if [ -e "$probe" ] && [ ! -w "$probe" ]; then
-    die "$SECRETS_DIR is not writable (read-only sandbox?); run enrollment on the host"
-  fi
-
   HAVE_OMP=0 HAVE_CLAUDE=0 BUN="" CLAUDE_SKIP=""
   command -v omp >/dev/null 2>&1 && HAVE_OMP=1
   command -v claude >/dev/null 2>&1 && HAVE_CLAUDE=1
@@ -280,13 +271,14 @@ PY
   eval "$plan"
 
   CONFIG_DIR="$HOME/.config/worker-harness"
+  SECRETS_DIR="${AGENT_SECRETS_DIR:-$HOME/.config/agent-secrets}"
   KEY_FILE="$SECRETS_DIR/worker-harness.api-key"
   CONFIG_FILE="$CONFIG_DIR/config.json"
   CLIENT_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/worker-harness/client"
   mkdir -p "$CONFIG_DIR" || die "cannot create $CONFIG_DIR"
   chmod 700 "$CONFIG_DIR"
-  mkdir -p "$SECRETS_DIR" || die "cannot create $SECRETS_DIR (run enrollment on the host)"
-  chmod 700 "$SECRETS_DIR" || die "cannot set permissions on $SECRETS_DIR (run enrollment on the host)"
+  mkdir -p "$SECRETS_DIR" || die "cannot create $SECRETS_DIR"
+  chmod 700 "$SECRETS_DIR"
   setup_key
   SUMMARY_CONFIG="orchestrator_url set in $CONFIG_FILE"
   if ! setup_config; then

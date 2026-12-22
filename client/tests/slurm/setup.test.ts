@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CommandUI } from "../../src/extension/registry.ts";
 import { parseDiscovery, type DiscoveryResult } from "../../src/slurm/discovery.ts";
+import { migrateLegacyClusterKey } from "../../src/slurm/managed-ssh.ts";
 import { buildDiscoveredProfiles, discoveredTargetId, runClusterAdd, type SetupDraft, type SetupOptions } from "../../src/slurm/setup.ts";
 import { SlurmClientError, type SlurmTransport } from "../../src/slurm/ssh.ts";
 import type { StorageView } from "../../src/types.ts";
@@ -68,19 +69,99 @@ test("first run creates the shared key and managed config, then stops with autho
   expect(text).toContain("/cluster-add ibex");
   expect(calls.ssh).toBe(0);
   const directory = join(home, ".config", "worker-harness");
-  expect((await stat(join(directory, "id_ed25519"))).mode & 0o777).toBe(0o600);
+  const secrets = join(home, ".config", "agent-secrets");
+  const key = join(secrets, "worker-harness-cluster.ed25519");
+  expect((await stat(secrets)).mode & 0o777).toBe(0o700);
+  expect((await stat(key)).mode & 0o777).toBe(0o600);
+  expect((await stat(key + ".pub")).mode & 0o777).toBe(0o600);
+  await expect(stat(join(directory, "id_ed25519"))).rejects.toThrow();
   const config = await readFile(join(directory, "ssh", "ibex", "config"), "utf8");
   expect(config).toStartWith("Host ibex-login\n");
+  expect(config).toContain(`IdentityFile "${key}"`);
   expect(config).toContain("IdentitiesOnly yes");
   expect(config).toContain(`UserKnownHostsFile "${join(directory, "known_hosts")}"`);
   expect((await drafts())[0]).toMatchObject({ id: "ibex", phase: "ssh" });
+});
+
+test("AGENT_SECRETS_DIR places the cluster key; configs stay in the worker-harness directory", async () => {
+  const custom = join(home, "custom-secrets");
+  const { options: o } = options({ env: { ...env, AGENT_SECRETS_DIR: custom } });
+  await runClusterAdd(scriptedUi(["ibex-login", "ibex", "", true]).ui, "", o);
+  const key = join(custom, "worker-harness-cluster.ed25519");
+  expect((await stat(key)).mode & 0o777).toBe(0o600);
+  expect(await readFile(join(home, ".config", "worker-harness", "ssh", "ibex", "config"), "utf8")).toContain(`IdentityFile "${key}"`);
 });
 
 test("declining consent writes nothing", async () => {
   const { ui } = scriptedUi(["ibex-login", "ibex", "", false]);
   const text = await runClusterAdd(ui, "", options().options);
   expect(text).toContain("cancelled before consent");
-  await expect(stat(join(home, ".config", "worker-harness", "id_ed25519"))).rejects.toThrow();
+  await expect(stat(join(home, ".config", "agent-secrets", "worker-harness-cluster.ed25519"))).rejects.toThrow();
+});
+
+/** Recreate the pre-agent-secrets layout: key pair in the config dir, managed config pointing at it. */
+async function legacySetup(): Promise<{ directory: string; legacy: string; key: string; privateKey: string; publicKey: string }> {
+  await runClusterAdd(scriptedUi(["ibex-login", "ibex", "", true]).ui, "", options().options);
+  const directory = join(home, ".config", "worker-harness");
+  const key = join(home, ".config", "agent-secrets", "worker-harness-cluster.ed25519");
+  const legacy = join(directory, "id_ed25519");
+  const privateKey = await readFile(key, "utf8");
+  const publicKey = await readFile(key + ".pub", "utf8");
+  await writeFile(legacy, privateKey, { mode: 0o600 });
+  await writeFile(legacy + ".pub", publicKey, { mode: 0o600 });
+  await rm(key); await rm(key + ".pub");
+  for (const name of ["config", "bootstrap_config"]) {
+    const path = join(directory, "ssh", "ibex", name);
+    await writeFile(path, (await readFile(path, "utf8")).replace(`IdentityFile "${key}"`, `IdentityFile "${legacy}"`));
+  }
+  return { directory, legacy, key, privateKey, publicKey };
+}
+
+test("a legacy cluster key moves to agent-secrets once and managed configs follow it", async () => {
+  const { directory, legacy, key, privateKey, publicKey } = await legacySetup();
+  expect(await migrateLegacyClusterKey(env)).toBe(true);
+  expect(await readFile(key, "utf8")).toBe(privateKey);
+  expect(await readFile(key + ".pub", "utf8")).toBe(publicKey);
+  expect((await stat(key)).mode & 0o777).toBe(0o600);
+  expect((await stat(join(home, ".config", "agent-secrets"))).mode & 0o777).toBe(0o700);
+  await expect(stat(legacy)).rejects.toThrow();
+  await expect(stat(legacy + ".pub")).rejects.toThrow();
+  const config = await readFile(join(directory, "ssh", "ibex", "config"), "utf8");
+  expect(config).toContain(`IdentityFile "${key}"`);
+  expect(config).not.toContain(legacy);
+  expect((await stat(join(directory, "ssh", "ibex", "config"))).mode & 0o777).toBe(0o600);
+  expect(await migrateLegacyClusterKey(env)).toBe(false);
+  // The resumed setup accepts the migrated config byte-for-byte (no "configuration changed" refusal).
+  const text = await runClusterAdd(scriptedUi([]).ui, "ibex", options().options);
+  expect(text).not.toContain("changed");
+});
+
+test("a legacy key without its .pub is migrated with the derived public key", async () => {
+  const { legacy, key, publicKey } = await legacySetup();
+  await rm(legacy + ".pub");
+  expect(await migrateLegacyClusterKey(env)).toBe(true);
+  expect((await readFile(key + ".pub", "utf8")).split(" ").slice(0, 2)).toEqual(publicKey.split(" ").slice(0, 2));
+  expect((await stat(key + ".pub")).mode & 0o777).toBe(0o600);
+  await expect(stat(legacy)).rejects.toThrow();
+});
+
+test("a world-readable legacy .pub (ssh-keygen default 0644) does not block migration", async () => {
+  const { legacy, key, publicKey } = await legacySetup();
+  await chmod(legacy + ".pub", 0o644);
+  expect(await migrateLegacyClusterKey(env)).toBe(true);
+  expect(await readFile(key + ".pub", "utf8")).toBe(publicKey.trim() + "\n");
+  expect((await stat(key + ".pub")).mode & 0o777).toBe(0o600);
+  await expect(stat(legacy + ".pub")).rejects.toThrow();
+});
+
+test("a different key at the new path blocks migration and moves nothing", async () => {
+  const { directory, legacy, key } = await legacySetup();
+  await mkdir(join(home, ".config", "agent-secrets"), { recursive: true });
+  await writeFile(key, "other\n", { mode: 0o600 });
+  await writeFile(key + ".pub", "other.pub\n", { mode: 0o600 });
+  await expect(migrateLegacyClusterKey(env)).rejects.toThrow("Two different cluster keys");
+  expect(await readFile(join(directory, "ssh", "ibex", "config"), "utf8")).toContain(`IdentityFile "${legacy}"`);
+  expect((await stat(legacy)).isFile()).toBe(true);
 });
 
 test("resume maps a visible storage, verifies, discovers and registers profiles atomically", async () => {

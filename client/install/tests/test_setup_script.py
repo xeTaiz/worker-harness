@@ -132,17 +132,6 @@ def test_agent_secrets_dir_override(host):
     assert mode(key) == 0o600
     assert not host.key_file.exists()
 
-def test_readonly_secrets_dir_fails_before_redeem(host):
-    ro_dir = host.tmp / "ro-secrets"
-    ro_dir.mkdir(mode=0o500)
-    try:
-        result = host.run(AGENT_SECRETS_DIR=str(ro_dir))
-    finally:
-        ro_dir.chmod(0o700)
-    assert result.returncode != 0
-    assert "run enrollment on the host" in result.stderr
-    assert host.server.requests == []
-
 def test_redeem_404_fails_and_writes_nothing(host):
     host.add("omp", "claude", "bun", "git")
     host.server.respond(404)
