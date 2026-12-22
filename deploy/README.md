@@ -307,6 +307,27 @@ worker installer. The token is single use and valid for one hour.
 
 - Upgrade: `docker compose -f deploy/compose.yml pull && docker compose -f deploy/compose.yml up -d`
   (or `git pull` and `up -d --build` when building locally).
+- Production (worker-harness.d0me.xyz) does not use the in-repo layout above. The operator
+  compose file is `/docker/worker-harness-mu/compose.yml`, and that directory is not a git
+  repository. Its `wh-orch` service builds from `./worker-harness-forreal`, a git checkout of
+  origin, with `deploy/orchestrator/Dockerfile`. To deploy commit `<sha>`:
+
+  ```bash
+  cd /docker/worker-harness-mu/worker-harness-forreal
+  git status --short                        # stop if tracked files are modified
+  PREV=$(git rev-parse HEAD)                # rollback target
+  git fetch origin && git merge-base --is-ancestor HEAD <sha>
+  git -c advice.detachedHead=false checkout --detach <sha>
+  cd .. && docker compose build wh-orch     # old container keeps serving
+  docker compose up -d --no-build wh-orch   # seconds of downtime
+  docker compose logs --since 2m wh-orch | grep "Tailnet ready"
+  ```
+
+  Before deploying, check that the live schema (`pragma user_version` of
+  `/var/lib/wh/wh.sqlite` in `wh-orch`) is not newer than the highest migration in `<sha>`.
+  Rollback: `git checkout --detach "$PREV"` in the checkout, then repeat the build and `up`.
+  Running jobs survive the restart: runners are detached on the workers, a worker counts as
+  offline only after 120 s without a heartbeat, and its jobs become lost after 600 s more.
 - Backup: volumes `worker-harness_wh-data` (SQLite) and
   `worker-harness_tailscale-state` (node identity).
 - Lost Tailnet identity: create a new orchestrator pre-auth key (step 2),
