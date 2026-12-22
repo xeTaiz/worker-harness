@@ -45,11 +45,12 @@ def test_fresh_machine_with_both_clients(host):
     assert path == f"/api/v1/setup/{TOKEN}/redeem"
     assert body == {"hostname": socket.gethostname()}
 
-    key = host.config / "api-key"
+    key = host.key_file
     assert key.read_text() == "whk_secretkey1\n"
     assert mode(key) == 0o600
+    assert mode(host.secrets) == 0o700
     assert mode(host.config) == 0o700
-    assert not (host.config / "api-key.new").exists()
+    assert not (host.secrets / "worker-harness.api-key.new").exists()
     assert "whk_secretkey1" not in result.stderr + result.stdout
     config = host.config / "config.json"
     assert json.loads(config.read_text()) == {"orchestrator_url": "https://orch.example:12888"}
@@ -115,11 +116,32 @@ def test_only_claude(host):
 def test_neither_client_writes_key_and_config(host):
     result = host.run()
     assert result.returncode == 0, result.stderr
-    assert (host.config / "api-key").read_text() == "whk_secretkey1\n"
+    assert host.key_file.read_text() == "whk_secretkey1\n"
     assert json.loads((host.config / "config.json").read_text())["orchestrator_url"] == "https://orch.example:12888"
     assert "neither OMP (omp) nor Claude Code (claude) was found" in result.stderr
     assert "No client found" in summary(result)
 
+
+def test_agent_secrets_dir_override(host):
+    custom = host.tmp / "custom-secrets"
+    result = host.run(AGENT_SECRETS_DIR=str(custom))
+    assert result.returncode == 0, result.stderr
+    key = custom / "worker-harness.api-key"
+    assert key.read_text() == "whk_secretkey1\n"
+    assert mode(custom) == 0o700
+    assert mode(key) == 0o600
+    assert not host.key_file.exists()
+
+def test_readonly_secrets_dir_fails_before_redeem(host):
+    ro_dir = host.tmp / "ro-secrets"
+    ro_dir.mkdir(mode=0o500)
+    try:
+        result = host.run(AGENT_SECRETS_DIR=str(ro_dir))
+    finally:
+        ro_dir.chmod(0o700)
+    assert result.returncode != 0
+    assert "run enrollment on the host" in result.stderr
+    assert host.server.requests == []
 
 def test_redeem_404_fails_and_writes_nothing(host):
     host.add("omp", "claude", "bun", "git")
@@ -136,12 +158,12 @@ def test_invalid_api_key_in_response_is_fatal(host):
     host.server.respond(api_key="sk_wrong")
     result = host.run()
     assert result.returncode != 0
-    assert not (host.config / "api-key").exists()
+    assert not host.key_file.exists()
 
 
 def write_existing_key(host, key: str = "whk_oldkey\n"):
-    host.config.mkdir(parents=True)
-    (host.config / "api-key").write_text(key)
+    host.secrets.mkdir(parents=True)
+    host.key_file.write_text(key)
 
 
 def test_existing_different_key_interactive_keep(host):
@@ -149,20 +171,20 @@ def test_existing_different_key_interactive_keep(host):
     result = host.run(answers="n\n")
     assert result.returncode == 0, result.stderr
     assert "Replace the existing API key" in result.stderr
-    assert (host.config / "api-key").read_text() == "whk_oldkey\n"
-    new = host.config / "api-key.new"
+    assert host.key_file.read_text() == "whk_oldkey\n"
+    new = host.secrets / "worker-harness.api-key.new"
     assert new.read_text() == "whk_secretkey1\n"
     assert mode(new) == 0o600
-    assert "api-key.new" in summary(result)
+    assert "worker-harness.api-key.new" in summary(result)
 
 
 def test_existing_different_key_interactive_replace(host):
     write_existing_key(host)
     result = host.run(answers="y\n")
     assert result.returncode == 0, result.stderr
-    assert (host.config / "api-key").read_text() == "whk_secretkey1\n"
-    assert mode(host.config / "api-key") == 0o600
-    assert not (host.config / "api-key.new").exists()
+    assert host.key_file.read_text() == "whk_secretkey1\n"
+    assert mode(host.key_file) == 0o600
+    assert not (host.secrets / "worker-harness.api-key.new").exists()
     assert "revoke" in result.stderr
 
 
@@ -170,8 +192,8 @@ def test_existing_different_key_without_terminal_keeps_it(host):
     write_existing_key(host)
     result = host.run()
     assert result.returncode == 0, result.stderr
-    assert (host.config / "api-key").read_text() == "whk_oldkey\n"
-    assert (host.config / "api-key.new").read_text() == "whk_secretkey1\n"
+    assert host.key_file.read_text() == "whk_oldkey\n"
+    assert (host.secrets / "worker-harness.api-key.new").read_text() == "whk_secretkey1\n"
     assert "no terminal" in result.stderr and "WARNING" in result.stderr
 
 
@@ -179,8 +201,8 @@ def test_identical_key_is_kept_without_new_file(host):
     write_existing_key(host, "whk_secretkey1\n")
     result = host.run()
     assert result.returncode == 0, result.stderr
-    assert (host.config / "api-key").read_text() == "whk_secretkey1\n"
-    assert not (host.config / "api-key.new").exists()
+    assert host.key_file.read_text() == "whk_secretkey1\n"
+    assert not (host.secrets / "worker-harness.api-key.new").exists()
     assert "Replace" not in result.stderr
 
 
@@ -212,7 +234,7 @@ def test_rerun_is_idempotent(host):
     assert [path for path, _ in host.server.requests] == [
         f"/api/v1/setup/{TOKEN}/redeem", "/api/v1/setup/stp_SECOND/redeem"]
     assert sorted(p.relative_to(host.home) for p in host.home.rglob("*")) == files_before
-    assert not (host.config / "api-key.new").exists()
+    assert not (host.secrets / "worker-harness.api-key.new").exists()
     installs = [c for c in host.calls("omp") if c[:2] == ["plugin", "install"]]
     assert len(installs) == 2
     assert [c[:2] for c in host.calls("claude")] == [["mcp", "remove"], ["mcp", "add"]] * 2
@@ -237,7 +259,7 @@ def test_old_plugin_kept_when_install_fails(host):
     assert result.returncode == 0, result.stderr
     assert host.calls("omp") == [["plugin", "install", "github:xeTaiz/worker-harness"]]
     assert "OMP:         FAILED" in summary(result)
-    assert (host.config / "api-key").exists()
+    assert host.key_file.exists()
 
 
 def test_no_uninstall_when_old_plugin_absent(host):
@@ -285,7 +307,7 @@ def test_claude_without_bun_and_terminal_is_skipped(host):
     assert result.returncode == 0, result.stderr
     assert host.calls("claude") == [] and host.calls("git") == []
     assert host.calls("omp")[0][:2] == ["plugin", "install"]
-    assert (host.config / "api-key").exists()
+    assert host.key_file.exists()
     assert "Claude Code: skipped (bun not found and no terminal" in summary(result)
 
 

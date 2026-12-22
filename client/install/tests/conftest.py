@@ -149,6 +149,8 @@ class Host:
         self.server = FakeOrchestrator()
         self.server.respond()
         self.config = self.home / ".config" / "worker-harness"
+        self.secrets = self.home / ".config" / "agent-secrets"
+        self.key_file = self.secrets / "worker-harness.api-key"
         self.client = self.home / ".local" / "share" / "worker-harness" / "client"
 
     def add(self, *names: str):

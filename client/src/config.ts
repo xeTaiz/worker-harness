@@ -27,6 +27,11 @@ export function configDir(env: Env): string {
   return join(env.HOME || homedir(), ".config", "worker-harness");
 }
 
+export function secretsDir(env: Env): string {
+  const override = env.AGENT_SECRETS_DIR?.trim();
+  return override || join(env.HOME || homedir(), ".config", "agent-secrets");
+}
+
 function readOptional(path: string): string | null {
   try {
     return readFileSync(path, "utf8");
@@ -56,7 +61,7 @@ export function resolveApiKey(env: Env): string {
     if (content === null) throw new ConfigError(`WH_API_KEY_FILE points to ${path}, which does not exist.`);
     return checkKey(content, path);
   }
-  const path = join(configDir(env), "api-key");
+  const path = join(secretsDir(env), "worker-harness.api-key");
   const content = readOptional(path);
   if (content === null) {
     throw new ConfigError(

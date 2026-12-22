@@ -467,7 +467,7 @@ writes nothing when the policy is up to date. `wh-server sync-policy` runs
 ## 10. Client
 
 - Credential: `WH_API_KEY`, then `WH_API_KEY_FILE`, then
-  `~/.config/worker-harness/api-key`; fail closed with a clear message.
+  `${AGENT_SECRETS_DIR:-~/.config/agent-secrets}/worker-harness.api-key`; fail closed with a clear message.
 - Base URL: `WH_ORCHESTRATOR_URL`, then `~/.config/worker-harness/config.json`
   `{"orchestrator_url"}`.
 - One API module (`client/src/api.ts`) used by the OMP extension
@@ -487,13 +487,15 @@ writes nothing when the policy is up to date. `wh-server sync-policy` runs
 `curl -fsSL <WH_PUBLIC_URL>/setup/<token> | bash` (web "Get started" tab, §4.1), run as the
 user on their own machine:
 
-1. Checks `curl` and `python3` before redeeming. If `claude` is on PATH and `bun` is not, asks
+1. Checks `curl` and `python3` and that `${AGENT_SECRETS_DIR:-~/.config/agent-secrets}` is
+   writable before redeeming (a read-only sandbox mount fails with "run enrollment on the host"
+   and leaves the token unused). If `claude` is on PATH and `bun` is not, asks
    on the terminal whether to run the official bun installer; otherwise the Claude Code part is
    skipped.
-2. Redeems the token (`{hostname}`) and writes `~/.config/worker-harness/api-key` (0600) and
-   merges `orchestrator_url` into `config.json`. An existing different key is replaced only if
+2. Redeems the token (`{hostname}`) and writes `${AGENT_SECRETS_DIR:-~/.config/agent-secrets}/worker-harness.api-key` (0600) and
+   merges `orchestrator_url` into `~/.config/worker-harness/config.json`. An existing different key is replaced only if
    the user agrees on the terminal; otherwise (or without a terminal) it is kept and the new key
-   is written to `api-key.new` with a warning.
+   is written to `worker-harness.api-key.new` with a warning.
 3. OMP (`omp` on PATH): `omp plugin install github:xeTaiz/worker-harness`; only after that
    succeeds, the old `pi-worker-harness` plugin is uninstalled if present.
 4. Claude Code (`claude` on PATH, bun available): a copy of `client/` from the public repo

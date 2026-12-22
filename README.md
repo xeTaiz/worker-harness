@@ -16,7 +16,8 @@ interfaces: [docs/CONTRACTS.md](docs/CONTRACTS.md); operating the server:
    ```
 
 3. Run it in a terminal on your machine, as your own user. It stores a new API
-   key in `~/.config/worker-harness/`, installs the OMP extension if `omp` is
+   key in `~/.config/agent-secrets/worker-harness.api-key` (or `$AGENT_SECRETS_DIR`),
+   writes `config.json` in `~/.config/worker-harness/`, installs the OMP extension if `omp` is
    installed, registers the `worker-harness` MCP server with Claude Code if
    `claude` is installed, and installs the personal worker if you asked for it.
    The command works once and expires after an hour; rerun with a fresh command

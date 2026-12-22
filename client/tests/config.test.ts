@@ -8,10 +8,14 @@ const KEY_A = `whk_${"a".repeat(43)}`;
 const KEY_B = `whk_${"b".repeat(43)}`;
 const KEY_C = `whk_${"c".repeat(43)}`;
 
-function home(files: Record<string, string> = {}): string {
+function home(files: Record<string, string> = {}, secrets: Record<string, string> = {}): string {
   const dir = mkdtempSync(join(tmpdir(), "wh-config-"));
   mkdirSync(join(dir, ".config", "worker-harness"), { recursive: true });
   for (const [name, content] of Object.entries(files)) writeFileSync(join(dir, ".config", "worker-harness", name), content);
+  if (Object.keys(secrets).length > 0) {
+    mkdirSync(join(dir, ".config", "agent-secrets"), { recursive: true });
+    for (const [name, content] of Object.entries(secrets)) writeFileSync(join(dir, ".config", "agent-secrets", name), content);
+  }
   return dir;
 }
 
@@ -21,31 +25,56 @@ function keyFile(content: string): string {
   return path;
 }
 
+function customSecretsDir(files: Record<string, string>): string {
+  const dir = mkdtempSync(join(tmpdir(), "wh-secrets-"));
+  for (const [name, content] of Object.entries(files)) writeFileSync(join(dir, name), content);
+  return dir;
+}
+
 describe("API key precedence", () => {
-  test("WH_API_KEY wins over WH_API_KEY_FILE and the config file", () => {
-    expect(resolveApiKey({ HOME: home({ "api-key": KEY_C }), WH_API_KEY: KEY_A, WH_API_KEY_FILE: keyFile(KEY_B) })).toBe(KEY_A);
+  test("WH_API_KEY wins over WH_API_KEY_FILE and agent-secrets", () => {
+    expect(
+      resolveApiKey({ HOME: home({}, { "worker-harness.api-key": KEY_C }), WH_API_KEY: KEY_A, WH_API_KEY_FILE: keyFile(KEY_B) }),
+    ).toBe(KEY_A);
   });
 
-  test("WH_API_KEY_FILE wins over the config file and is trimmed", () => {
-    expect(resolveApiKey({ HOME: home({ "api-key": KEY_C }), WH_API_KEY_FILE: keyFile(`${KEY_B}\n`) })).toBe(KEY_B);
+  test("WH_API_KEY_FILE wins over AGENT_SECRETS_DIR and default path and is trimmed", () => {
+    expect(
+      resolveApiKey({
+        HOME: home({}, { "worker-harness.api-key": KEY_C }),
+        AGENT_SECRETS_DIR: customSecretsDir({ "worker-harness.api-key": KEY_C }),
+        WH_API_KEY_FILE: keyFile(`${KEY_B}\n`),
+      }),
+    ).toBe(KEY_B);
   });
 
-  test("falls back to ~/.config/worker-harness/api-key", () => {
-    expect(resolveApiKey({ HOME: home({ "api-key": `  ${KEY_C}\n` }) })).toBe(KEY_C);
+  test("AGENT_SECRETS_DIR overrides ~/.config/agent-secrets", () => {
+    expect(
+      resolveApiKey({
+        HOME: home({}, { "worker-harness.api-key": KEY_C }),
+        AGENT_SECRETS_DIR: customSecretsDir({ "worker-harness.api-key": `  ${KEY_B}\n` }),
+      }),
+    ).toBe(KEY_B);
+  });
+
+  test("falls back to ~/.config/agent-secrets/worker-harness.api-key", () => {
+    expect(resolveApiKey({ HOME: home({}, { "worker-harness.api-key": `  ${KEY_C}\n` }) })).toBe(KEY_C);
   });
 });
 
 describe("API key fails closed", () => {
   test("no source at all names every way to configure one", () => {
-    expect(() => resolveApiKey({ HOME: home() })).toThrow(/WH_API_KEY.*WH_API_KEY_FILE.*api-key/s);
+    expect(() => resolveApiKey({ HOME: home() })).toThrow(/WH_API_KEY.*WH_API_KEY_FILE.*worker-harness\.api-key/s);
   });
 
   test("an empty WH_API_KEY does not fall through to the file", () => {
-    expect(() => resolveApiKey({ HOME: home({ "api-key": KEY_C }), WH_API_KEY: "  " })).toThrow(ConfigError);
+    expect(() => resolveApiKey({ HOME: home({}, { "worker-harness.api-key": KEY_C }), WH_API_KEY: "  " })).toThrow(ConfigError);
   });
 
   test("a WH_API_KEY_FILE pointing nowhere does not fall through to the file", () => {
-    expect(() => resolveApiKey({ HOME: home({ "api-key": KEY_C }), WH_API_KEY_FILE: "/nonexistent/wh-key" })).toThrow(/does not exist/);
+    expect(() => resolveApiKey({ HOME: home({}, { "worker-harness.api-key": KEY_C }), WH_API_KEY_FILE: "/nonexistent/wh-key" })).toThrow(
+      /does not exist/,
+    );
   });
 
   test("a malformed key is rejected", () => {

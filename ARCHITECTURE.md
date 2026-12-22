@@ -135,7 +135,8 @@ Bootstrap: `orchestrator bootstrap-admin --username …` creates the first admin
 and the `shared` group. Every user gets a `personal` group on creation.
 
 Client credential lookup (extension and MCP): `WH_API_KEY`, then
-`WH_API_KEY_FILE`, then `~/.config/worker-harness/api-key`. Fail closed.
+`WH_API_KEY_FILE`, then `${AGENT_SECRETS_DIR:-~/.config/agent-secrets}/worker-harness.api-key`.
+Fail closed.
 
 ## 6. Access rules
 

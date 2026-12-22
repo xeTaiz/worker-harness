@@ -230,6 +230,8 @@ describe("setupTokenView", () => {
 describe("manualSetupCommands", () => {
   test("write the client config for this origin and register both clients", () => {
     const commands = manualSetupCommands("https://wh.example");
+    expect(commands.join("\n")).toContain("worker-harness.api-key");
+    expect(commands.join("\n")).toContain("AGENT_SECRETS_DIR");
     expect(commands).toContain(`printf '{"orchestrator_url": %s}\\n' '"https://wh.example"' > ~/.config/worker-harness/config.json`);
     expect(commands).toContain("omp plugin install github:xeTaiz/worker-harness");
     expect(commands.some((command) => command.startsWith("claude mcp add -s user worker-harness -- bun "))).toBe(true);

@@ -209,8 +209,8 @@ export function setupTokenView(token, now) {
 /** Manual client setup commands (CONTRACTS §10) for people who skip the one-liner. */
 export function manualSetupCommands(origin) {
   return [
-    "mkdir -p ~/.config/worker-harness && chmod 700 ~/.config/worker-harness",
-    "(umask 077; read -rsp 'API key: ' key && printf '%s\\n' \"$key\" > ~/.config/worker-harness/api-key)",
+    "mkdir -p \"${AGENT_SECRETS_DIR:-$HOME/.config/agent-secrets}\" ~/.config/worker-harness && chmod 700 \"${AGENT_SECRETS_DIR:-$HOME/.config/agent-secrets}\" ~/.config/worker-harness",
+    "(umask 077; read -rsp 'API key: ' key && printf '%s\\n' \"$key\" > \"${AGENT_SECRETS_DIR:-$HOME/.config/agent-secrets}/worker-harness.api-key\")",
     `printf '{"orchestrator_url": %s}\\n' ${shellQuote(JSON.stringify(origin))} > ~/.config/worker-harness/config.json`,
     "omp plugin install github:xeTaiz/worker-harness",
     "git clone --depth 1 https://github.com/xeTaiz/worker-harness ~/.local/share/worker-harness/repo && (cd ~/.local/share/worker-harness/repo/client && bun install --production)",
