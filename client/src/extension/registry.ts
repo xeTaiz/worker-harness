@@ -18,6 +18,7 @@
  * Handlers report failure by throwing; the hosts turn that into a tool error.
  */
 import { validate, type JsonSchemaProperty, type ObjectSchema } from "../tools/schema.ts";
+import type { JobView } from "../types.ts";
 
 export type { JsonSchemaProperty } from "../tools/schema.ts";
 
@@ -25,6 +26,10 @@ export interface DispatchContext {
   /** Event sub-address of the calling session; pass it as `recipient` on created jobs. */
   recipient?: string;
   signal?: AbortSignal;
+  /** Lets the host report the end of an unfinished job as a background job; false when only the event will tell it. */
+  trackJob?: (job: JobView) => boolean;
+  /** Delivers the first log line that matches `pattern` to the calling session. */
+  watchLog?: (jobId: string, pattern: string) => void;
 }
 
 export interface DispatchResult {
@@ -67,7 +72,7 @@ const ACTION_NAME = /^[a-z][a-z0-9_]*$/;
 
 /** Part of both tool descriptions: SSH has no tool call, so agents learn it here. */
 const SSH_HINT =
-  "To run commands or copy files on a worker, use your shell: `wh ssh <worker> <command>`, `rsync -e 'wh ssh' <src> <worker>:<path>`. The connection opens on demand, no setup call is needed. Use `run` for long or GPU work: SSH sessions get no GPUs on shared workers and are not queued.";
+  "To run commands or copy files on a worker, use your shell: `wh ssh <worker> <command>`, `rsync -e 'wh ssh' <src> <worker>:<path>`. The connection opens on demand, no setup call is needed. `wh each --workers a,b -- <command>` runs a command on several workers. Use `run` for long or GPU work: SSH sessions get no GPUs on shared workers and are not queued.";
 
 /** One grouped tool: an `action` discriminator plus the union of every action's parameters. */
 export class GroupedTool {

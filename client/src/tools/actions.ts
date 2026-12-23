@@ -6,7 +6,7 @@ import type { WhApi } from "../api.ts";
 import { ToolRegistry, type ActionSpec, type DispatchContext, type DispatchResult } from "../extension/registry.ts";
 import { isThisMachine } from "../machine.ts";
 import { followJobLogs } from "../sse.ts";
-import { JOB_STATES, type JobLogs, type JobState, type JobView } from "../types.ts";
+import { JOB_STATES, TERMINAL_JOB_STATES, type JobLogs, type JobState, type JobView } from "../types.ts";
 import { resolveWorker } from "../workers.ts";
 import * as format from "./format.ts";
 import type { JsonSchemaProperty } from "./schema.ts";
@@ -30,6 +30,7 @@ const p = {
     description: "Required storage names for pool workers (only those /data/<name> mounts are bound into the job sandbox)",
   },
   submission_key: { type: "string", minLength: 1, description: "Idempotency key: same key + same request replays the existing job" },
+  notify: { type: "string", minLength: 1, description: "JavaScript regular expression; the first log line that matches is delivered to this session once (checks the first 10000 characters of a line)" },
   state: { type: "string", enum: JOB_STATES, description: "Job state filter" },
   limit: { type: "integer", minimum: 1, maximum: 1000, description: "Maximum number of jobs" },
   tail: { type: "integer", minimum: 1, maximum: MAX_TAIL, description: `Last N log lines (default ${DEFAULT_TAIL})` },
@@ -121,6 +122,33 @@ async function collectLogs(api: WhApi, jobId: string, options: { seconds: number
   return { lines, truncated, next_offset: offset ?? 0 };
 }
 
+/** Checked before submitting: afterwards an error would look as if there were no job. */
+function checkNotify(pattern: string, context: DispatchContext): void {
+  try {
+    new RegExp(pattern);
+  } catch (error) {
+    throw new Error(`notify is not a valid JavaScript regular expression: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!context.watchLog) throw new Error("notify is not available: this session receives no events");
+}
+
+/** Sets up how this session learns about the submitted job, and says so. The job exists already, so nothing here may fail. */
+function announce(job: JobView, pattern: string | undefined, context: DispatchContext): string {
+  if (TERMINAL_JOB_STATES[job.state]) return `This job has already ended${pattern === undefined ? "" : ", so notify has no effect"}. Read its output with wh_read logs.`;
+  const lines: string[] = [];
+  if (pattern !== undefined) {
+    try {
+      context.watchLog?.(job.id, pattern);
+    } catch (error) {
+      lines.push(`notify could not be set up: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  if (context.trackJob?.(job)) lines.push("Its end is reported by itself as the result of a background job, do not poll. Cancelling that background job does not stop the job.");
+  else if (context.recipient) lines.push(`Its end is reported to this session by itself, do not poll. To block until then: \`wh wait ${format.shortId(job.id)}\` in your shell.`);
+  else lines.push(`This session receives no events. Wait for its end with \`wh wait ${format.shortId(job.id)}\` in your shell, do not poll.`);
+  return lines.join("\n");
+}
+
 /** Edits the given fields, then previews the move and, with `confirm`, commits it. */
 async function moveJob(api: WhApi, params: Params): Promise<DispatchResult> {
   const jobId = need(str(params, "job_id"), "job_id");
@@ -157,7 +185,7 @@ export function createToolRegistry(api: WhApi, localHash: string | null): ToolRe
   read(
     "logs",
     action(
-      "Job output (untrusted workload data). Prints next_offset; pass it as `after` to read only newer output.",
+      "Job output (untrusted workload data). Prints next_offset; pass it as `after` to read only newer output. Do not poll with it: the end of a job and its last log lines are reported by themselves, `notify` of `run` reports a log line, and `wh wait <job_id>` in your shell blocks until the end.",
       { job_id: p.job_id, tail: p.tail, after: p.after, follow_seconds: p.follow_seconds },
       ["job_id"],
       async (params, context) => {
@@ -222,7 +250,7 @@ export function createToolRegistry(api: WhApi, localHash: string | null): ToolRe
   dispatch(
     "run",
     action(
-      "Start a job on a worker. gpu_count 0 starts immediately; >0 queues FIFO for GPUs. Pool workers require `storages` and run preemptible sandboxed jobs with no network access (must checkpoint to /data/<storage> on SIGTERM within 60 s). Events are delivered to this session. `uv` caches are local. Virtual environments cannot live on /data, set UV_PROJECT_ENVIRONMENT to a local path.",
+      "Start a job on a worker. gpu_count 0 starts immediately; >0 queues FIFO for GPUs. Pool workers require `storages` and run preemptible sandboxed jobs with no network access (must checkpoint to /data/<storage> on SIGTERM within 60 s). Do not poll afterwards: the end of the job is reported to this session by itself, with exit code and last log lines. Set `notify` to be told about a log line, for example the first epoch or an error. `wh wait <job_id>...` in your shell blocks until the jobs end and returns 0 only if all of them succeeded. `uv` caches are local. Virtual environments cannot live on /data, set UV_PROJECT_ENVIRONMENT to a local path.",
       {
         worker: p.worker,
         name: p.name,
@@ -233,9 +261,12 @@ export function createToolRegistry(api: WhApi, localHash: string | null): ToolRe
         priority: p.priority,
         storages: p.storages,
         submission_key: p.submission_key,
+        notify: p.notify,
       },
       ["worker", "name", "command"],
       async (params, context) => {
+        const pattern = str(params, "notify");
+        if (pattern !== undefined) checkNotify(pattern, context);
         const job = await api.createJob({
           worker_id: await workerId(params),
           name: need(str(params, "name"), "name"),
@@ -248,7 +279,7 @@ export function createToolRegistry(api: WhApi, localHash: string | null): ToolRe
           submission_key: str(params, "submission_key"),
           recipient: context.recipient,
         });
-        return { text: `Submitted: ${format.formatJob(job)}`, details: job };
+        return { text: `Submitted: ${format.formatJob(job)}\n${announce(job, pattern, context)}`, details: job };
       },
     ),
   );

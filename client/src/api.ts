@@ -29,6 +29,15 @@ import type {
 
 const API_PREFIX = "/api/v1";
 
+/** Longer than the 20 s in which a worker starts a listener. */
+const REQUEST_TIMEOUT_MS = 60_000;
+
+/** Aborts one API request with `signal` or when the orchestrator does not answer. */
+export function requestSignal(signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
 /** A non-2xx response. `code` comes from `{detail: {code, message}}`, or is synthesized. */
 export class WhApiError extends Error {
   override name = "WhApiError";
@@ -165,8 +174,8 @@ export class WhApi {
   listJobs(filter: { worker_id?: string; state?: JobState; limit?: number } = {}): Promise<JobView[]> {
     return this.request("GET", "/jobs", { query: filter });
   }
-  getJob(id: string): Promise<JobView> {
-    return this.request("GET", `/jobs/${encodeURIComponent(id)}`);
+  getJob(id: string, signal?: AbortSignal): Promise<JobView> {
+    return this.request("GET", `/jobs/${encodeURIComponent(id)}`, { signal });
   }
   updateJob(id: string, body: JobUpdate): Promise<JobView> {
     return this.request("PATCH", `/jobs/${encodeURIComponent(id)}`, { body });
@@ -175,8 +184,8 @@ export class WhApi {
     return this.request("POST", `/jobs/${encodeURIComponent(id)}/stop`, { body: reason === undefined ? {} : { reason } });
   }
   /** `tail` and `after` exclude each other. */
-  getJobLogs(id: string, range: { tail?: number; after?: number } = {}): Promise<JobLogs> {
-    return this.request("GET", `/jobs/${encodeURIComponent(id)}/logs`, { query: range });
+  getJobLogs(id: string, range: { tail?: number; after?: number } = {}, signal?: AbortSignal): Promise<JobLogs> {
+    return this.request("GET", `/jobs/${encodeURIComponent(id)}/logs`, { query: range, signal });
   }
 
   getQueue(workerId: string): Promise<QueueBoard> {

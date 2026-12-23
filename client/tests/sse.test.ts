@@ -128,6 +128,29 @@ describe("followEvents", () => {
 });
 
 describe("followJobLogs", () => {
+  test("a line over 1 MiB is shortened, and the lines after it still arrive", async () => {
+    const bytes = new TextEncoder().encode(`event: log\nid: 5\ndata: ${"x".repeat(3 << 20)}\n\nevent: log\nid: 9\ndata: next\n\nevent: end\ndata: finished\n\n`);
+    let sent = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent >= bytes.length) return controller.close();
+        controller.enqueue(bytes.slice(sent, (sent += 1 << 16)));
+      },
+    });
+    let calls = 0;
+    const api = new WhApi({
+      connection: () => ({ baseUrl: "https://wh.test", apiKey: TEST_KEY }),
+      fetch: async () => {
+        if (++calls > 1) throw new WhApiError(404, "RECONNECTED", "the stream was read again");
+        return new Response(body);
+      },
+    });
+    const lines: string[] = [];
+    expect(await followJobLogs(api, "j", { signal: new AbortController().signal, reconnectMs: 1, onLine: (line) => void lines.push(line) })).toBe(9);
+    expect(lines.map((line) => line.length < 100 ? line : `${line.slice(0, 3)}…${line.slice(-7)}`)).toEqual(["xxx…x (cut)", "next"]);
+    expect(lines[0].length).toBeLessThanOrEqual((1 << 20) + 10);
+  });
+
   function streamingFetch(responses: (() => Response)[], calls: { url: URL; headers: Headers }[]) {
     return async (input: string, init: RequestInit) => {
       calls.push({ url: new URL(input), headers: new Headers(init.headers) });

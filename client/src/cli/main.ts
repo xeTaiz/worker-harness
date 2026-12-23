@@ -6,10 +6,15 @@
  * their `.env` (another server would receive the API key) and run code from their `bunfig.toml`.
  */
 import { errorLine, installSshConfig, runSsh, sshProxy } from "../ssh.ts";
+import { EACH_USAGE, runEach } from "./each.ts";
+import { runWait } from "./wait.ts";
 
 const USAGE = `Usage:
   wh ssh <worker> [command]    Run a command or open a shell on a worker (takes all ssh options)
   rsync -e 'wh ssh' <src> <worker>:<path>
+  ${EACH_USAGE}
+                               Run a command on several workers, show the last 200 lines of each
+  wh wait <job>...             Wait for jobs to end, show their last log lines; 0 only if all finished with exit code 0
   wh install-ssh-config        Make workers reachable as \`ssh wh-<worker>\` for other programs`;
 
 async function main(args: string[]): Promise<number> {
@@ -18,6 +23,8 @@ async function main(args: string[]): Promise<number> {
   const wh = import.meta.path;
   if (command === "ssh") return runSsh(rest, wh);
   if (command === "ssh-proxy" && rest.length === 1) return sshProxy(rest[0]);
+  if (command === "each") return runEach(rest, wh);
+  if (command === "wait" && rest.length > 0 && !rest[0].startsWith("-")) return runWait(rest);
   if (command === "install-ssh-config" && rest.length === 0) {
     console.log(installSshConfig(wh));
     return 0;

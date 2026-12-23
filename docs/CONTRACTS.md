@@ -522,6 +522,42 @@ writes nothing when the policy is up to date. `wh-server sync-policy` runs
   `wh install-ssh-config` adds a `Host wh-*` block to `~/.ssh/config` for other programs;
   there a leading `wh-` is removed when the full name matches no worker, and a connection
   ends with its last session. `.env` and `bunfig.toml` in the current directory have no effect.
+- `wh each --workers a,b [--timeout 60] -- <command>` runs `wh ssh` for each worker in parallel,
+  without stdin. When a worker is done, its last 200 lines are printed with the prefix
+  `[worker] `, stdout and stderr apart. Of a line over 8192 characters the end is shown after
+  `(cut) `. Failed, timed out and unreachable (ssh exit code 255)
+  workers are listed on stderr at the end; the exit code is 0 only if all succeeded. The timeout
+  ends ssh, not a command that already runs on the worker.
+- `wh wait <job>...` reads each job every 10 s until it has ended and prints its state and last
+  20 log lines, each with the prefix `| `. Server and network errors are retried, except 400,
+  401, 403, 404, 409 and 422. `worker offline since <time>` goes to stderr once per offline
+  period. The exit code is 0 only if every job is `finished` with exit code 0. Otherwise it is
+  that of the first other job in the order given, and 1 when that job has none or 0 (for example
+  a preempted job that exits with 0).
+- The end of a job is never lost, and normally told to the agent session once. In OMP, `run`
+  starts a host background job (`ctx.startAsyncJob`) that waits like `wh wait`: `finished`
+  resolves, other end states reject with the same text. The job's final event is skipped only
+  when the session transcript shows that result, as an `async-result` message or in an answer of
+  the `wait` tool. It is delivered when the agent has been idle for about 5 s without the result
+  in the transcript, and when the session starts again without it. Without `startAsyncJob`, at the
+  job limit (`async.maxJobs`), after a cancel or when the session ends first, the final event is
+  delivered as well. `/new`, `/fork` and branches start another session with its own events: the
+  end of a job that the old session started is told when that session is resumed. Claude Code
+  always gets the event. Final events carry the last 20 log lines as `log_tail`, cut to their last
+  2000 characters; `job_started` is not delivered.
+- `run` takes `notify`, a JavaScript regular expression that is checked before the job is
+  submitted. The first matching log line (first 10000 characters of a line) is delivered once.
+  The watch ends with the job, or with a message when checking one line took over 100 ms.
+- When the event stream ends for good (for example 401), `run` recommends `wh wait` and refuses
+  `notify`.
+- Session state: `${XDG_STATE_HOME:-~/.local/state}/worker-harness/sessions/<hash>.json` with
+  `{recipient, after, since, watches: [{job_id, pattern}], results: [{job_id, host_job_id, since,
+  event?}]}`. `after` is the event cursor; it only grows and passes an event only after its
+  delivery or after it was saved in `results`. Open `watches` resume with the session. `results`
+  are background job results that the transcript has not confirmed. All Claude Code sessions with
+  one `--client-key` share a file: changes hold a `flock` on `<hash>.json.lock`, and a `flock` per
+  watch lets one process follow it. When that process ends, another running session takes over
+  within 30 s, else the next one that starts. Where `flock` is not supported, all work without it.
 - tailcat client keys: a pool `wh-1`, `wh-2`, … in
   `~/.config/worker-harness/tailcat/keys/`. A listener serves one tailcat process per key,
   so an exclusive `flock` on `tailcat/wh-<n>.lock` is held until the process has ended.

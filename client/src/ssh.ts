@@ -2,9 +2,9 @@
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { constants, homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { WhApi, WhApiError } from "./api.ts";
+import { requestSignal, WhApi, WhApiError } from "./api.ts";
 import { configDir, resolveConnection, type Env } from "./config.ts";
-import { requestSignal, runTailcat } from "./tailcat.ts";
+import { runTailcat } from "./tailcat.ts";
 import type { WorkerView } from "./types.ts";
 import { matchWorkers, resolveWorker } from "./workers.ts";
 

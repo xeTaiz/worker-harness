@@ -15,7 +15,7 @@ export interface SseFrame {
 
 const MAX_LINE = 1 << 20;
 
-/** Parses an SSE body; resolves at end of stream. Comments (keepalives) are skipped. */
+/** Parses an SSE body; resolves at end of stream. Comments (keepalives) are skipped, lines over 1 MiB are shortened. */
 export async function readSse(body: ReadableStream<Uint8Array>, onFrame: (frame: SseFrame) => Promise<void> | void): Promise<void> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -23,11 +23,20 @@ export async function readSse(body: ReadableStream<Uint8Array>, onFrame: (frame:
   let id: string | undefined;
   let event = "";
   let data: string[] = [];
+  // Inside a line that is too long: the rest is dropped, so that the frame and its offset still arrive.
+  let shortened = false;
   try {
     for (;;) {
       const chunk = await reader.read();
       if (chunk.done) break;
-      buffer += decoder.decode(chunk.value, { stream: true });
+      let text = decoder.decode(chunk.value, { stream: true });
+      if (shortened) {
+        const end = text.indexOf("\n");
+        if (end === -1) continue;
+        text = ` (cut)${text.slice(end)}`;
+        shortened = false;
+      }
+      buffer += text;
       let newline: number;
       while ((newline = buffer.indexOf("\n")) !== -1) {
         const line = buffer.slice(0, newline).replace(/\r$/, "");
@@ -47,7 +56,10 @@ export async function readSse(body: ReadableStream<Uint8Array>, onFrame: (frame:
         else if (name === "event") event = value;
         else if (name === "id") id = value;
       }
-      if (buffer.length > MAX_LINE) throw new Error("SSE line exceeds 1 MiB");
+      if (buffer.length > MAX_LINE) {
+        buffer = buffer.slice(0, MAX_LINE);
+        shortened = true;
+      }
     }
     // An unterminated trailing frame is incomplete by definition and is not delivered.
   } finally {
@@ -64,7 +76,8 @@ export interface ReconnectOptions {
   onError?: (error: unknown) => void;
 }
 
-function sleep(ms: number, signal: AbortSignal): Promise<void> {
+/** Resolves after `ms`, or at once when `signal` aborts. */
+export function sleep(ms: number, signal: AbortSignal): Promise<void> {
   const { promise, resolve } = Promise.withResolvers<void>();
   if (signal.aborted) return Promise.resolve();
   const done = () => {
@@ -77,9 +90,9 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return promise;
 }
 
-/** Errors no reconnect can fix: missing configuration, bad credentials, missing access or object. */
-function isPermanent(error: unknown): boolean {
-  return error instanceof ConfigError || (error instanceof WhApiError && [400, 401, 403, 404, 422].includes(error.status));
+/** Errors no retry can fix: missing configuration, bad credentials, missing access or object, ambiguous job ID (409). */
+export function isPermanent(error: unknown): boolean {
+  return error instanceof ConfigError || (error instanceof WhApiError && [400, 401, 403, 404, 409, 422].includes(error.status));
 }
 
 export interface EventStreamOptions extends ReconnectOptions {

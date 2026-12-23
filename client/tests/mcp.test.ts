@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { CallToolResultSchema, InitializeResultSchema, JSONRPCMessageSchema, ListToolsResultSchema } from "@modelcontextprotocol/sdk/types.js";
-import { worker } from "./fixtures.ts";
+import { job, worker } from "./fixtures.ts";
 import { sseResponse, startFakeApi, TEST_KEY } from "./fake-api.ts";
 
 const entrypoint = join(import.meta.dir, "..", "src", "mcp", "main.ts");
@@ -20,6 +20,12 @@ test("stdio server lists both tools, executes a call and pushes events as channe
     "GET /workers": () => Response.json([worker()]),
     "GET /storages": () => Response.json([]),
     "GET /leases": () => Response.json([]),
+    "POST /jobs": () => Response.json(job({ state: "running" }), { status: 201 }),
+    "GET /jobs/j-1/logs/stream": () => {
+      const stream = sseResponse();
+      stream.send("event: log\nid: 8\ndata: epoch 1\n\nevent: log\nid: 16\ndata: epoch 2\n\n");
+      return stream.response;
+    },
     "GET /events": () => {
       const stream = sseResponse();
       stream.send(`id: 4\nevent: wh-event\ndata: ${JSON.stringify(event)}\n\n`);
@@ -33,6 +39,7 @@ test("stdio server lists both tools, executes a call and pushes events as channe
   const responses = new Map<number, PromiseWithResolvers<unknown>>();
   const notifications: { method: string; params: unknown }[] = [];
   const notified = Promise.withResolvers<void>();
+  const matched = Promise.withResolvers<void>();
   const reader = (async () => {
     const decoder = new TextDecoder();
     let buffer = "";
@@ -46,7 +53,7 @@ test("stdio server lists both tools, executes a call and pushes events as channe
           responses.get(message.id)?.resolve("result" in message ? message.result : message);
         } else if ("method" in message) {
           notifications.push({ method: message.method, params: message.params });
-          if (message.method === "notifications/claude/channel") notified.resolve();
+          if (message.method === "notifications/claude/channel") (JSON.stringify(message.params).includes("log_match") ? matched : notified).resolve();
         }
       }
     }
@@ -90,6 +97,11 @@ test("stdio server lists both tools, executes a call and pushes events as channe
     const channel = notifications.find((n) => n.method === "notifications/claude/channel");
     expect(channel?.params).toMatchObject({ meta: { event_id: "4", event_type: "job_finished", job_id: "j-1" } });
     expect(fake.requests.filter((r) => r.path === "/workers")).toHaveLength(1);
+
+    const submitted = CallToolResultSchema.parse(await request("tools/call", { name: "wh_dispatch", arguments: { action: "run", worker: "w-1", name: "train", command: "x", notify: "epoch 2" } }));
+    expect(JSON.stringify(submitted.content)).toContain("reported to this session by itself, do not poll");
+    await matched.promise;
+    expect(notifications.at(-1)?.params).toMatchObject({ content: expect.stringContaining('"epoch 2"'), meta: { event_type: "log_match", job_id: "j-1" } });
   } finally {
     child.stdin.end();
     await child.exited;

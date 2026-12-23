@@ -130,6 +130,9 @@ export const JOB_STATES: readonly JobState[] = [
   "waiting_for_worker",
 ];
 
+/** A job in one of these states never changes again. */
+export const TERMINAL_JOB_STATES: Readonly<Partial<Record<JobState, true>>> = { finished: true, failed: true, stopped: true };
+
 export interface JobCreate {
   worker_id: string;
   name: string;

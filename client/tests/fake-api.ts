@@ -55,18 +55,31 @@ export function startFakeApi(routes: Record<string, RouteHandler>): FakeApi {
   };
 }
 
+export interface SseStream {
+  response: Response;
+  /** Dropped when the client has disconnected. */
+  send(frame: string): void;
+  close(): void;
+}
+
 /** An SSE response whose body the test writes frame by frame. */
-export function sseResponse(): { response: Response; send(frame: string): void; close(): void } {
+export function sseResponse(): SseStream {
   let controller!: ReadableStreamDefaultController<Uint8Array>;
+  let disconnected = false;
   const body = new ReadableStream<Uint8Array>({
     start(c) {
       controller = c;
+    },
+    cancel() {
+      disconnected = true;
     },
   });
   const encoder = new TextEncoder();
   return {
     response: new Response(body, { headers: { "content-type": "text/event-stream" } }),
-    send: (frame) => controller.enqueue(encoder.encode(frame)),
+    send: (frame) => {
+      if (!disconnected) controller.enqueue(encoder.encode(frame));
+    },
     close: () => controller.close(),
   };
 }

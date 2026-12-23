@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { posix } from "node:path";
-import type { JobCreate, JobView, WorkerView } from "../types.ts";
+import { TERMINAL_JOB_STATES, type JobCreate, type JobView, type WorkerView } from "../types.ts";
 import type { StorageMapping } from "./profiles.ts";
 import { py, shellQuote, SlurmClientError, type SlurmTransport, type SshConnection } from "./ssh.ts";
 
@@ -97,8 +97,6 @@ if os.path.commonpath([root,os.path.realpath(probe)])!=root: raise SystemExit('p
 with open(probe) as f: sys.stdout.write(f.read(1024))
 `;
 
-const TERMINAL_JOB: Readonly<Record<string, true>> = { finished: true, failed: true, stopped: true };
-
 export interface WriteProbeOptions {
   api: StorageApi;
   transport: SlurmTransport;
@@ -123,7 +121,7 @@ export async function writeProbe(connection: SshConnection, check: MarkerCheck, 
     gpu_count: 0,
   });
   const deadline = Date.now() + (options.timeout_ms ?? 60_000);
-  while (!TERMINAL_JOB[job.state]) {
+  while (!TERMINAL_JOB_STATES[job.state]) {
     options.signal?.throwIfAborted();
     if (Date.now() > deadline) throw new SlurmClientError("STORAGE_PROBE_TIMEOUT", `probe job ${job.id} did not finish on ${check.worker.name}`);
     await Bun.sleep(options.poll_ms ?? 500);

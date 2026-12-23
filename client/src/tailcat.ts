@@ -7,27 +7,18 @@
  * `<configDir>/tailcat/<key>.lock` is held until tailcat has ended. PID files
  * would not do, because agent sandboxes may have their own PID namespaces.
  */
-import { dlopen, FFIType } from "bun:ffi";
 import { closeSync, constants, existsSync, mkdirSync, openSync, renameSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { WhApi } from "./api.ts";
+import { requestSignal, type WhApi } from "./api.ts";
 import { configDir, type Env } from "./config.ts";
+import { tryFlock } from "./flock.ts";
 
 const MAX_KEYS = 64;
-const LOCK_EX_NB = 2 | 4;
 /** The server stops a listener that was not requested for 24 h. */
 const RENEW_MS = 3_600_000;
 const KILL_AFTER_MS = 3000;
-/** Longer than the 20 s in which a worker starts a listener. */
-const REQUEST_TIMEOUT_MS = 60_000;
 const STDERR_TAIL_CHARS = 4096;
-
-/** Aborts one API request with `signal` or when the orchestrator does not answer. */
-export function requestSignal(signal?: AbortSignal): AbortSignal {
-  const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
-}
 
 export interface TailcatKey {
   name: string;
@@ -68,25 +59,20 @@ export async function acquireKey(env: Env = process.env): Promise<TailcatKey> {
   const dir = join(configDir(env), "tailcat");
   const keysDir = join(dir, "keys");
   mkdirSync(keysDir, { recursive: true, mode: 0o700 });
-  const libc = dlopen("libc.so.6", { flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 } });
-  try {
-    for (let n = 1; n <= MAX_KEYS; n++) {
-      const name = `wh-${n}`;
-      // Node opens files with O_CLOEXEC, so only a child that gets it explicitly inherits the lock.
-      const fd = openSync(join(dir, `${name}.lock`), constants.O_RDWR | constants.O_CREAT, 0o600);
-      if (libc.symbols.flock(fd, LOCK_EX_NB) !== 0) {
-        closeSync(fd);
-        continue;
-      }
-      try {
-        return { name, publicKey: await publicKey(name, keysDir, env), fd, release: () => closeSync(fd) };
-      } catch (error) {
-        closeSync(fd);
-        throw error;
-      }
+  for (let n = 1; n <= MAX_KEYS; n++) {
+    const name = `wh-${n}`;
+    // Node opens files with O_CLOEXEC, so only a child that gets it explicitly inherits the lock.
+    const fd = openSync(join(dir, `${name}.lock`), constants.O_RDWR | constants.O_CREAT, 0o600);
+    if (!tryFlock(fd)) {
+      closeSync(fd);
+      continue;
     }
-  } finally {
-    libc.close();
+    try {
+      return { name, publicKey: await publicKey(name, keysDir, env), fd, release: () => closeSync(fd) };
+    } catch (error) {
+      closeSync(fd);
+      throw error;
+    }
   }
   throw new Error(`Cannot lock a tailcat client key: all ${MAX_KEYS} lock files in ${dir} are held or cannot be locked`);
 }

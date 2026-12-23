@@ -44,6 +44,8 @@ export async function startMcpServer(transport: Transport, options: McpServerOpt
     { name: "worker-harness", version: packageInfo.version },
     { capabilities: { tools: {}, experimental: { "claude/channel": {} } }, instructions: INSTRUCTIONS },
   );
+  let started: EventRelay | null = null;
+  /** Null once no events arrive any more; `run` then recommends `wh wait`. */
   let relay: EventRelay | null = null;
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
@@ -53,7 +55,7 @@ export async function startMcpServer(transport: Transport, options: McpServerOpt
     const tool = registry.tool(request.params.name);
     if (!tool) throw new McpError(ErrorCode.InvalidParams, `Unknown tool: ${request.params.name}`);
     try {
-      const result = await tool.execute(request.params.arguments ?? {}, { recipient: relay?.recipient, signal: extra.signal });
+      const result = await tool.execute(request.params.arguments ?? {}, { recipient: relay?.recipient, signal: extra.signal, watchLog: relay?.watchLog });
       return {
         content: [{ type: "text", text: result.text }],
         ...(result.details === undefined ? {} : { structuredContent: { details: result.details } }),
@@ -64,28 +66,31 @@ export async function startMcpServer(transport: Transport, options: McpServerOpt
   });
 
   server.oninitialized = () => {
-    if (relay) return;
+    if (started) return;
     try {
       const current = startEventRelay({
         api,
         store: new SessionStore(options.sessionKey, options.env ?? process.env),
-        onError: (error) => log(`event stream: ${errorText(error)}`),
+        onError: (error) => log(`notifications: ${errorText(error)}`),
         deliver: (notification) =>
           server.notification({ method: "notifications/claude/channel", params: { content: notification.content, meta: notification.meta } }),
       });
-      relay = current;
-      current.done.catch((error) => log(`event notifications stopped: ${errorText(error)}`));
+      started = relay = current;
+      current.done.catch((error) => {
+        relay = null;
+        log(`event notifications stopped: ${errorText(error)}`);
+      });
     } catch (error) {
       log(`event notifications unavailable: ${errorText(error)}`);
     }
   };
-  server.onclose = () => relay?.stop();
+  server.onclose = () => started?.stop();
 
   await server.connect(transport);
   return {
     server,
     close: async () => {
-      relay?.stop();
+      started?.stop();
       await server.close();
     },
   };
