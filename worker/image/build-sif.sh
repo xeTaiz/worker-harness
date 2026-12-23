@@ -4,6 +4,7 @@
 #   worker/image/build-sif.sh [--push] [--from-registry]
 #
 # 1. docker build the OCI build base  xetaiz/wh-worker:forreal  (worker/image/Dockerfile)
+#    with the git revision, plus `-dirty` if tracked files are modified
 # 2. apptainer build the SIF from worker/image/Singularity.def, bootstrapping
 #    from the local Docker daemon (default) or, with --from-registry, from the
 #    pushed OCI image (docker://)
@@ -35,8 +36,9 @@ command -v "$runtime" >/dev/null 2>&1 || runtime=singularity
 command -v "$runtime" >/dev/null 2>&1 || { log "ERROR: apptainer is required"; exit 1; }
 command -v docker >/dev/null 2>&1 || { log "ERROR: docker is required"; exit 1; }
 
-log "building OCI base $oci_image"
-docker build -f "$worker_dir/image/Dockerfile" -t "$oci_image" "$worker_dir"
+revision="$(git -C "$worker_dir" describe --always --abbrev=40 --exclude='*' --dirty)"
+log "building OCI base $oci_image from revision $revision"
+docker build -f "$worker_dir/image/Dockerfile" --build-arg "WH_REVISION=$revision" -t "$oci_image" "$worker_dir"
 if [ "$bootstrap" = docker ]; then
   log "pushing OCI base $oci_image (the SIF bootstraps from the registry)"
   docker push "$oci_image"

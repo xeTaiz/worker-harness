@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from wh_test_helpers import RECORD_ARGV, WORKER_DIR, hermetic_env, read_calls, write_executable
+from wh_test_helpers import RECORD_ARGV, WORKER_DIR, hermetic_env, read_calls, read_env_file, write_executable
 
 
 def _load_module(name: str, path: Path):
@@ -105,6 +105,21 @@ def test_watcher_g3_g4_g5_g6_and_15m_hysteresis():
     assert p3["owner_active"] is False and p3["owner_active_reason"] is None
 
 
+def test_watcher_never_writes_through_what_a_job_left_in_wh_dir(tmp_path: Path):
+    wh_dir = tmp_path / "state" / "wh-pool-1"
+    wh_dir.mkdir(parents=True)
+    target = tmp_path / "target"
+    target.write_text("untouched")
+    path = wh_dir / "pool-host.json"
+    for name in ("pool-host.json", ".pool-host.json.tmp"):
+        (wh_dir / name).symlink_to(target)
+    pool_watch.write_atomic_json(path, {"a": 1})
+    assert target.read_text() == "untouched" and json.loads(path.read_text()) == {"a": 1}
+    path.unlink()
+    (path / "full").mkdir(parents=True)
+    pool_watch.write_atomic_json(path, {"a": 2})
+    assert json.loads(path.read_text()) == {"a": 2}
+
 def test_daemon_read_pool_host_fresh_and_stale(tmp_path: Path):
     p = tmp_path / "pool-host.json"
     # Missing file -> fail-safe owner_active=True
@@ -178,7 +193,8 @@ def test_start_wh_pool_strips_home_mounts_and_local_disks(tmp_path: Path, fake_b
     assert f"{share}:/data/datasets" in joined
     assert "/local/scratch" not in joined
     assert "/Work" not in joined
-    container_env = (state / "wh-pool-12345678" / "container.env").read_text()
-    assert "WH_POOL_HOST_FILE=/var/lib/wh/pool-host.json" in container_env
-    assert "WH_HOME_MOUNTS=''" in container_env or "WH_HOME_MOUNTS=\n" in container_env
-    assert "WH_LOCAL_VOLUMES=''" in container_env or "WH_LOCAL_VOLUMES=\n" in container_env
+    # bubblewrap needs it for `--dev`, and `--contain` leaves it out.
+    assert start_call[start_call.index("/dev/full") - 1] == "--bind"
+    container_env = read_env_file(state / "wh-pool-12345678.env")
+    assert container_env["WH_POOL_HOST_FILE"] == "/var/lib/wh/pool-host.json"
+    assert container_env["WH_HOME_MOUNTS"] == container_env["WH_LOCAL_VOLUMES"] == ""

@@ -16,16 +16,25 @@
 # `instance start` always runs the container in its own PID namespace (we
 # never pass --no-init), so stopping the instance ends every process in it
 # and releases the image's loop device. The script exits 0 only when the
-# orchestrator asked the worker to stop; any other instance exit is a failure.
+# orchestrator asked the worker to stop; any other end of the worker is a failure.
+#
+# A persistent worker that runs the installed image also performs updates that
+# an admin requests (see "Updates" below and worker-update.sh, which describes
+# the files).
 set -euo pipefail
 umask 077
 
 log() { echo "[start-wh] $*" >&2; }
-die() { log "ERROR: $*"; exit 1; }
+die() {
+  log "ERROR: $*"
+  [ -z "${trial:-}" ] || reject_trial "$*"
+  exit 1
+}
 usage() { echo "usage: start-wh.sh <sif> [--instance NAME] [--lease SETTINGS_JSON] [--pool]" >&2; exit 2; }
 
 [ $# -ge 1 ] || usage
 image="$1"; shift
+launcher_args=("$@")
 instance=""
 lease_settings=""
 pool_flag=0
@@ -43,6 +52,128 @@ config_dir="${WH_CONFIG_DIR:-$HOME/.config/wh-worker}"
 state_root="${WH_STATE_DIR:-$HOME/.local/share/wh-worker/state}"
 supervise_interval="${WH_SUPERVISE_INTERVAL:-5}"
 container_wh_dir=/var/lib/wh
+
+instance_running() {
+  "$runtime" instance list "$instance" 2>/dev/null \
+    | awk -v name="$instance" '$1 == name { found = 1 } END { exit !found }'
+}
+
+stop_instance() {
+  # SIGTERM lets the entrypoint shut down cleanly; --timeout force-kills the
+  # PID namespace afterwards.
+  "$runtime" instance stop --timeout "${WH_STOP_TIMEOUT:-30}" "$instance" >/dev/null 2>&1 || true
+}
+
+watcher_pid=""
+stop_watcher() {
+  if [ -n "$watcher_pid" ] && kill -0 "$watcher_pid" 2>/dev/null; then
+    kill "$watcher_pid" 2>/dev/null || true
+    wait "$watcher_pid" 2>/dev/null || true
+  fi
+  watcher_pid=""
+}
+
+# ── Updates: which release to start ──
+# The unit starts the installed launcher and image. That launcher only selects the
+# release of this worker (see worker-update.sh) and continues with the launcher and
+# image in it. All workers of the host depend on this part of the installed file, so
+# it comes before everything that depends on the configuration. A release on trial
+# runs it too, which proves it before the release gets installed. If a trial fails in
+# any way, also by a kill or a reboot, the next start selects the accepted release.
+share_dir="$HOME/.local/share/wh-worker"
+update_lib="$(dirname "$0")/worker-update.sh"
+updates=0
+trial=""
+
+# Sets `uptime` in seconds. It goes on while the host is suspended, and changes of the
+# clock do not affect it.
+read_uptime() {
+  read -r uptime _ </proc/uptime
+  uptime="${uptime%%.*}"
+}
+
+configured_name() {
+  python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["worker_name"])' "$config_dir/worker.json" 2>/dev/null
+}
+
+# Sets `trial` and `image` if this is the launcher on trial. Otherwise it settles an
+# interrupted update and continues with the launcher of the accepted release.
+select_release() {
+  local state="" id="" result_id result_status _ on_trial=0
+  mkdir -p "$releases" && renew_status || return 1
+  [ ! -f "$releases/trial" ] || read -r state id <"$releases/trial" || true
+  if is_release "$id" && is_release current; then
+    [ ! "$0" -ef "$releases/$id/start-wh.sh" ] || on_trial=1
+    if (( on_trial )) && [[ "$state" == pending || "$state" == selected ]] && write_trial running "$id"; then
+      log "update $id: starting the new image"
+      trial="$id"
+      image="$releases/$id/wh-worker.sif"
+      return
+    elif (( ! on_trial )) && [ "$state" = pending ] && write_trial selected "$id"; then
+      exec bash "$releases/$id/start-wh.sh" "$image" ${launcher_args[@]+"${launcher_args[@]}"}
+    fi
+  fi
+  read -r result_id result_status _ <<<"$(last_result)"
+  if [ -n "$state" ] && [ "$(readlink "$releases/current")" = "$id" ]; then
+    record_result "$id" succeeded "the new image runs" || return 1
+  elif [ "$result_status" = installing ] && [ "$result_id" != "$(script_update_id)" ]; then
+    # worker-update.sh repeats its own update.
+    record_result "$result_id" failed "interrupted by a stop, a crash or a reboot; the previous image is started again" || return 1
+  fi
+  rm -f "$releases/trial"
+  is_release current || locked adopt_installed || return 1
+  delete_unused_releases
+  exec bash "$releases/current/start-wh.sh" "$releases/$(readlink "$releases/current")/wh-worker.sif" \
+    ${launcher_args[@]+"${launcher_args[@]}"}
+}
+
+start_installed() {
+  exec bash "$share_dir/start-wh.sh" "$share_dir/images/wh-worker.sif" ${launcher_args[@]+"${launcher_args[@]}"}
+}
+
+# The new release failed: back to the accepted one, in this same process.
+reject_trial() {
+  local id="$trial"
+  trial=""
+  log "update $id failed: $1"
+  record_result "$id" failed "$1; the previous image is started again" || true
+  rm -f "$releases/trial"
+  [ -z "${runtime:-}" ] || stop_instance
+  stop_watcher
+  start_installed
+}
+
+# The installed files come first: a kill in between leads back to the previous release,
+# which every version of the installed launcher can start.
+accept_trial() {
+  if ! locked install_release "$releases/$trial" || ! set_current "$trial"; then
+    locked install_release "$releases/current" || true
+    die "cannot install the new files"
+  fi
+  record_result "$trial" succeeded "the new image runs" || log "WARNING: cannot record the result"
+  rm -f "$releases/trial"
+  log "update $trial succeeded"
+  trial=""
+  delete_unused_releases || true
+}
+
+if [ -z "$lease_settings" ] && [ -f "$update_lib" ] && name="${instance:-$(configured_name)}" \
+  && [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ ]]; then
+  # shellcheck source=worker/install/worker-update.sh
+  . "$update_lib"
+  releases="$share_dir/images/releases/$name"
+  case "$image" in
+    "$share_dir/images/wh-worker.sif")
+      if select_release; then
+        updates=1
+      else
+        log "WARNING: cannot prepare updates in $releases; starting the installed image without them"
+      fi
+      ;;
+    "$releases"/*) updates=1 ;;
+  esac
+fi
+
 host_has_gpus=0
 if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L 2>/dev/null | grep -q '^GPU '; then
   host_has_gpus=1
@@ -62,6 +193,7 @@ URL = r"https?://[^\s]+"
 HOSTNAME = r"[A-Za-z0-9][A-Za-z0-9-]{0,62}"
 LEASE_ID = r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}"
 WORKER_ID = r"[A-Za-z0-9_-]{1,80}"
+IMAGE_REF = r"[A-Za-z0-9][^\s]*"
 
 
 def fail(message):
@@ -235,6 +367,8 @@ else:
     print(f"AUTHKEY_FILE\t{host_file(c, 'authkey_file', source)}")
     if c.get("runtime") is not None:
         print(f"RUNTIME\t{runtime(c, source)}")
+    if c.get("image") is not None:
+        print(f"IMAGE_REF\t{text(c, 'image', source, IMAGE_REF)}")
     is_pool = pool_flag == "1" or c.get("pool") is True
     print(f"POOL\t{1 if is_pool else 0}")
     print(f"NV\t{host_has_gpus}")
@@ -248,7 +382,7 @@ else:
     if storages_file.exists():
         storages(load(storages_file, str(storages_file)), str(storages_file), pool=is_pool)
 PY
-)"
+)" || die "the configuration is not usable"
 
 declare -A cfg=()
 binds=()
@@ -291,8 +425,50 @@ if ! grep -q 'wh-entrypoint' <<<"$startscript"; then
   die "$image has no startscript that runs wh-entrypoint; build the worker SIF from worker/image/Singularity.def (worker/image/build-sif.sh) or set WH_WORKER_IMAGE to its oras:// reference"
 fi
 
+# Jobs can write to $wh_dir, so the host never opens a file in it for writing and never
+# follows a link in it. What it writes, it writes beside $wh_dir.
+if instance_running; then
+  log "stopping leftover instance $instance"
+  stop_instance
+  ! instance_running || die "cannot stop the leftover instance $instance"
+fi
+
+# The runtime mounts some directories in $wh_dir. A job can put something else there, for
+# example a link that would bring other host files into the next container. No job runs
+# until the start, so nothing changes any more after these checks.
+is_replaced() { [ -L "$1" ] || { [ -e "$1" ] && [ ! -d "$1" ]; }; }
+
+# move_away NAME: to a name beside $wh_dir, which no job can prepare or block. A rename
+# does not follow a link.
+move_away() {
+  local target
+  target="$wh_dir.replaced-${1//\//-}-$(date +%Y%m%d-%H%M%S)-$$"
+  mv -T "$wh_dir/$1" "$target" || die "cannot move $wh_dir/$1 away; look at it on this host"
+  log "WARNING: something else was in the place of $wh_dir/$1, possibly from a job. It is now $target, and the worker starts with a new one"
+}
+
+# discard NAME: remove a marker, whatever a job put in its place. This user cannot delete
+# the files of other container users, but can rename their directory within $wh_dir.
+discard() {
+  local id
+  rm -rf "${wh_dir:?}/$1" 2>/dev/null && return
+  read -r id </proc/sys/kernel/random/uuid  # a job cannot guess the new name
+  mv -T "$wh_dir/$1" "$wh_dir/.old-$id"
+}
+
+if is_replaced "$wh_dir/home"; then
+  # Not moved away: with an empty home, the files of all users would seem to be lost.
+  unit=wh-worker.service
+  [ "${cfg[POOL]:-0}" != 1 ] || unit=wh-worker-pool.service
+  die "$wh_dir/home is a link or a file, possibly made by a job, so the worker does not start. Repair on this host: cd $(printf %q "$wh_dir"); ls -la; rm home; mv -T <the real directory> home; systemctl --user restart $unit. To keep the files on another disk, move the whole $wh_dir and put a link in its place"
+fi
+for name in work work/tmp work/var_tmp; do
+  ! is_replaced "$wh_dir/$name" || move_away "$name"
+done
+for name in stop-requested update-requested reported; do
+  discard "$name" || log "WARNING: cannot remove $wh_dir/$name"
+done
 mkdir -p "$wh_dir/home"
-rm -f "$wh_dir/stop-requested"
 ssh_user="$(id -un)"
 ssh_uid="$(id -u)"
 
@@ -410,19 +586,25 @@ if [ -z "$lease_settings" ]; then
   esac
   case "$overlay_kind" in
     dir)
+      for name in overlay overlay/upper overlay/work; do
+        ! is_replaced "$wh_dir/$name" || move_away "$name"
+      done
       mkdir -p "$wh_dir/overlay"
       log "overlay: dir $wh_dir/overlay"
       ;;
     image)
       overlay_image="$wh_dir/overlay.img"
+      if [ -L "$overlay_image" ] || { [ -e "$overlay_image" ] && [ ! -f "$overlay_image" ]; }; then
+        move_away overlay.img
+      fi
       if [ ! -f "$overlay_image" ]; then
         create=(overlay create --size "${cfg[OVERLAY_SIZE_MB]}")
         if "$runtime" overlay create --help 2>/dev/null | grep -q -- '--sparse'; then
           create+=(--sparse)
         fi
         log "overlay: creating ${cfg[OVERLAY_SIZE_MB]} MiB ext3 image $overlay_image"
-        "$runtime" "${create[@]}" "$overlay_image.tmp" || { rm -f "$overlay_image.tmp"; die "cannot create overlay image $overlay_image"; }
-        mv -f "$overlay_image.tmp" "$overlay_image"
+        "$runtime" "${create[@]}" "$wh_dir.overlay.tmp" && mv -fT "$wh_dir.overlay.tmp" "$overlay_image" \
+          || { rm -f "$wh_dir.overlay.tmp"; die "cannot create overlay image $overlay_image"; }
       fi
       overlay_size_mb="$(( $(stat -c %s "$overlay_image") / 1048576 ))"
       log "overlay: image $overlay_image (${overlay_size_mb} MiB)"
@@ -441,50 +623,97 @@ else
   container_home="/home/$ssh_user"
 fi
 
+# Chosen folders of the host home. A job can block the place of one with a file or a link.
+home_args=()
+mounted_homes=()
+for i in ${home_binds[@]+"${!home_binds[@]}"}; do
+  name="${home_names[$i]}"
+  if mkdir -p "$wh_dir/home/$name" 2>/dev/null; then
+    home_args+=(--bind "${home_binds[$i]}:$container_home/$name")
+    mounted_homes+=("$name")
+  else
+    log "WARNING: ~/$name is not mounted, because $wh_dir/home/$name is not a directory"
+  fi
+done
+
 # Env file instead of --env: values (GPU lists) may contain commas, which
 # --env would split.
-env_file="$wh_dir/container.env"
-{
-  printf 'WH_DIR=%q\n' "$container_wh_dir"
-  printf 'WH_WORKER_NAME=%q\n' "${cfg[WORKER_NAME]}"
-  [ -z "${cfg[WORKER_ID]:-}" ] || printf 'WH_WORKER_ID=%q\n' "${cfg[WORKER_ID]}"
-  [ -z "${cfg[DISPLAY_NAME]:-}" ] || printf 'WH_DISPLAY_NAME=%q\n' "${cfg[DISPLAY_NAME]}"
-  printf 'WH_REGISTRATION_URL=%q\n' "${cfg[REGISTRATION_URL]}"
-  printf 'WH_LOGIN_SERVER=%q\n' "${cfg[LOGIN_SERVER]}"
-  printf 'TS_AUTHKEY_FILE=%q\n' /etc/wh/authkey
-  printf 'SSH_USER=%q\nUSER=%q\nLOGNAME=%q\n' "$container_user" "$container_user" "$container_user"
-  # Reported by the daemon (CONTRACTS §5); the entrypoint links ~/.cache.
-  printf 'WH_LOCAL_VOLUMES=%q\n' "$(join_names ${local_names[@]+"${local_names[@]}"})"
-  printf 'WH_HOME_MOUNTS=%q\n' "$(join_names ${home_names[@]+"${home_names[@]}"})"
-  printf 'WH_CACHE_TARGET=%q\n' "${cfg[CACHE]:-}"
-  printf 'WH_OVERLAY_KIND=%q\nWH_OVERLAY_SIZE_MB=%q\n' "$overlay_kind" "$overlay_size_mb"
-  if [ "${cfg[POOL]:-0}" = 1 ]; then
-    printf 'WH_POOL_HOST_FILE=%q\n' "$container_wh_dir/pool-host.json"
-  fi
-  if [ -n "$lease_settings" ]; then
-    printf 'WH_LEASE_ID=%q\n' "${cfg[LEASE_ID]}"
-    printf 'WH_LEASE_TOKEN_FILE=%q\n' /etc/wh/lease.token
-    printf 'WH_LEASE_GPU_COUNT=%q\n' "${cfg[GPU_COUNT]}"
-    printf 'WH_VISIBLE_GPUS=%q\n' "${cfg[VISIBLE_GPUS]}"
-    printf 'CUDA_VISIBLE_DEVICES=%q\n' "${cfg[VISIBLE_GPUS]}"
-    # Slurm and the installer number devices in PCI bus order (NVML order).
-    printf 'CUDA_DEVICE_ORDER=PCI_BUS_ID\n'
-  fi
-} >"$env_file"
+# env_line NAME VALUE: the runtimes keep a backslash outside of quotes, and expand `$`
+# and backticks inside the container even after a backslash. In quotes, all of Apptainer
+# 1.4.5, SingularityCE 4.6.0 and Singularity 3.8.1 misread a backslash at the end, before
+# a quote and before another backslash.
+env_lines=""
+env_line() {
+  local value="$2" backslash='\'
+  case "$value" in
+    *[\$\`$'\n\r']* | *'\\'* | *'\"'* | *'\')
+      die "$1 cannot contain \$, a backtick, a line break, or a backslash at the end, before a quote or before another backslash: $value" ;;
+  esac
+  value=${value//"$backslash"/"$backslash$backslash"}
+  value=${value//'"'/"$backslash"'"'}
+  env_lines+="$1=\"$value\""$'\n'
+}
+
+display_name="${cfg[DISPLAY_NAME]:-}"
+if [[ "$display_name" == *[\$\`\\]* ]]; then
+  display_name="${display_name//[\$\`\\]/_}"
+  log "WARNING: display_name in worker.json contains \$, a backtick or a backslash; reporting it as $display_name"
+fi
+
+env_file="$wh_dir.env"
+start_id=""
+if (( updates )); then read -r start_id </proc/sys/kernel/random/uuid; fi
+env_line WH_DIR "$container_wh_dir"
+env_line WH_WORKER_NAME "${cfg[WORKER_NAME]}"
+[ -z "${cfg[WORKER_ID]:-}" ] || env_line WH_WORKER_ID "${cfg[WORKER_ID]}"
+[ -z "$display_name" ] || env_line WH_DISPLAY_NAME "$display_name"
+env_line WH_REGISTRATION_URL "${cfg[REGISTRATION_URL]}"
+env_line WH_LOGIN_SERVER "${cfg[LOGIN_SERVER]}"
+env_line TS_AUTHKEY_FILE /etc/wh/authkey
+for name in SSH_USER USER LOGNAME; do env_line "$name" "$container_user"; done
+# Reported by the daemon (CONTRACTS §5); the entrypoint links ~/.cache.
+env_line WH_LOCAL_VOLUMES "$(join_names ${local_names[@]+"${local_names[@]}"})"
+env_line WH_HOME_MOUNTS "$(join_names ${mounted_homes[@]+"${mounted_homes[@]}"})"
+env_line WH_CACHE_TARGET "${cfg[CACHE]:-}"
+env_line WH_OVERLAY_KIND "$overlay_kind"
+env_line WH_OVERLAY_SIZE_MB "$overlay_size_mb"
+if [ "${cfg[POOL]:-0}" = 1 ]; then
+  env_line WH_POOL_HOST_FILE "$container_wh_dir/pool-host.json"
+fi
+if (( updates )); then
+  env_line WH_UPDATE_DIR /etc/wh/update
+  env_line WH_START_ID "$start_id"
+fi
+if [ -n "$lease_settings" ]; then
+  env_line WH_LEASE_ID "${cfg[LEASE_ID]}"
+  env_line WH_LEASE_TOKEN_FILE /etc/wh/lease.token
+  env_line WH_LEASE_GPU_COUNT "${cfg[GPU_COUNT]}"
+  env_line WH_VISIBLE_GPUS "${cfg[VISIBLE_GPUS]}"
+  env_line CUDA_VISIBLE_DEVICES "${cfg[VISIBLE_GPUS]}"
+  # Slurm and the installer number devices in PCI bus order (NVML order).
+  env_line CUDA_DEVICE_ORDER PCI_BUS_ID
+fi
+printf '%s' "$env_lines" >"$env_file"
 
 # Every worker is contained: it sees its own home (<state>/home), its own
 # /tmp and /var/tmp (<state>/work), the storages and local disks, and nothing
 # else of the host: no host home (never ~/.ssh or ~/.config), no working
-# directory, no hostfs or site-wide `bind path` entries. Personal workers may
+# directory, no hostfs. --contain also leaves out site-wide `bind path` entries,
+# except for system files such as /etc/hosts. Do not add `bind-paths` to --no-mount:
+# SingularityCE >= 4.4 then leaves out /etc/resolv.conf too. Personal workers may
 # add chosen folders of the host home at <container home>/<name>.
 mkdir -p "$wh_dir/work"
 args=(--cleanenv --env-file "$env_file"
-  --contain --no-mount=cwd,hostfs,bind-paths
+  --contain --no-mount=cwd,hostfs
   --home "$wh_dir/home:$container_home" --workdir "$wh_dir/work"
   --bind "$wh_dir:$container_wh_dir"
   --bind "${cfg[AUTHKEY_FILE]}:/etc/wh/authkey:ro")
 if [ -r /etc/machine-id ]; then
   args+=(--bind /etc/machine-id:/etc/wh-host-machine-id:ro)
+fi
+if (( updates )); then
+  # Under --fakeroot a job can make this mount writable, see worker-update.sh.
+  args+=(--bind "$releases/status:/etc/wh/update:ro")
 fi
 if (( fakeroot )); then
   args=(--fakeroot "${args[@]}")
@@ -498,53 +727,103 @@ if [ -n "$lease_settings" ]; then
   args+=(--bind "${cfg[LEASE_TOKEN_FILE]}:/etc/wh/lease.token:ro")
 fi
 [ "${cfg[NV]}" = 1 ] && args+=(--nv)
+# Pool jobs run in bubblewrap (wh_runner.py), whose --dev needs it; --contain leaves it out.
+[ "${cfg[POOL]:-0}" = 1 ] && args+=(--bind /dev/full)
 for bind in ${binds[@]+"${binds[@]}"}; do
   args+=(--bind "$bind")
 done
-for i in ${home_binds[@]+"${!home_binds[@]}"}; do
-  mkdir -p "$wh_dir/home/${home_names[$i]}"
-  args+=(--bind "${home_binds[$i]}:$container_home/${home_names[$i]}")
-done
-
-instance_running() {
-  "$runtime" instance list "$instance" 2>/dev/null \
-    | awk -v name="$instance" '$1 == name { found = 1 } END { exit !found }'
-}
-
-stop_instance() {
-  # SIGTERM lets the entrypoint shut down cleanly; --timeout force-kills the
-  # PID namespace afterwards.
-  "$runtime" instance stop --timeout "${WH_STOP_TIMEOUT:-30}" "$instance" >/dev/null 2>&1 || true
-}
-
-if instance_running; then
-  log "stopping leftover instance $instance"
-  stop_instance
-fi
-
-watcher_pid=""
-stop_watcher() {
-  if [ -n "$watcher_pid" ] && kill -0 "$watcher_pid" 2>/dev/null; then
-    kill "$watcher_pid" 2>/dev/null || true
-    wait "$watcher_pid" 2>/dev/null || true
-  fi
-  watcher_pid=""
-}
+args+=(${home_args[@]+"${home_args[@]}"})
 
 on_signal() {
   trap - TERM INT HUP
   log "stopping instance $instance"
+  [ -z "$fetch_pid" ] || kill "$fetch_pid" 2>/dev/null || true
   stop_instance
   stop_watcher
   exit 143
 }
+fetch_pid=""
 trap on_signal TERM INT HUP
 
 log "starting instance $instance ($runtime, WH_DIR=$wh_dir)"
-"$runtime" instance start "${args[@]}" "$image" "$instance"
+"$runtime" instance start "${args[@]}" "$image" "$instance" || die "cannot start instance $instance"
+read_uptime
+started_at=$uptime
+inst_pid="$("$runtime" instance list "$instance" 2>/dev/null | awk -v name="$instance" '$1 == name && $2 ~ /^[0-9]+$/ { print $2; exit }')"
+
+# ── End of the entrypoint ──
+# The instance outlives its startscript: PID 1 in it (appinit) stays until
+# `instance stop`. So the launcher watches the startscript, which becomes the
+# entrypoint. Other children of PID 1 say nothing: orphans, such as the rest of a job
+# or a tailscaled whose entrypoint has ended already, end up there too.
+
+# Prints the parent and the start time of a running process.
+process_identity() {
+  local stat fields
+  { read -r stat <"/proc/$1/stat"; } 2>/dev/null || return 1
+  # The name before the last ")" may contain spaces.
+  read -ra fields <<<"${stat##*) }"
+  [ "${fields[0]}" != Z ] && echo "${fields[1]} ${fields[19]}"
+}
+
+entrypoint_pid=0
+entrypoint=""  # its identity, or empty if it cannot be watched
+if [ -n "$inst_pid" ] && command -v pgrep >/dev/null 2>&1 && process_identity "$inst_pid" >/dev/null; then
+  for _ in {1..10}; do
+    entrypoint_pid="$(pgrep -o -P "$inst_pid" -f 'wh-entrypoint|/\.singularity\.d/(startscript|actions/)|appinit' || echo 0)"
+    entrypoint="$(process_identity "$entrypoint_pid" || true)"
+    [ -z "$entrypoint" ] || break
+    sleep 0.5
+  done
+  # Not found on this host: it has ended, or the host hides it (hidepid). The container
+  # itself sees it. The pattern does not match its own command line.
+  if [ -z "$entrypoint" ] && ! timeout --kill-after=5 20 "$runtime" exec --cleanenv "instance://$instance" \
+    pgrep -f '[w]h-entrypoint' >/dev/null 2>&1; then
+    entrypoint=ended
+  fi
+fi
+if [ -z "$entrypoint" ]; then
+  log "WARNING: cannot see the processes of instance $instance, so it is not restarted when its daemon ends"
+fi
+
+entrypoint_ended() {
+  [ -n "$entrypoint" ] && [ "$(process_identity "$entrypoint_pid")" != "$entrypoint" ]
+}
+
+stop_requested() { [ -f "$wh_dir/stop-requested" ] && [ ! -L "$wh_dir/stop-requested" ]; }
+
+# True if no job and no session is left in the container. Otherwise `work` says what is
+# left. The daemon in the container checks it, because a lease has no copy on the host.
+nothing_left() {
+  # shellcheck disable=SC2016
+  if ! work="$(timeout --kill-after=5 20 "$runtime" exec --cleanenv "instance://$instance" sh -c \
+    'f=/usr/local/lib/wh/wh_worker_daemon.py; grep -q -e --activity "$f" && exec python3 - --activity <"$f"' 2>/dev/null \
+    | head -c 4000 | LC_ALL=C tr -cd '\n -~')"; then
+    work=""
+  fi
+  work="${work:-unknown, because the check in the container failed}"
+  [ "$work" = "jobs=0 sessions=0" ]
+}
+
+# The daemon or tailscaled has ended, but jobs go on. Only a restart brings the worker
+# back, and it would end them, so it has to wait for them.
+next_work_check=0
+logged_work=""
+restart_when_idle() {
+  read_uptime
+  (( uptime >= next_work_check )) || return 0
+  next_work_check=$((uptime + ${WH_WORK_CHECK_SECONDS:-30}))
+  if nothing_left; then
+    stop_instance
+    die "the entrypoint of instance $instance has ended"
+  fi
+  if [ "${work%%$'\n'*}" != "$logged_work" ]; then
+    logged_work="${work%%$'\n'*}"
+    log "WARNING: the entrypoint of instance $instance has ended. The worker is restarted when nothing runs in it any more; now: $work"
+  fi
+}
 
 if [ "${cfg[POOL]:-0}" = 1 ]; then
-  inst_pid="$("$runtime" instance list "$instance" 2>/dev/null | awk -v name="$instance" '$1 == name && $2 ~ /^[0-9]+$/ { print $2; exit }')"
   if [ -n "$inst_pid" ] && [ -r "/proc/self/cgroup" ] && [ -r "/proc/$inst_pid/cgroup" ]; then
     unit_cg="$(awk -F: '$1 == "0" { print $3; exit }' /proc/self/cgroup)"
     inst_cg="$(awk -F: '$1 == "0" { print $3; exit }' "/proc/$inst_pid/cgroup")"
@@ -569,12 +848,183 @@ if [ "${cfg[POOL]:-0}" = 1 ]; then
   fi
 fi
 
+# Sets `marker` and `marker_age` (seconds) from a small file that the container wrote,
+# or clears them. Jobs can replace the file at any moment, for example by a link to a
+# host file or by a pipe that blocks.
+read_marker() {
+  local output
+  output="$(python3 - "$wh_dir/$1" <<'PY'
+import os
+import stat
+import sys
+import time
+
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    info = os.fstat(fd)
+    content = os.read(fd, 200).decode("ascii") if stat.S_ISREG(info.st_mode) else ""
+    if content.replace("\n", "").isprintable():
+        print(int(time.time() - info.st_mtime), content)
+except (OSError, ValueError):
+    pass
+PY
+)"
+  marker_age="${output%% *}"
+  marker="${output#* }"
+}
+
+is_reported() {
+  [ -e "$wh_dir/reported" ] || return 1
+  read_marker reported
+  [ "$marker" = "$start_id" ]
+}
+
+check_trial() {
+  read_uptime
+  if is_reported; then
+    accept_trial
+  elif (( uptime - started_at >= health_seconds )); then
+    die "the daemon of the new image completed no report within $health_seconds s"
+  fi
+}
+
+# From the request to the restart. The server gives up after 30 minutes and starts
+# jobs again; the health check and a rollback must be over by then.
+update_limit_seconds="${WH_UPDATE_LIMIT_SECONDS:-1440}"
+# The server gives a request up one minute after it was last sent, and starts jobs
+# again. An older marker comes from before a suspend or a stall of this host. The
+# daemon writes the marker again for every repetition, at most 15 s after the sending.
+marker_max_seconds=45
+update_id=""
+update_force=""
+update_started=0
+
+limit_reached() {
+  read_uptime
+  (( uptime - update_started >= update_limit_seconds ))
+}
+
+# The running instance is not touched. The same update is never tried again.
+fail_update() {
+  log "update $update_id failed: $1"
+  # First, because the disk may be full.
+  rm -rf "${releases:?}/$update_id"
+  record_result "$update_id" failed "$1; the worker was not restarted" || true
+  update_id=""
+}
+
+accept_request() {
+  local result_id _
+  read_marker update-requested
+  if ! discard update-requested; then
+    log "WARNING: cannot remove $wh_dir/update-requested; ignoring update requests until the next start"
+    updates=0
+    return
+  fi
+  if ! [[ "$marker" =~ ^([0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})($'\n'(force))?$ ]]; then
+    log "ignoring an invalid $wh_dir/update-requested"
+    return
+  fi
+  read -r result_id _ <<<"$(last_result)"
+  [ "${BASH_REMATCH[1]}" != "$result_id" ] || return 0
+  update_id="${BASH_REMATCH[1]}"
+  update_force="${BASH_REMATCH[4]}"
+  read_uptime
+  update_started=$uptime
+  if (( ${marker_age#-} >= marker_max_seconds )); then
+    fail_update "the request was not from the last $marker_max_seconds s"
+    return
+  fi
+  log "update $update_id: downloading ${cfg[IMAGE_REF]:-$default_image_ref}"
+  if ! record_result "$update_id" installing "downloading the new image"; then
+    log "WARNING: cannot record the update; ignoring it"
+    update_id=""
+    return
+  fi
+  timeout --kill-after=10 "$update_limit_seconds" bash "$update_lib" --fetch "$runtime" "$releases/$update_id" \
+    "${cfg[IMAGE_REF]:-$default_image_ref}" "$image" >"$releases/fetch.log" 2>&1 &
+  fetch_pid=$!
+}
+
+continue_update() {
+  local code=0 obstacle=""
+  if [ -n "$fetch_pid" ]; then
+    if kill -0 "$fetch_pid" 2>/dev/null; then return; fi
+    wait "$fetch_pid" || code=$?
+    fetch_pid=""
+    if (( code == 124 || code == 137 )); then
+      fail_update "the download took longer than $((update_limit_seconds / 60)) minutes"
+    elif (( code )); then
+      fail_update "$(tail -n 1 "$releases/fetch.log")"
+    elif [ -f "$releases/$update_id/unchanged" ]; then
+      log "update $update_id: this image already runs"
+      record_result "$update_id" succeeded "the newest image already runs" || true
+      rm -rf "${releases:?}/$update_id"
+      update_id=""
+    fi
+    [ -n "$update_id" ] || return 0
+  fi
+  if [ -z "$update_force" ] && ! worker_idle "$releases/$update_id/wh_worker_daemon.py"; then
+    if limit_reached; then
+      fail_update "the worker was in use for $((update_limit_seconds / 60)) minutes: ${work%%$'\n'*}"
+    fi
+    return 0
+  fi
+  if ! write_trial pending "$update_id"; then
+    fail_update "cannot write $releases/trial"
+    return
+  fi
+  # A session can start until the last moment, so look once more. Nothing slow
+  # may come between this and the stop.
+  if [ -z "$update_force" ] && ! worker_idle "$releases/$update_id/wh_worker_daemon.py"; then
+    rm -f "$releases/trial"
+    return 0
+  fi
+  if limit_reached; then
+    obstacle="the restart was not possible within $((update_limit_seconds / 60)) minutes"
+  elif is_replaced "$wh_dir/home"; then
+    # Neither the new nor the previous version would start.
+    obstacle="$wh_dir/home is a link or a file"
+  fi
+  if [ -n "$obstacle" ]; then
+    rm -f "$releases/trial"
+    fail_update "$obstacle"
+    return
+  fi
+  log "update $update_id: restarting instance $instance with the new image"
+  stop_instance
+  stop_watcher
+  start_installed
+}
+
 while instance_running; do
+  ended=0
+  if entrypoint_ended; then
+    ended=1
+    if stop_requested; then
+      stop_instance
+      break
+    fi
+  fi
+  if [ -n "$trial" ]; then
+    (( ! ended )) || die "the entrypoint of the new image has ended"
+    check_trial
+  elif [ -n "$update_id" ]; then
+    continue_update
+  elif (( ended )); then
+    restart_when_idle
+  elif (( updates )) && { [ -e "$wh_dir/update-requested" ] || [ -L "$wh_dir/update-requested" ]; }; then
+    accept_request
+  fi
   sleep "$supervise_interval" &
   wait $! || true
 done
+[ -z "$fetch_pid" ] || kill "$fetch_pid" 2>/dev/null || true
 stop_watcher
-if [ -e "$wh_dir/stop-requested" ]; then
+if [ -n "$trial" ] && is_reported; then
+  accept_trial
+fi
+if stop_requested; then
   log "instance $instance stopped at the orchestrator's request"
   exit 0
 fi

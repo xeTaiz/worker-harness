@@ -29,9 +29,11 @@ def allocation(tmp_path, fake_bin):
     # Fake start-wh.sh: records argv and runs until TERM (or exits with $FAKE_EXIT).
     start = write_executable(
         tmp_path / "start-wh.sh",
-        "#!/bin/bash\n" + RECORD_ARGV
-        + '[ -n "${FAKE_EXIT:-}" ] && exit "$FAKE_EXIT"\n'
+        # The trap comes first: the tests send TERM as soon as the call is recorded.
+        "#!/bin/bash\n"
         + 'trap \'echo "$WH_STOP_TIMEOUT" >"$FAKE_STOPPED"; exit 143\' TERM\n'
+        + RECORD_ARGV
+        + '[ -n "${FAKE_EXIT:-}" ] && exit "$FAKE_EXIT"\n'
         + "while :; do sleep 0.1; done\n",
     )
     write_executable(fake_bin / "apptainer", "#!/bin/bash\n" + RECORD_ARGV)
@@ -145,7 +147,7 @@ def test_one_second_grace_is_the_minimum_and_accepted(allocation):
 
 def test_unresponsive_worker_is_killed_after_grace(allocation, tmp_path):
     write_executable(
-        allocation["start"], "#!/bin/bash\n" + RECORD_ARGV + "trap '' TERM\nwhile :; do sleep 0.1; done\n",
+        allocation["start"], "#!/bin/bash\ntrap '' TERM\n" + RECORD_ARGV + "while :; do sleep 0.1; done\n",
     )
     settings = json.loads(allocation["settings"].read_text())
     settings["termination_grace_seconds"] = 1

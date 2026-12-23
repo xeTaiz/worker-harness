@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Worker Harness installer, served by GET /install/<token>:
 #   curl -fsSL <public url>/install/<token> | bash
-# Checks the host first, then redeems the one-time token, writes the worker
-# files, downloads the image and starts the worker as the current user
-# (systemd user units).
+# Checks the host first, then redeems the one-time token, prepares the worker files,
+# asks for the storages and downloads the image. Until then nothing changes on this
+# host. Then it stops a previous worker, moves its files out of the way (users keep
+# theirs in the worker's home, so they are never deleted), installs the new files and
+# starts the worker as the current user (systemd user units).
 set -euo pipefail
 umask 077
 
@@ -32,8 +34,17 @@ share_dir="$HOME/.local/share/wh-worker"
 config_dir="$HOME/.config/wh-worker"
 pool_config_dir="$HOME/.config/wh-worker-pool"
 unit_dir="$HOME/.config/systemd/user"
+image_path="$share_dir/images/wh-worker.sif"
+image_download=""
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+files="$work/files"  # files to install, at their absolute paths below this directory
+kept="$work/kept"    # one line for every old state directory that is kept
+on_exit() {
+  if [ -s "$kept" ]; then python3 "$work/old_state.py" report "$share_dir" "$kept" "$runtime" || true; fi
+  rm -rf "$work"
+  [ -z "$image_download" ] || rm -rf "$image_download" "$image_download.d"
+}
+trap on_exit EXIT
 
 machine_hash=""
 if [ -r /etc/machine-id ]; then
@@ -54,8 +65,8 @@ if [ "$status" != 200 ] && [ "$status" != 201 ]; then
   die "redeem failed (HTTP $status): $(head -c 500 "$work/bundle.json")"
 fi
 
-# Write every file from the bundle and print shell-safe facts for the steps below.
-plan="$(python3 - "$work/bundle.json" "$share_dir" "$config_dir" "$pool_config_dir" "$unit_dir" "${CUDA_VISIBLE_DEVICES-}" "${WH_POOL_MEMORY_MAX:-}" <<'PY'
+# Prepare every file from the bundle and print shell-safe facts for the steps below.
+plan="$(python3 - "$work/bundle.json" "$files" "$share_dir" "$config_dir" "$pool_config_dir" "$unit_dir" "${CUDA_VISIBLE_DEVICES-}" "${WH_POOL_MEMORY_MAX:-}" <<'PY'
 import json
 import os
 import re
@@ -64,17 +75,16 @@ import subprocess
 import sys
 from pathlib import Path
 
-bundle_path, share_dir, config_dir, pool_config_dir, unit_dir, env_cuda, env_pool_mem = sys.argv[1:]
+bundle_path, files_dir, share_dir, config_dir, pool_config_dir, unit_dir, env_cuda, env_pool_mem = sys.argv[1:]
 share, config, pool_config, units = Path(share_dir), Path(config_dir), Path(pool_config_dir), Path(unit_dir)
 bundle = json.loads(Path(bundle_path).read_text())
 
 
 def write(path, content, mode):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp")
-    temporary.write_text(content)
-    os.chmod(temporary, mode)
-    os.replace(temporary, path)
+    prepared = Path(files_dir + str(path))
+    prepared.parent.mkdir(parents=True, exist_ok=True)
+    prepared.write_text(content)
+    os.chmod(prepared, mode)
 
 
 def emit(key, value):
@@ -135,23 +145,16 @@ if lease:
     emit("WALLTIME", settings["walltime_seconds"])
     emit("SETTINGS", run_dir / "settings.json")
 else:
-    old_worker_hostname = ""
-    try:
-        old_data = json.loads((config / "worker.json").read_text())
-        if isinstance(old_data, dict) and isinstance(old_data.get("worker_name"), str):
-            old_worker_hostname = old_data["worker_name"]
-    except (OSError, ValueError):
-        pass
-    emit("OLD_WORKER_HOSTNAME", old_worker_hostname)
+    def installed_hostname(directory):
+        """Of a previous install. It becomes part of paths, so nothing else is accepted."""
+        try:
+            name = json.loads((directory / "worker.json").read_text())["worker_name"]
+            return name if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,62}", name) else ""
+        except (OSError, ValueError, KeyError, TypeError):
+            return ""
 
-    old_pool_hostname = ""
-    try:
-        old_pool_data = json.loads((pool_config / "worker.json").read_text())
-        if isinstance(old_pool_data, dict) and isinstance(old_pool_data.get("worker_name"), str):
-            old_pool_hostname = old_pool_data["worker_name"]
-    except (OSError, ValueError):
-        pass
-    emit("OLD_POOL_HOSTNAME", old_pool_hostname)
+    emit("OLD_WORKER_HOSTNAME", installed_hostname(config))
+    emit("OLD_POOL_HOSTNAME", installed_hostname(pool_config))
 
     write(config / "authkey", bundle["authkey"] + "\n", 0o600)
     worker = {
@@ -163,6 +166,8 @@ else:
         "authkey_file": str(config / "authkey"),
         # systemd user units get a minimal PATH; keep the runtime found here.
         "runtime": os.environ["WH_INSTALL_RUNTIME"],
+        # Where start-wh.sh and worker-update.sh get newer images from.
+        "image": bundle["image"],
         # Size of the persistent ext3 root overlay on SUID hosts (start-wh.sh).
         "overlay_size_mb": 20480,
     }
@@ -183,14 +188,11 @@ else:
             "login_server": bundle["login_server"],
             "authkey_file": str(pool_config / "authkey"),
             "runtime": os.environ["WH_INSTALL_RUNTIME"],
+            "image": bundle["image"],
             "overlay_size_mb": 20480,
             "pool": True,
         }
         write(pool_config / "worker.json", json.dumps(pool_worker, indent=2) + "\n", 0o600)
-        storages_link = pool_config / "storages.json"
-        if storages_link.is_symlink() or storages_link.exists():
-            storages_link.unlink()
-        os.symlink(str(config / "storages.json"), str(storages_link))
         if "wh-pool-watch.py" in bundle["files"]:
             write(share / "wh-pool-watch.py", bundle["files"]["wh-pool-watch.py"], 0o755)
         memory_max = env_pool_mem.strip()
@@ -226,7 +228,7 @@ eval "$plan"
 # personal workers, a checklist of home folders to mount; without a terminal the
 # existing local disks and cache are kept and no home folder is mounted.
 python3 - "$work/bundle.json" "$config_dir/storages.json" "${WH_INSTALL_TTY:-/dev/tty}" \
-  "$MODE" "$config_dir/worker.json" "$WORKER_HOSTNAME" <<'PY'
+  "$MODE" "$files$config_dir/worker.json" "$WORKER_HOSTNAME" "$files$config_dir/storages.json" <<'PY'
 import json
 import os
 import re
@@ -236,6 +238,7 @@ from pathlib import Path
 bundle = json.loads(Path(sys.argv[1]).read_text())
 storages_file = Path(sys.argv[2])
 mode, worker_file, worker_hostname = sys.argv[4:7]
+prepared_file = Path(sys.argv[7])
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 
 
@@ -408,17 +411,12 @@ if mode == "persistent":
             say(f"home folders: {', '.join(home_mounts) or 'none'}")
     worker = json.loads(Path(worker_file).read_text())
     worker["home_mounts"] = home_mounts
-    tmp = Path(worker_file).with_suffix(".tmp")
-    tmp.write_text(json.dumps(worker, indent=2) + "\n")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, worker_file)
+    Path(worker_file).write_text(json.dumps(worker, indent=2) + "\n")
 
 result = list(by_name.values()) + list(local_disks.values()) + ([{"cache": cache}] if cache else [])
-storages_file.parent.mkdir(parents=True, exist_ok=True)
-tmp = storages_file.with_suffix(".tmp")
-tmp.write_text(json.dumps(result, indent=2) + "\n")
-os.chmod(tmp, 0o600)
-os.replace(tmp, storages_file)
+prepared_file.parent.mkdir(parents=True, exist_ok=True)
+prepared_file.write_text(json.dumps(result, indent=2) + "\n")
+os.chmod(prepared_file, 0o600)
 if not required:
     say("this group requires no storages")
 if missing:
@@ -427,45 +425,221 @@ if missing:
         " and restart the worker.")
 PY
 
-image_path="$share_dir/images/wh-worker.sif"
 mkdir -p "$(dirname "$image_path")"
+image_download="$image_path.tmp"
 log "downloading image $IMAGE"
+# The temporary files need as much space as the image, and /tmp can be small.
+# SingularityCE 4.6.0 only respects TMPDIR for them.
+pull() {
+  rm -rf "$image_download.d"  # of a killed installer
+  mkdir "$image_download.d"
+  TMPDIR="$image_download.d" APPTAINER_TMPDIR="$image_download.d" SINGULARITY_TMPDIR="$image_download.d" \
+    "$runtime" pull --force "$image_download" "$1"
+  rm -rf "$image_download.d"
+}
 case "$IMAGE" in
-  http://*|https://*) curl -fsSL -o "$image_path.tmp" "$IMAGE" ;;
-  *://*) "$runtime" pull --force "$image_path.tmp" "$IMAGE" ;;
-  *) "$runtime" pull --force "$image_path.tmp" "docker://$IMAGE" ;;
+  http://*|https://*) curl -fsSL -o "$image_download" "$IMAGE" ;;
+  *://*) pull "$IMAGE" ;;
+  *) pull "docker://$IMAGE" ;;
 esac
 # `instance start` runs the %startscript; an image without one never starts the worker.
 "$runtime" inspect --startscript "$image_path.tmp" 2>/dev/null | grep -q 'wh-entrypoint' \
-  || { rm -f "$image_path.tmp"; die "image $IMAGE has no startscript running wh-entrypoint; WH_WORKER_IMAGE must be the worker SIF built from worker/image/Singularity.def"; }
+  || die "image $IMAGE has no startscript running wh-entrypoint; WH_WORKER_IMAGE must be the worker SIF built from worker/image/Singularity.def"
+
+# `move` renames the state directories of previous workers; `report` tells where they are.
+cat >"$work/old_state.py" <<'PY'
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
+# Where users and jobs usually leave files. They can write to every other place too.
+USER_FILES = {
+    "home": "the home directory",
+    "work": "/tmp and /var/tmp",
+    "overlay/upper": "changed system files",
+    "overlay.img": "changed system files (ext3 image)",
+    "harness": "logs of jobs, records of SSH sessions",
+}
+# The Tailnet identity, SSH keys and runtime files of the old worker. uv creates its lock
+# file at every start. overlayfs empties its own directory overlay/work/work at every start,
+# and leaves it unreadable.
+NEVER_REUSED = (
+    "tailscale", "worker-id", "harness/ssh", "harness/bin", "harness/worker-env.json", "harness/worker-env.sh",
+    "harness/session-env.sh", "container.env", "pool-host.json", "stop-requested", "update-requested", "reported",
+    "cache/uv/.lock", "overlay/work/work",
+)
+
+
+def has_files(path):
+    """Directories alone are no data: the launcher and the runtime create them."""
+    found = subprocess.run(["find", str(path), "!", "-type", "d", "-print", "-quit"], capture_output=True)
+    return bool(found.stdout) or (found.returncode != 0 and os.path.lexists(path))
+
+
+def delete(path):
+    if subprocess.run(["rm", "-rf", "--", str(path)]).returncode != 0:
+        print(f"[wh-install] WARNING: cannot delete {path}", file=sys.stderr)
+
+
+def move(share, pairs):
+    """`pairs`: <new hostname>:<old hostname>. Moves all state directories or none."""
+    old_state = share / "old-state"
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    moved = []
+    try:
+        for new, old in (pair.split(":") for pair in pairs):
+            for name in dict.fromkeys((old, new)):
+                source = share / "state" / name
+                if not NAME.fullmatch(name) or not os.path.lexists(source):
+                    continue
+                if old_state.is_symlink():
+                    raise OSError(f"{old_state} is a symbolic link")
+                old_state.mkdir(mode=0o700, exist_ok=True)
+                target, number = old_state / f"{name}-{stamp}", 1
+                while os.path.lexists(target):
+                    number += 1
+                    target = old_state / f"{name}-{stamp}-{number}"
+                os.rename(source, target)  # a link is moved itself; fails across file systems
+                moved.append((new, source, target))
+    except OSError as error:
+        for _, source, target in reversed(moved):
+            os.rename(target, source)
+        sys.exit(f"[wh-install] ERROR: cannot move the files of the previous worker: {error}")
+    for new, _, target in moved:
+        if not target.is_symlink():
+            for name in NEVER_REUSED:
+                if not any((target / parent).is_symlink() for parent in Path(name).parents):
+                    delete(target / name)
+            if not has_files(target):
+                delete(target)
+                continue
+        print(new, target, sep="\t")
+
+
+def report(share, kept_file, runtime):
+    def say(message):
+        print(f"[wh-install] {message}", file=sys.stderr)
+
+    for line in Path(kept_file).read_text().splitlines():
+        new, target = line.split("\t")
+        target = Path(target)
+        say("The files of the previous worker were kept. Nothing deletes them automatically:")
+        for name, description in USER_FILES.items():
+            if has_files(target / name):
+                say(f"  {target / name}  ({description})")
+        # Jobs choose names: show only harmless ones, and quote them in commands.
+        others = sorted(n for n in os.listdir(target) if n not in ("home", "work", "overlay", "overlay.img", "harness")
+                        and n.isprintable() and has_files(target / n))
+        if others:
+            say(f"  other files in {target}: {', '.join(others[:10])}{' ...' if len(others) > 10 else ''}")
+        home, new_home = target / "home", share / "state" / new / "home"
+        if home.is_symlink() or not home.is_dir() or not new_home.is_dir():
+            continue
+        names = sorted((n for n in os.listdir(home) if n.isprintable() and has_files(home / n)),
+                       key=lambda n: (n.startswith("."), n))
+        if not names:
+            continue
+        say(f"  in home: {', '.join(names[:10])}{' ...' if len(names) > 10 else ''}")
+        # Moving a directory needs write access to it. With --fakeroot, files can belong to
+        # other users of the container, for example after root unpacked an archive there.
+        locked = [n for n in names if (home / n).is_dir() and not (home / n).is_symlink()
+                  and not os.access(home / n, os.W_OK)]
+        movable = [n for n in names if n not in locked]
+        if movable:
+            say("Command to move one folder into the home of the new worker:")
+            say(f"  mv -n {shlex.quote(str(home / movable[0]))} {shlex.quote(str(new_home))}/")
+        if locked:
+            say(f"The same for folders of other users in the container ({', '.join(locked[:10])}):")
+            say(f"  {shlex.quote(runtime)} exec --fakeroot --contain --bind {shlex.quote(f'{share}:/mnt')}"
+                f" {shlex.quote(str(share / 'images/wh-worker.sif'))}"
+                f" mv -n {shlex.quote(f'/mnt/{(home / locked[0]).relative_to(share)}')}"
+                f" {shlex.quote(f'/mnt/{new_home.relative_to(share)}')}/")
+
+
+if sys.argv[1] == "move":
+    move(Path(sys.argv[2]), sys.argv[3:])
+else:
+    report(Path(sys.argv[2]), sys.argv[3], sys.argv[4])
+PY
+
+stop_unit() {
+  [ ! -e "$unit_dir/$1" ] || systemctl --user stop "$1" || die "cannot stop $1; nothing was changed"
+}
+
+if [ "$MODE" = persistent ]; then
+  # A running worker-update.sh must not restart the new worker or bring back old files.
+  systemctl --user stop wh-worker-update.service >/dev/null 2>&1 || true
+  # Only these workers: another one on this host (pool or personal) is not touched.
+  reinstalled=(wh-worker.service)
+  moves=("$WORKER_HOSTNAME:$OLD_WORKER_HOSTNAME")
+  names=("$WORKER_HOSTNAME" "$OLD_WORKER_HOSTNAME")
+  if [ "$POOL_INSTALL" = 1 ]; then
+    reinstalled+=(wh-worker-pool.service)
+    moves+=("$POOL_HOSTNAME:$OLD_POOL_HOSTNAME")
+    names+=("$POOL_HOSTNAME" "$OLD_POOL_HOSTNAME")
+  fi
+  for unit in "${reinstalled[@]}"; do stop_unit "$unit"; done
+  python3 "$work/old_state.py" move "$share_dir" "${moves[@]}" >"$kept" \
+    || die "nothing was changed, but the previous worker is stopped (start it again: systemctl --user start ${reinstalled[*]})"
+  systemctl --user disable wh-worker-update.service >/dev/null 2>&1 || true
+  rm -f "$share_dir/images/releases/update.id" "$share_dir/images/releases/update.force" \
+    "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"/systemd/user/wh-worker{,-pool}.service.d/zz-wh-update.conf
+  for name in "${names[@]}"; do
+    [ -n "$name" ] || continue
+    # A job can have left files of other container users in the release directory. The new
+    # worker renames them. The environment file is always this user's own.
+    rm -rf "$share_dir/state/$name.env" "$share_dir/images/releases/$name" \
+      || log "WARNING: cannot delete all of $share_dir/images/releases/$name; the installation goes on"
+  done
+fi
+
+while IFS= read -r -d '' file; do
+  target="${file#"$files"}"
+  mkdir -p "$(dirname "$target")"
+  cp -p "$file" "$target.tmp"
+  mv -f "$target.tmp" "$target"
+done < <(find "$files" -type f -print0)
 mv -f "$image_path.tmp" "$image_path"
+image_download=""
+
+# The image contains the host files that belong to it, including worker-update.sh,
+# which makes later updates from the web UI possible.
+if "$runtime" exec --cleanenv --contain --no-mount=cwd,hostfs "$image_path" \
+  tar -cf - -C /usr/local/share/wh/host worker-update.sh wh-pool-watch.py start-wh.sh >"$work/host.tar" 2>/dev/null \
+  && mkdir "$work/host" && tar -xf "$work/host.tar" -C "$work/host" --no-same-owner 2>/dev/null; then
+  for name in worker-update.sh wh-pool-watch.py start-wh.sh; do
+    cp "$work/host/$name" "$share_dir/.$name.tmp"
+    chmod 0755 "$share_dir/.$name.tmp"
+    mv -f "$share_dir/.$name.tmp" "$share_dir/$name"
+  done
+else
+  rm -f "$share_dir/worker-update.sh"
+  log "WARNING: image $IMAGE contains no host files; this worker cannot be updated from the web UI"
+fi
 
 bwrap_smoke_test() {
-  "$runtime" exec --contain --no-mount=cwd,hostfs,bind-paths "$image_path" \
+  # As start-wh.sh starts pool workers: `bwrap --dev` needs /dev/full, which --contain leaves out.
+  "$runtime" exec --contain --no-mount=cwd,hostfs --bind /dev/full "$image_path" \
     bwrap --unshare-net --unshare-ipc --unshare-pid --die-with-parent \
     --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /var/tmp \
     -- /bin/true >/dev/null 2>&1
 }
 
 if [ "$MODE" = persistent ]; then
-  # A fresh install is a fresh worker: drop only this worker's previous state
-  # directory so sibling workers (e.g. pool vs personal) are never wiped.
-  systemctl --user stop wh-worker.service >/dev/null 2>&1 || true
-  if [ -n "${OLD_WORKER_HOSTNAME:-}" ]; then
-    rm -rf "$share_dir/state/$OLD_WORKER_HOSTNAME"
-  fi
-  rm -rf "$share_dir/state/$WORKER_HOSTNAME"
+  mkdir -p "$share_dir/state/$WORKER_HOSTNAME/home"
   systemctl --user daemon-reload
   systemctl --user enable wh-worker.service
   systemctl --user restart wh-worker.service
   log "persistent worker $WORKER_NAME ($WORKER_KIND, Tailnet host $WORKER_HOSTNAME) started: systemctl --user status wh-worker.service"
-  if [ "${POOL_INSTALL:-0}" = 1 ]; then
+  if [ "$POOL_INSTALL" = 1 ]; then
+    ln -sfn "$config_dir/storages.json" "$pool_config_dir/storages.json"
     if bwrap_smoke_test; then
-      systemctl --user stop wh-worker-pool.service >/dev/null 2>&1 || true
-      if [ -n "${OLD_POOL_HOSTNAME:-}" ]; then
-        rm -rf "$share_dir/state/$OLD_POOL_HOSTNAME"
-      fi
-      rm -rf "$share_dir/state/$POOL_HOSTNAME"
+      mkdir -p "$share_dir/state/$POOL_HOSTNAME/home"
       systemctl --user daemon-reload
       systemctl --user enable wh-worker-pool.service
       systemctl --user restart wh-worker-pool.service

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from wh_test_helpers import WORKER_DIR, hermetic_env, read_calls, write_executable
+from wh_test_helpers import WORKER_DIR, hermetic_env, read_calls, read_env_file, write_executable
 
 START_WH = WORKER_DIR / "start-wh.sh"
 FAKE_APPTAINER = Path(__file__).with_name("fake_apptainer.sh")
@@ -55,10 +55,7 @@ def bind_args(argv: list[str]) -> list[str]:
 
 
 def env_file(argv: list[str]) -> dict[str, str]:
-    path = argv[argv.index("--env-file") + 1]
-    script = f"set -a; . {path!s}; env -0"
-    out = subprocess.run(["env", "-i", "bash", "-c", script], capture_output=True, text=True, check=True).stdout
-    return dict(item.split("=", 1) for item in out.split("\0") if "=" in item)
+    return read_env_file(argv[argv.index("--env-file") + 1])
 
 
 def make_lease(world, lease_id="L42", **fields) -> Path:
@@ -120,7 +117,8 @@ def test_persistent_worker_is_contained_in_its_own_home(world):
     wh_dir = Path(world["env"]["HOME"]) / f".local/share/wh-worker/state/{HOST}"
     user = pwd.getpwuid(os.getuid()).pw_name
     assert "--contain" in argv
-    assert "--no-mount=cwd,hostfs,bind-paths" in argv
+    # With `bind-paths`, SingularityCE >= 4.4 leaves out /etc/resolv.conf: no name server.
+    assert [arg for arg in argv if "no-mount" in arg] == ["--no-mount=cwd,hostfs"]
     assert argv[argv.index("--home") + 1] == f"{wh_dir / 'home'}:/home/{user}"
     assert argv[argv.index("--workdir") + 1] == str(wh_dir / "work")
     assert (wh_dir / "home").is_dir() and (wh_dir / "work").is_dir()
@@ -169,7 +167,8 @@ def test_suid_host_creates_overlay_image_once_and_reuses_it(world):
     image = Path(world["env"]["HOME"]) / f".local/share/wh-worker/state/{HOST}/overlay.img"
     calls = read_calls(world["tmp"] / "calls.jsonl")
     creates = [c for c in calls if c[1:3] == ["overlay", "create"] and "--help" not in c]
-    assert creates == [["apptainer", "overlay", "create", "--size", "128", f"{image}.tmp"]]
+    # Created beside the state directory, where no job can plant a link.
+    assert creates == [["apptainer", "overlay", "create", "--size", "128", f"{image.parent}.overlay.tmp"]]
     assert image.stat().st_size == 128 * 1024 * 1024
     starts = runtime_calls(world, "start")
     assert len(starts) == 2
@@ -244,6 +243,67 @@ def test_home_mounts_bind_chosen_folders_into_worker_home(world):
     assert not any("Documents" in bind for bind in bind_args(argv))
     assert env_file(argv)["WH_HOME_MOUNTS"] == "Work"
 
+
+@pytest.mark.parametrize("blocked_by", ["link", "file"])
+def test_blocked_home_mount_is_skipped(world, blocked_by):
+    home = Path(world["env"]["HOME"])
+    worker_home = home / f".local/share/wh-worker/state/{HOST}/home"
+    worker_home.mkdir(parents=True)
+    for name in ("Data", "Work"):
+        (home / name).mkdir()
+    if blocked_by == "link":
+        (worker_home / "Work").symlink_to("/nowhere")
+    else:
+        (worker_home / "Work").write_text("x")
+    set_config(world, home_mounts=["Work", "Data"])
+    result = run_start(world)
+    (argv,) = runtime_calls(world, "start")
+    assert "~/Work is not mounted" in result.stderr
+    assert env_file(argv)["WH_HOME_MOUNTS"] == "Data"
+    assert [bind.split(":")[0] for bind in bind_args(argv) if bind.startswith(f"{home}/") and "/." not in bind] == [f"{home}/Data"]
+
+def state_dir(world) -> Path:
+    return Path(world["env"]["HOME"]) / f".local/share/wh-worker/state/{HOST}"
+
+@pytest.mark.parametrize("kind", ["link", "file"])
+@pytest.mark.parametrize("name", ["work", "work/tmp", "work/var_tmp", "overlay", "overlay/upper", "overlay/work", "overlay.img"])
+def test_what_a_job_put_in_place_of_a_mounted_name_is_moved_away(world, name, kind):
+    if kind == "file" and name == "overlay.img":
+        pytest.skip("a file is what belongs there")
+    wh_dir = state_dir(world)
+    planted = wh_dir / name
+    planted.parent.mkdir(parents=True, exist_ok=True)
+    outside = world["tmp"] / "outside"
+    outside.mkdir()
+    (outside / "secret").write_text("untouched")
+    if kind == "link":
+        planted.symlink_to(outside)
+    else:
+        planted.write_text("of a job")
+    host = fakeroot_host(world, suid="1", setuid_starter=True) if name == "overlay.img" else fakeroot_host(world)
+    result = run_start(world, **host)
+    (argv,) = runtime_calls(world, "start")
+    assert f"in the place of {planted}" in result.stderr
+    (moved,) = wh_dir.parent.glob(f"{HOST}.replaced-*")
+    assert moved.is_symlink() if kind == "link" else moved.read_text() == "of a job"
+    assert not planted.is_symlink() and (planted.is_file() if name == "overlay.img" else not planted.is_file())
+    assert [path.name for path in outside.iterdir()] == ["secret"] and (outside / "secret").read_text() == "untouched"
+    overlay = argv[argv.index("--overlay") + 1]
+    assert overlay == str(wh_dir / ("overlay.img" if name == "overlay.img" else "overlay"))
+
+def test_directory_in_place_of_the_overlay_image_is_moved_away(world):
+    (state_dir(world) / "overlay.img").mkdir(parents=True)
+    run_start(world, **fakeroot_host(world, suid="1", setuid_starter=True))
+    assert len(runtime_calls(world, "start")) == 1
+    assert (state_dir(world) / "overlay.img").is_file()
+
+def test_link_at_an_unused_overlay_name_does_not_matter(world):
+    state_dir(world).mkdir(parents=True)
+    link = state_dir(world) / "overlay.img"
+    link.symlink_to("/nowhere")
+    result = run_start(world, **fakeroot_host(world))
+    assert len(runtime_calls(world, "start")) == 1
+    assert link.is_symlink() and "in the place of" not in result.stderr
 
 @pytest.mark.parametrize("name", [".ssh", ".config", "../etc", "missing", "secrets"])
 def test_home_mounts_never_expose_ssh_or_config(world, name):
@@ -382,6 +442,40 @@ def test_two_leases_do_not_share_state(world):
     assert [argv[-1] for argv in starts] == ["wh-ephemeral-a1", "wh-ephemeral-b2"]
     assert bind_args(starts[0])[0] != bind_args(starts[1])[0]
 
+
+def set_config(world, **fields) -> None:
+    path = world["config"] / "worker.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), **fields}))
+
+def test_values_reach_the_container_unchanged(world):
+    for name in ("nvme", "scratch"):
+        (world["tmp"] / name).mkdir()
+    (world["config"] / "storages.json").write_text(json.dumps(
+        [{"name": name, "host_path": str(world["tmp"] / name), "local": True} for name in ("scratch", "nvme")]))
+    display_name = r"""Büro "PC" 1 'x', 100% #5 ;&|*{a,b}~!"""
+    (Path(world["env"]["HOME"]) / r"a\b").mkdir()
+    set_config(world, display_name=display_name, home_mounts=[r"a\b"])
+    run_start(world)
+    (argv,) = runtime_calls(world, "start")
+    container_env = env_file(argv)
+    assert container_env["WH_DISPLAY_NAME"] == display_name
+    assert container_env["WH_LOCAL_VOLUMES"] == "scratch,nvme"
+    assert container_env["WH_HOME_MOUNTS"] == r"a\b"
+
+def test_display_name_that_the_runtimes_would_change_is_changed(world):
+    # An existing worker must still start after an update.
+    set_config(world, display_name="$HOME `id` box\\")
+    result = run_start(world)
+    (argv,) = runtime_calls(world, "start")
+    assert env_file(argv)["WH_DISPLAY_NAME"] == "_HOME _id_ box_"
+    assert "reporting it as _HOME _id_ box_" in result.stderr
+
+@pytest.mark.parametrize("suffix", ["$HOME", "`id`", "\\", "a\\\\b", 'a\\"b'])
+def test_other_values_that_the_runtimes_would_change_are_refused(world, suffix):
+    set_config(world, registration_url="http://100.64.0.1:12888/" + suffix)
+    result = run_start(world)
+    assert result.returncode == 1 and "WH_REGISTRATION_URL cannot contain" in result.stderr
+    assert runtime_calls(world, "start") == []
 
 def test_gpu_lease_uses_allocation_devices(world):
     settings = make_lease(world, gpu_count=2)

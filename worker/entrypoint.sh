@@ -161,10 +161,24 @@ export TS_SOCKET WH_DIR
 log "starting worker daemon"
 python3 "$WH_DAEMON" &
 daemon_pid=$!
+# The worker needs both. Jobs are detached and go on: start-wh.sh restarts the
+# container when none is left. Not with `wait -n`: in bash 5.2 it misses a process that
+# ended before the call.
+while kill -0 "$daemon_pid" 2>/dev/null && kill -0 "$tailscaled_pid" 2>/dev/null; do
+  sleep "${WH_POLL_SECONDS:-2}" &
+  wait $! || true
+done
 status=0
-wait "$daemon_pid" || status=$?
-daemon_pid=""
-log "worker daemon exited with status ${status}"
+if kill -0 "$daemon_pid" 2>/dev/null; then
+  wait "$tailscaled_pid" || status=$?
+  tailscaled_pid=""
+  log "tailscaled exited with status ${status}"
+  if [ "$status" = 0 ]; then status=1; fi
+else
+  wait "$daemon_pid" || status=$?
+  daemon_pid=""
+  log "worker daemon exited with status ${status}"
+fi
 shutdown
-wait "$tailscaled_pid" 2>/dev/null || true
+wait "${daemon_pid:-$tailscaled_pid}" 2>/dev/null || true
 exit "$status"

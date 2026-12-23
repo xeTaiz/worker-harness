@@ -485,12 +485,15 @@ writes nothing when the policy is up to date. `wh-server sync-policy` runs
   `{"cache": "/data/<name>/<dir>"}` (or `/local/<name>/<dir>`, inside a
   configured entry; normalized, no `:`/`,`), passed as `WH_CACHE_TARGET`.
 - Isolation (persistent and lease workers alike): `--contain
-  --no-mount=cwd,hostfs,bind-paths --home <state>/home:<container home>
+  --no-mount=cwd,hostfs --home <state>/home:<container home>
   --workdir <state>/work`, where `<state>` is
   `~/.local/share/wh-worker/state/<instance>` (lease: `<run dir>/runtime`). The
   worker sees its own persistent home, its own `/tmp` and `/var/tmp`, the
   storages, local disks and its credentials; never the host home (`~/.ssh`,
   `~/.config`), working directory, hostfs or site-wide `bind path` entries.
+  `--contain` alone keeps the site-wide entries out. Do not add `bind-paths` to
+  `--no-mount`: since SingularityCE 4.4.0 it also leaves out `/etc/resolv.conf`,
+  and the worker then cannot find the login server.
   `worker.json` `home_mounts: ["Work", ...]` (personal workers; names of
   non-hidden directories directly in the host home, never resolving to or
   containing `~/.ssh`/`~/.config`) binds `~/<name>` at `<container home>/<name>`.
@@ -532,8 +535,15 @@ writes nothing when the policy is up to date. `wh-server sync-policy` runs
 - Persistent install: systemd user unit `wh-worker.service`, plus optional paired pool worker unit
   `wh-worker-pool.service` (`~/.config/wh-worker-pool`, `start-wh.sh --pool`, `wh-pool-watch.py`,
   `MemoryMax=50% RAM`, `CPUWeight=idle`, `IOWeight=1`, `bwrap` per-job sandbox with no network,
-  read-only rootfs, and only declared `/data/<storage>` mounts). Ephemeral local
+  read-only rootfs, and only declared `/data/<storage>` mounts). The pool instance gets
+  `--bind /dev/full`, because `bwrap --dev` needs it and `--contain` leaves it out. Ephemeral local
   install: `systemd-run --user --unit wh-ephemeral-<lease> --property=RuntimeMaxSec=<walltime>`.
+- A reinstall creates a new worker and keeps the files of the old one: after the download it stops
+  the old worker and renames its state directory to
+  `~/.local/share/wh-worker/old-state/<hostname>-<time>`. Only the Tailnet identity, the SSH listener
+  keys and runtime files are deleted from it. If any other file is left, also a job log, the directory
+  stays, and the installer prints where the files are and how to move them into the new worker's home.
+  Links on the host that point into the old state directory have to be set again.
 - The installer records the absolute runtime path it found as `runtime` in
   `worker.json` / lease settings (systemd user units have a minimal PATH), and
   `overlay_size_mb: 20480` for persistent workers.
@@ -583,9 +593,20 @@ writes nothing when the policy is up to date. `wh-server sync-policy` runs
   host, as the worker's user: `curl -fsSL <WH_PUBLIC_URL>/worker-update.sh | bash`. It keeps the
   worker id, configuration, state and storages, and waits until the worker is idle. It runs as the
   user unit `wh-worker-update.service`, which continues after a kill or a reboot and disables
-  itself at the end. A new image whose check was interrupted 3 times counts as failed.
+  itself at the end. A new image whose check was interrupted 3 times counts as failed. Stopping the
+  unit during a check brings the previous version back.
+- Downloads: temporary files go next to the image, through `TMPDIR`, `APPTAINER_TMPDIR` and
+  `SINGULARITY_TMPDIR`. SingularityCE 4.x reads only `TMPDIR` for this.
+- Replaced names: jobs can write to `WH_DIR`. If `work`, `work/tmp`, `work/var_tmp` or a used overlay
+  name is a link or has the wrong file type, the launcher moves it to
+  `<state>.replaced-<name>-<time>-<pid>` without following it and starts with an empty one. If `home`
+  was replaced, the worker does not start, because an empty home would hide the files of all users.
+  The message names the repair. An old marker that cannot be deleted is renamed. A home mount that
+  is blocked is skipped with a warning and not reported.
 - Container environment: the launcher writes it to `<state>.env`, beside `WH_DIR` and not in it,
-  so that jobs cannot change it.
+  so that jobs cannot change it. Each line is `NAME="value"`, with a backslash before `\` and `"`.
+  The runtimes do not read back every value: `$`, a backtick, a line break, or a `\` at the end or
+  before `"` or another `\` stops the start. In the display name, `$`, backticks and `\` become `_`.
 - Ended entrypoint: when the daemon or tailscaled ends, the entrypoint ends the other one and
   exits. Jobs go on, but the worker is offline. The launcher checks every 30 s whether a job or a
   session is left in the container. When none is left, it stops the instance and exits with an

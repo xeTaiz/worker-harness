@@ -50,5 +50,12 @@ COPY wh-session.sh /usr/local/bin/wh-session
 RUN chmod 0755 /usr/local/bin/wh-entrypoint /usr/local/bin/wh-session \
         /usr/local/lib/wh/wh_worker_daemon.py /usr/local/lib/wh/wh_listener.py
 
+# The host files that belong to this image. An update installs them with it.
+COPY start-wh.sh wh-pool-watch.py install/worker-update.sh /usr/local/share/wh/host/
+# Reported by the daemon as image_revision. Last, because it changes with every commit.
+ARG WH_REVISION=
+RUN chmod 0755 /usr/local/share/wh/host/* \
+    && printf '%s\n' "$WH_REVISION" >/usr/local/share/wh/revision
+
 WORKDIR /workspace
 ENTRYPOINT ["/usr/local/bin/wh-entrypoint"]

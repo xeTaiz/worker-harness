@@ -64,7 +64,8 @@ case "$action" in
     fi
     printf '%s\n%s\n' "$((remaining - 1))" "$wh_dir" >"$state/$name"
     echo "INSTANCE NAME    PID    IP    IMAGE"
-    echo "$name    4242    -    /x.sif"
+    # No PID, so that the launcher does not look at a real process of this machine.
+    echo "$name    -    -    /x.sif"
     ;;
   stop)
     rm -f "$state/$name"

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 from pathlib import Path
 
@@ -37,6 +38,7 @@ def container(tmp_path, fake_bin):
         WH_REGISTRATION_URL="http://100.64.0.1:12888",
         WH_DAEMON=str(daemon),
         WH_TS_WAIT_SECONDS="3",
+        WH_POLL_SECONDS="0.1",
         WH_LOCAL_DIR=str(tmp_path / "local"),
         DAEMON_OUT=str(tmp_path / "daemon.json"),
     )
@@ -169,6 +171,46 @@ def test_needs_login_without_key_fails_before_up(container):
     assert result.returncode != 0
     assert not any(c[0] == "tailscale" and "up" in c for c in read_calls(container["tmp"] / "calls.jsonl"))
 
+
+@pytest.mark.parametrize(("daemon_exit", "tailscaled", "code", "message"), [
+    ("0", "exec sleep 30", 0, "worker daemon exited with status 0"),  # after stop-requested
+    ("7", "exec sleep 30", 7, "worker daemon exited with status 7"),
+    (None, "sleep 1; exit 0", 1, "tailscaled exited with status 0"),
+    (None, "sleep 1; kill -9 $$", 137, "tailscaled exited with status 137"),
+])
+def test_end_of_daemon_or_tailscaled_ends_the_entrypoint_but_no_job(container, daemon_exit, tailscaled, code, message):
+    """`None`: the daemon runs until the entrypoint ends it."""
+    tmp = container["tmp"]
+    fake_bin = Path(container["env"]["PATH"].split(":")[0])
+    write_executable(fake_bin / "tailscaled", f"#!/bin/bash\necho $$ >{tmp}/tailscaled.pid\n{tailscaled}\n")
+    write_executable(fake_bin / "uv", "#!/bin/bash\nexit 0\n")  # `uv cache prune` ends first
+    # Jobs are detached as wh_runner.py does it.
+    (tmp / "daemon.py").write_text(
+        "import os, subprocess, sys, time\n"
+        f"open('{tmp}/daemon.pid', 'w').write(str(os.getpid()))\n"
+        "job = subprocess.Popen(['sleep', '60'], start_new_session=True,\n"
+        "                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        f"open('{tmp}/job.pid', 'w').write(str(job.pid))\n"
+        f"time.sleep(60) if {daemon_exit} is None else sys.exit({daemon_exit})\n"
+    )
+    result = run_entrypoint(container, FAKE_BACKEND_STATE="Running")
+    assert result.returncode == code, result.stderr
+    assert message in result.stderr
+    job = int((tmp / "job.pid").read_text())
+    try:
+        os.kill(job, 0)
+    finally:
+        os.kill(job, signal.SIGKILL)
+    for name in ("daemon", "tailscaled"):
+        assert not Path("/proc", (tmp / f"{name}.pid").read_text().strip()).exists()
+
+def test_tailscaled_that_ends_before_the_daemon_starts_is_noticed(container):
+    fake_bin = Path(container["env"]["PATH"].split(":")[0])
+    write_executable(fake_bin / "tailscaled", "#!/bin/bash\nsleep 0.3; exit 3\n")
+    write_executable(fake_bin / "tailscale", "#!/bin/bash\ncase \"$*\" in *status*) echo '{\"BackendState\": \"Running\"}' ;; *) sleep 1 ;; esac\n")
+    (container["tmp"] / "daemon.py").write_text("import time\ntime.sleep(60)\n")
+    result = run_entrypoint(container)
+    assert result.returncode == 3 and "tailscaled exited with status 3" in result.stderr
 
 def test_tailscaled_is_userspace_with_state_under_wh_dir(container):
     run_entrypoint(container, FAKE_BACKEND_STATE="Running")

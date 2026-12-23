@@ -359,11 +359,17 @@ def _run_nvidia(args: Sequence[str]) -> bytes | None:
 
 
 def write_atomic_json(path: Path, payload: dict[str, Any]) -> None:
+    """The directory of `path` is mounted into the container, where a job could plant a
+    link. So the file is written beside that directory and only renamed into it."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp")
+    tmp = path.parent.with_name(f".{path.parent.name}.{path.name}.tmp")
     tmp.write_text(json.dumps(payload) + "\n")
     os.chmod(tmp, 0o644)
-    os.replace(tmp, path)
+    try:
+        os.replace(tmp, path)
+    except IsADirectoryError:
+        os.rename(path, path.with_name(f".{path.name}.{time.time_ns()}"))
+        os.replace(tmp, path)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

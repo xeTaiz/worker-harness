@@ -77,7 +77,10 @@ def host(tmp_path, fake_bin):
         fake_bin / "apptainer",
         "#!/bin/bash\n" + RECORD_ARGV
         + 'case "$1" in\n'
-        + '  pull) echo sif >"$3" ;;\n'
+        # The temporary directory of every runtime: on the disk of the image, and not in use later.
+        + '  pull) for d in "$APPTAINER_TMPDIR" "$SINGULARITY_TMPDIR" "$TMPDIR"; do\n'
+        + '      [ -d "$d" ] && [ "$(dirname "$d")" = "$(dirname "$3")" ] || { echo "bad TMPDIR" >&2; exit 9; }; done\n'
+        + '    echo part >"$TMPDIR/download"; [ "${FAKE_PULL_FAIL:-0}" = 0 ] || exit 1; echo sif >"$3" ;;\n'
         + '  inspect) [ "${FAKE_NO_STARTSCRIPT:-0}" = 1 ] || echo \'exec /usr/local/bin/wh-entrypoint "$@"\' ;;\n'
         + '  exec) [ "${FAKE_BWRAP_FAIL:-0}" = 1 ] && exit 1; exit 0 ;;\n'
         + "esac\n",
@@ -150,14 +153,24 @@ def test_pool_install_preserves_sibling_state_and_handles_bwrap_failure(host):
     old_pool_state = host["home"] / ".local/share/wh-worker/state/wh-pool-old00000"
     sibling = host["home"] / ".local/share/wh-worker/state/other-worker"
     for d in (old_personal_state, old_pool_state, sibling):
-        d.mkdir(parents=True)
-    (sibling / "keep").write_text("alive")
+        (d / "home").mkdir(parents=True)
+        (d / "home/keep").write_text(d.name)
 
     _, res = install(host, 200, payload, WH_POOL_MEMORY_MAX="12G")
     assert res.returncode == 0, res.stderr
     assert not old_personal_state.exists()
     assert not old_pool_state.exists()
-    assert (sibling / "keep").read_text() == "alive"
+    assert (sibling / "home/keep").read_text() == "other-worker"
+    kept = {path.read_text(): path for path in old_states(host, "home/keep")}
+    assert set(kept) == {"wh-personal-old00000", "wh-pool-old00000"}
+    # Each worker gets the command for its own files.
+    state = host["home"] / ".local/share/wh-worker/state"
+    assert f"mv -n {kept['wh-personal-old00000']} {state}/wh-personal-11111111/home/" in res.stderr
+    assert f"mv -n {kept['wh-pool-old00000']} {state}/wh-pool-22222222/home/" in res.stderr
+    # `bind-paths` would cost SingularityCE >= 4.4 its name server.
+    assert {arg for call in calls(host, "apptainer") for arg in call if "no-mount" in arg} == {"--no-mount=cwd,hostfs"}
+    (smoke_test,) = [call for call in calls(host, "apptainer") if "bwrap" in call]
+    assert smoke_test[smoke_test.index("/dev/full") - 1] == "--bind"
 
     pool_cfg = host["home"] / ".config/wh-worker-pool"
     assert (pool_cfg / "authkey").read_text().strip() == "tskey-pool-1"
@@ -172,6 +185,236 @@ def test_pool_install_preserves_sibling_state_and_handles_bwrap_failure(host):
     assert "skipping pool worker setup" in res2.stderr
     assert not (host["home"] / ".config/systemd/user/wh-worker-pool.service").exists()
 
+
+def share_of(host) -> Path:
+    return host["home"] / ".local/share/wh-worker"
+
+def old_states(host, name: str = "") -> list[Path]:
+    """The kept state directories, or the file `name` in each of them."""
+    return sorted((share_of(host) / "old-state").glob(f"*/{name}" if name else "*"))
+
+def install_with_files(host, hostname="wh-shared-old00000", **files: str) -> Path:
+    """An installed worker whose state directory has these files."""
+    config = host["home"] / ".config/wh-worker"
+    config.mkdir(parents=True, exist_ok=True)
+    (config / "worker.json").write_text(json.dumps({"worker_name": hostname}))
+    unit = host["home"] / ".config/systemd/user/wh-worker.service"
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    unit.write_text("old unit\n")
+    state = share_of(host) / "state" / hostname
+    for path, content in {"tailscale/state/tailscaled.state": "identity", "harness/ssh/l1/key": "key",
+                          "harness/jobs/j1/output.log": "output", **files}.items():
+        (state / path).parent.mkdir(parents=True, exist_ok=True)
+        (state / path).write_text(content)
+    return state
+
+@pytest.mark.parametrize("hostname", ["wh-shared-old00000", "wh-shared-0a1b2c3d"])
+def test_reinstall_keeps_the_files_of_users(host, hostname):
+    """The second hostname is the one of the new worker."""
+    state = install_with_files(host, hostname, **{
+        "home/project one/a.py": "a", "home/.bashrc": "b", "work/tmp/t": "t", "overlay/upper/opt/x": "x"})
+    (state / "overlay/work/work").mkdir(parents=True)
+    (state / "home/empty").mkdir()
+    (state / "home/evil\x1b[2J").write_text("")
+    inode = (state / "home/project one/a.py").stat().st_ino
+    _, result = install(host, 200, bundle())
+    assert result.returncode == 0, result.stderr
+    (old,) = old_states(host)
+    assert old.name.startswith(f"{hostname}-20")
+    assert (old / "home/project one/a.py").stat().st_ino == inode  # renamed, not copied
+    assert [(old / name).read_text() for name in ("home/.bashrc", "work/tmp/t", "overlay/upper/opt/x")] == ["b", "t", "x"]
+    assert (old / "harness/jobs/j1/output.log").exists()
+    # Nothing that identifies the old worker is left, and the new one starts fresh.
+    assert not (old / "tailscale").exists() and not (old / "harness/ssh").exists()
+    new_home = share_of(host) / "state/wh-shared-0a1b2c3d/home"
+    assert list(new_home.parent.iterdir()) == [new_home] and list(new_home.iterdir()) == []
+    text = result.stderr
+    assert f"{old}/home  (the home directory)" in text and "in home: project one, .bashrc" in text
+    assert "\x1b" not in text and "empty" not in text.split("in home:")[1].splitlines()[0]
+    command = next(line for line in text.splitlines() if " mv -n " in line).removeprefix("[wh-install]")
+    subprocess.run(["bash", "-c", command], check=True)
+    assert (new_home / "project one/a.py").read_text() == "a"
+
+    # Again: the first copy stays, and the new home is kept as well.
+    _, result = install(host, 200, bundle())
+    assert result.returncode == 0, result.stderr
+    assert len(old_states(host)) == 2 and (old / "home/.bashrc").exists()
+    assert [path.read_text() for path in old_states(host, "home/project one/a.py")] == ["a"]
+
+def test_folders_of_other_container_users_get_a_command_that_can_move_them(host):
+    state = install_with_files(host, **{"home/foreign one/a": "a", "home/own/a": "a"})
+    (state / "home/foreign one").chmod(0o500)  # without write access, as a folder of a subordinate uid
+    _, result = install(host, 200, bundle())
+    assert result.returncode == 0, result.stderr
+    (old,) = old_states(host)
+    (old / "home/foreign one").chmod(0o700)
+    share = share_of(host)
+    assert f"  mv -n {old}/home/own {share}/state/wh-shared-0a1b2c3d/home/\n" in result.stderr
+    assert (f"  {host['bin']}/apptainer exec --fakeroot --contain --bind {share}:/mnt {share}/images/wh-worker.sif"
+            f" mv -n '/mnt/old-state/{old.name}/home/foreign one' /mnt/state/wh-shared-0a1b2c3d/home/\n") in result.stderr
+
+def test_reinstall_twice_in_the_same_second_overwrites_nothing(host):
+    for number in range(2):
+        install_with_files(host, "wh-shared-0a1b2c3d", **{"home/number": str(number)})
+        script = "import time, runpy, sys; time.strftime = lambda *_: 'TIME'; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')"
+        source = TEMPLATE.read_text().split("cat >\"$work/old_state.py\" <<'PY'\n")[1].split("\nPY\n")[0]
+        (host["tmp"] / "old_state.py").write_text(source)
+        subprocess.run(["python3", "-c", script, str(host["tmp"] / "old_state.py"), "move", str(share_of(host)),
+                        "wh-shared-0a1b2c3d:"], check=True)
+    assert [path.name for path in old_states(host)] == ["wh-shared-0a1b2c3d-TIME", "wh-shared-0a1b2c3d-TIME-2"]
+    assert sorted(path.read_text() for path in old_states(host, "home/number")) == ["0", "1"]
+
+@pytest.mark.parametrize("fails", ["0", "1"])
+def test_download_leaves_no_temporary_files(host, fails):
+    images = share_of(host) / "images"
+    (images / "wh-worker.sif.tmp.d").mkdir(parents=True)  # of a killed installer
+    _, result = install(host, 200, bundle(), FAKE_PULL_FAIL=fails)
+    assert result.returncode == int(fails), result.stderr
+    assert [path.name for path in images.iterdir()] == ([] if fails == "1" else ["wh-worker.sif"])
+
+@pytest.mark.parametrize("hostname", ["wh-shared-old00000", "wh-shared-0a1b2c3d"])
+def test_undeletable_release_directory_does_not_stop_the_install(host, hostname):
+    """A job with root in its container can leave files of another container user there."""
+    install_with_files(host, hostname)
+    releases = share_of(host) / "images/releases" / hostname
+    (releases / "status/x").mkdir(parents=True)
+    (releases / "status/x/file").write_text("x")
+    (releases / "status/x").chmod(0o500)
+    (releases / "installed").mkdir()
+    (releases / "current").symlink_to("installed")
+    for _ in range(2):
+        _, result = install(host, 200, bundle())
+        assert result.returncode == 0, result.stderr
+        assert f"WARNING: cannot delete all of {releases}" in result.stderr
+        assert calls(host, "systemctl")[-1] == ["--user", "restart", "wh-worker.service"]
+        # Nothing is left that the new worker would take for its own release.
+        assert [path.name for path in releases.iterdir()] == ["status"]
+        (host["home"] / ".config/wh-worker/worker.json").write_text(json.dumps({"worker_name": hostname}))
+
+@pytest.mark.parametrize(("path", "message"), [
+    ("results/run 1/a.csv", "other files in {old}: results"),
+    ("harness/jobs/j1/output.log", "{old}/harness  (logs of jobs"),
+    ("overlay/upper/opt/x", "{old}/overlay/upper  (changed system files)"),
+    ("overlay/work/y", "other files"),
+])
+def test_file_at_any_other_place_is_kept_too(host, path, message):
+    state = install_with_files(host)
+    (state / "harness/jobs/j1/output.log").unlink()
+    (state / path).parent.mkdir(parents=True, exist_ok=True)
+    (state / path).write_text("only copy")
+    _, result = install(host, 200, bundle())
+    assert result.returncode == 0, result.stderr
+    (old,) = old_states(host)
+    assert (old / path).read_text() == "only copy"
+    assert not (old / "tailscale").exists() and not (old / "harness/ssh").exists()
+    assert "were kept" in result.stderr
+    if message != "other files":
+        assert message.format(old=old) in result.stderr
+
+def test_reinstall_deletes_a_state_without_files_of_users(host):
+    state = install_with_files(host)
+    (state / "harness/jobs/j1/output.log").unlink()
+    (state / "cache/uv").mkdir(parents=True)
+    (state / "cache/uv/.lock").write_text("")  # of `uv cache prune` in entrypoint.sh
+    for name in ("home/Work", "work/tmp", "overlay/upper/root", "overlay/work/work"):
+        (state / name).mkdir(parents=True)
+    (state / "overlay/work/work").chmod(0)  # as overlayfs leaves it
+    _, result = install(host, 200, bundle())
+    assert result.returncode == 0, result.stderr
+    assert not state.exists() and old_states(host) == []
+    assert "kept" not in result.stderr and "mv -n" not in result.stderr
+
+def test_overlay_image_counts_as_files(host):
+    install_with_files(host, **{"overlay.img": "ext3"})
+    _, result = install(host, 200, bundle())
+    assert result.returncode == 0, result.stderr
+    assert [path.read_text() for path in old_states(host, "overlay.img")] == ["ext3"]
+    assert "overlay.img  (changed system files" in result.stderr and "mv -n" not in result.stderr
+
+def test_links_in_an_old_state_are_not_followed(host):
+    outside = host["tmp"] / "outside"
+    for name in ("ssh/key", "bin/x", "secret-name/x"):
+        (outside / name).parent.mkdir(parents=True)
+        (outside / name).write_text("untouched")
+    state = install_with_files(host)
+    shutil.rmtree(state / "harness")
+    (state / "harness").symlink_to(outside)
+    (state / "home").symlink_to(outside)
+    _, result = install(host, 200, bundle())
+    assert result.returncode == 0, result.stderr
+    assert [(outside / name).read_text() for name in ("ssh/key", "bin/x", "secret-name/x")] == ["untouched"] * 3
+    assert "secret-name" not in result.stderr
+    # A state directory that an admin moved to another disk: only the link is moved.
+    shutil.rmtree(share_of(host) / "state/wh-shared-0a1b2c3d")
+    disk = host["tmp"] / "disk"
+    (disk / "tailscale").mkdir(parents=True)
+    (share_of(host) / "state/wh-shared-0a1b2c3d").symlink_to(disk)
+    _, result = install(host, 200, bundle())
+    assert result.returncode == 0, result.stderr
+    assert (disk / "tailscale").is_dir() and any(path.resolve() == disk for path in old_states(host))
+
+@pytest.mark.parametrize("problem", ["file", "link", "unwritable"])
+def test_failed_rename_changes_nothing(host, problem):
+    state = install_with_files(host, **{"home/project/a.py": "a"})
+    pool_config = host["home"] / ".config/wh-worker-pool"
+    pool_config.mkdir()
+    (pool_config / "worker.json").write_text(json.dumps({"worker_name": "wh-pool-old00000"}))
+    pool_state = share_of(host) / "state/wh-pool-old00000"
+    pool_state.mkdir()
+    (share_of(host) / "start-wh.sh").write_text("old launcher\n")
+    old_state = share_of(host) / "old-state"
+    if problem == "file":
+        old_state.write_text("")
+    elif problem == "link":
+        old_state.symlink_to(host["tmp"])
+    else:
+        pool_state.chmod(0o500)  # the personal worker is renamed first and has to come back
+    pool = {"authkey": "k", "worker_id": "w", "worker_name": "p", "hostname": "wh-pool-22222222"}
+    _, result = install(host, 200, bundle(pool=pool))
+    pool_state.chmod(0o700)
+    assert result.returncode == 1
+    assert "cannot move the files of the previous worker" in result.stderr and "nothing was changed" in result.stderr
+    assert (state / "home/project/a.py").read_text() == "a" and (state / "tailscale/state/tailscaled.state").exists()
+    assert pool_state.is_dir()
+    assert json.loads((host["home"] / ".config/wh-worker/worker.json").read_text()) == {"worker_name": "wh-shared-old00000"}
+    assert not (host["home"] / ".config/wh-worker/authkey").exists()
+    assert (host["home"] / ".config/systemd/user/wh-worker.service").read_text() == "old unit\n"
+    assert (share_of(host) / "start-wh.sh").read_text() == "old launcher\n"
+    assert list((share_of(host) / "images").iterdir()) == []
+    assert not [call for call in calls(host, "systemctl") if call[1] in ("start", "restart", "enable", "disable")]
+
+def test_reinstall_without_a_pool_does_not_touch_the_pool_worker(host):
+    install_with_files(host)
+    pool_config = host["home"] / ".config/wh-worker-pool"
+    pool_config.mkdir()
+    (pool_config / "worker.json").write_text(json.dumps({"worker_name": "wh-pool-1"}))
+    share = share_of(host)
+    kept = [share / "state/wh-pool-1/home/a", share / "state/wh-pool-1.env", share / "images/releases/wh-pool-1/x/wh-worker.sif"]
+    for path in kept:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("pool")
+    _, result = install(host, 200, bundle())
+    assert result.returncode == 0, result.stderr
+    assert [path.read_text() for path in kept] == ["pool"] * 3
+    assert not [call for call in calls(host, "systemctl") if "wh-worker-pool.service" in call]
+
+def test_old_name_that_is_no_hostname_is_not_used_in_paths(host):
+    install_with_files(host, **{"home/a": "a"})
+    (host["home"] / ".config/wh-worker/worker.json").write_text(json.dumps({"worker_name": ".."}))
+    share = share_of(host)
+    (share / "images").mkdir()
+    (share / "images/other").write_text("untouched")
+    _, result = install(host, 200, bundle())
+    assert result.returncode == 0, result.stderr
+    assert (share / "images/other").exists() and (share / "state/wh-shared-old00000/home/a").exists()
+
+def test_failed_download_leaves_the_previous_worker_running(host):
+    state = install_with_files(host, **{"home/a": "a"})
+    _, result = install(host, 200, bundle(image="http://127.0.0.1:9/missing.sif"))
+    assert result.returncode != 0
+    assert (state / "home/a").exists() and (state / "tailscale/state/tailscaled.state").exists()
+    assert calls(host, "systemctl") == [["--user", "show-environment"]]
+    assert json.loads((host["home"] / ".config/wh-worker/worker.json").read_text()) == {"worker_name": "wh-shared-old00000"}
 
 def test_persistent_install_redeems_writes_files_and_starts_unit(host):
     share = host["tmp"] / "datasets"
@@ -203,12 +446,15 @@ def test_persistent_install_redeems_writes_files_and_starts_unit(host):
         "login_server": "https://hs.example",
         "authkey_file": str(config / "authkey"),
         "runtime": str(host["bin"] / "apptainer"),
+        "image": "oras://docker.io/xetaiz/wh-worker:forreal-sif",
         "overlay_size_mb": 20480, "home_mounts": [],
     }
     unit = host["home"] / ".config" / "systemd" / "user" / "wh-worker.service"
     assert unit.read_text() == SERVICE.read_text()
 
-    (pull, inspect) = calls(host, "apptainer")
+    (pull, inspect, _) = calls(host, "apptainer")
+    # This image is older than the host files: the ones of the bundle stay.
+    assert "cannot be updated from the web UI" in result.stderr
     # oras:// (the SIF with a startscript) is pulled as-is.
     assert pull == ["pull", "--force", str(share_dir / "images" / "wh-worker.sif.tmp"),
                     "oras://docker.io/xetaiz/wh-worker:forreal-sif"]
@@ -223,6 +469,33 @@ def test_persistent_install_redeems_writes_files_and_starts_unit(host):
     assert "MISSING storages" in result.stderr and "archive" in result.stderr
     assert json.loads((config / "storages.json").read_text()) == [{"name": "datasets", "host_path": str(share)}]
 
+
+def test_install_ends_a_running_update_before_it_changes_files(host):
+    releases = host["home"] / ".local/share/wh-worker/images/releases"
+    releases.mkdir(parents=True)
+    (releases / "update.id").write_text("x\n")
+    drop_in = host["tmp"] / "run/systemd/user/wh-worker.service.d/zz-wh-update.conf"
+    drop_in.parent.mkdir(parents=True)
+    drop_in.write_text("[Service]\n")
+    _, result = install(host, 200, bundle(), XDG_RUNTIME_DIR=str(host["tmp"] / "run"))
+    assert result.returncode == 0, result.stderr
+    assert calls(host, "systemctl")[1] == ["--user", "stop", "wh-worker-update.service"]
+    assert ["--user", "disable", "wh-worker-update.service"] in calls(host, "systemctl")
+    assert not (releases / "update.id").exists() and not drop_in.exists()
+
+def test_host_files_come_from_the_image(host):
+    files = host["tmp"] / "host-files"
+    files.mkdir()
+    for name in ("start-wh.sh", "wh-pool-watch.py", "worker-update.sh"):
+        (files / name).write_text(f"{name} of the image\n")
+    fake = host["bin"] / "apptainer"
+    fake.write_text(fake.read_text().replace("  exec) ", f"  exec) shift; while [ \"$1\" != tar ]; do shift; done; tar -cf - -C '{files}' \"${{@:6}}\" ;;\n  unused) "))
+    _, result = install(host, 200, bundle())
+    assert result.returncode == 0, result.stderr
+    share_dir = host["home"] / ".local/share/wh-worker"
+    for name in ("start-wh.sh", "wh-pool-watch.py", "worker-update.sh"):
+        assert (share_dir / name).read_text() == f"{name} of the image\n"
+        assert (share_dir / name).stat().st_mode & 0o100
 
 def test_installer_asks_for_storage_paths_and_verifies_markers(host):
     share = host["tmp"] / "mnt-elsewhere" / "datasets-share"

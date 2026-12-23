@@ -27,6 +27,10 @@ From: {{ BASE_IMAGE }}
     test -f /usr/local/lib/wh/wh_listener.py
     test -x /usr/local/bin/wh-session
     test -x /usr/local/bin/tailcat
+    test -x /usr/local/share/wh/host/start-wh.sh
+    test -x /usr/local/share/wh/host/wh-pool-watch.py
+    test -x /usr/local/share/wh/host/worker-update.sh
+    test -f /usr/local/share/wh/revision
 
 %runscript
     exec /usr/local/bin/wh-entrypoint "$@"

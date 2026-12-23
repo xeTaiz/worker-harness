@@ -143,8 +143,8 @@ def test_report_matches_worker_report_contract(daemon, tmp_path):
         "local_volumes": [{"name": "scratch", "path": "/local/scratch", "total_gb": 2.0, "free_gb": 1.0}],
         "cache_path": "/data/x/.wh-cache/box", "home_mounts": ["Work"],
         "overlay": {"kind": "image", "size_mb": 20480, "free_mb": 100},
+        "image_revision": None, "update_supported": False, "activity": None, "update_result": None,
     }
-
 
 def test_persistent_report_has_no_lease_id(daemon, tmp_path):
     report = daemon.build_report(

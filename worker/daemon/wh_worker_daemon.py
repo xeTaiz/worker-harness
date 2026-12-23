@@ -3,6 +3,12 @@
 
 Runs inside the worker container (Python >= 3.9, stdlib only). The Tailnet
 identity decides who the worker is; everything reported here is telemetry.
+
+    wh_worker_daemon.py              run the daemon
+    wh_worker_daemon.py --activity   print the work that a restart would end
+
+The host runs `--activity` before it restarts the container, also in containers
+of older images, by passing this file on stdin (`python3 - --activity`).
 """
 
 from __future__ import annotations
@@ -11,6 +17,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -32,6 +39,22 @@ MIN_HEARTBEAT_SECONDS = 5
 MAX_HEARTBEAT_SECONDS = 300
 STORAGE_MARKER = ".wh-storage"
 STOP_MARKER = "stop-requested"
+# Files shared with the host launcher (start-wh.sh). The launcher reads the
+# markers as untrusted input, because jobs can write to WH_DIR too.
+UPDATE_MARKER = "update-requested"
+REPORTED_MARKER = "reported"
+UPDATE_RESULT = "result.json"
+UPDATE_STATUSES = ("installing", "succeeded", "failed")
+UPDATE_MESSAGE_CHARS = 500
+# The launcher accepts a marker for 45 s, and the server gives up a minute after sending.
+MAX_RESPONSE_SECONDS = 15
+UPDATE_ID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+IMAGE_REVISION_FILE = Path("/usr/local/share/wh/revision")
+IMAGE_REVISION_CHARS = 64
+# Apptainer runs everything through these when --fakeroot has no subordinate IDs.
+FAKEROOT_WRAPPER = "/.singularity.d/libs/fakeroot"
+FAKEROOT_HELPER = "/.singularity.d/libs/faked"
+STARTSCRIPT = "/.singularity.d/startscript"
 MACHINE_ID_PATHS = ("/etc/wh-host-machine-id", "/etc/machine-id")
 NVIDIA_SMI_COMMANDS = ("nvidia-smi", "/usr/bin/nvidia-smi", "/usr/local/nvidia/bin/nvidia-smi")
 
@@ -345,8 +368,213 @@ def overlay_status(kind: str | None, size_mb: str | None,
     return {"kind": kind, "size_mb": int(size_mb) if size_mb and size_mb.isdigit() else None, "free_mb": free_mb}
 
 
-# ── Identity ─────────────────────────────────────────────────────────
+# ── Work in this container ───────────────────────────────────────────
 
+@dataclass(frozen=True)
+class Process:
+    pid: int
+    ppid: int
+    start_ticks: int
+    argv: tuple[str, ...]
+
+@dataclass(frozen=True)
+class Work:
+    """What a restart of the container would end, one process for each item."""
+
+    jobs: tuple[Process, ...]
+    sessions: tuple[Process, ...]
+
+    def counts(self) -> dict[str, int]:
+        return {"jobs": len(self.jobs), "sessions": len(self.sessions)}
+
+def read_processes(proc: Path = Path("/proc")) -> dict[int, Process]:
+    """Live processes of this PID namespace. A zombie has ended and does no work."""
+    processes = {}
+    for entry in os.listdir(proc):
+        if not entry.isdigit():
+            continue
+        try:
+            stat = (proc / entry / "stat").read_text(errors="replace")
+            # comm may contain spaces and ')'; fields start after the last ')'.
+            fields = stat[stat.rfind(")") + 2:].split()
+            state, ppid, start_ticks = fields[0], int(fields[1]), int(fields[19])
+        except (OSError, ValueError, IndexError):
+            continue  # exited during the pass
+        if state in ("Z", "X"):
+            continue
+        try:
+            command = (proc / entry / "cmdline").read_bytes().decode(errors="replace")
+        except OSError:
+            command = ""
+        argv = tuple(command.rstrip("\0").split("\0"))
+        processes[int(entry)] = Process(int(entry), ppid, start_ticks, argv)
+    return processes
+
+def _names(process: Process) -> list[str]:
+    """Base names of the program and, for scripts, of the script."""
+    return [os.path.basename(argument) for argument in process.argv[:2]]
+
+def _job_directory(process: Process) -> str | None:
+    """The job of a `python3 .../wh_runner-<hash>.py launch <jobdir>` process.
+
+    The launch command, its child and the supervisor all keep this command line.
+    """
+    argv = process.argv
+    if len(argv) >= 4 and _names(process)[1].startswith("wh_runner") and argv[2] == "launch":
+        return argv[3]
+    return None
+
+def find_work(processes: dict[int, Process], own_pid: int) -> Work:
+    """Everything that is not part of the worker itself.
+
+    The worker is PID 1, the entrypoint with its children, the SSH listeners, the
+    host's `--activity` checks and `own_pid` with its parents. All other processes
+    form trees. A tree with a runner `launch` process belongs to that job. Every other
+    tree is a session: a child of tailscaled (Tailscale SSH) or of a listener (tailcat), a command of
+    `apptainer exec`, or a process that stayed after its session (tmux, nohup, the
+    rest of a job whose supervisor was killed). When the entrypoint has ended,
+    tailscaled and the daemon can still run as children of PID 1.
+
+    With Apptainer's fakeroot wrapper, the entrypoint is a child of the wrapper of the
+    startscript. A session has its own wrapper and counts. Each one leaves a helper that
+    does no work.
+    """
+    wrappers = {process.pid for process in processes.values() if process.ppid == 1
+                and process.argv[1:2] == (FAKEROOT_WRAPPER,) and process.argv[-1] == STARTSCRIPT}
+    children: dict[int, list[Process]] = {}
+    for process in processes.values():
+        children.setdefault(process.ppid, []).append(process)
+    worker = {1, *wrappers}
+    pid = own_pid
+    while pid in processes and pid not in worker:
+        worker.add(pid)
+        pid = processes[pid].ppid
+    for process in processes.values():
+        if process.ppid > 1 and process.ppid not in wrappers:
+            continue
+        names = _names(process)
+        listener = process.argv[:2] == ("tailcat", "serve") and "wh-session" in process.argv
+        tailscaled = names[0] == "tailscaled" and process.argv[1:2] != ("be-child",)
+        helper = process.ppid == 1 and process.argv[0] == FAKEROOT_HELPER
+        if listener or tailscaled or helper or process.argv[1:] == ("-", "--activity"):
+            worker.add(process.pid)
+        elif "wh-entrypoint" in names or "wh_worker_daemon.py" in names:
+            worker.add(process.pid)
+            pending = list(children.get(process.pid, ()))
+            while pending:
+                child = pending.pop()
+                worker.add(child.pid)
+                if _names(child)[0] != "tailscaled":
+                    pending.extend(children.get(child.pid, ()))
+    trees: dict[int, list[Process]] = {}
+    for process in processes.values():
+        if process.pid in worker:
+            continue
+        root = process
+        for _ in processes:  # bounded: PIDs can be reused during the pass
+            if root.ppid in worker or root.ppid not in processes:
+                break
+            root = processes[root.ppid]
+        trees.setdefault(root.pid, []).append(process)
+    jobs: dict[str, Process] = {}
+    sessions = []
+    for root_pid, tree in sorted(trees.items()):
+        launches = [(directory, process) for process in tree if (directory := _job_directory(process)) is not None]
+        for directory, process in launches:
+            jobs.setdefault(directory, process)
+        if not launches:
+            sessions.append(processes[root_pid])
+    return Work(tuple(jobs.values()), tuple(sessions))
+
+def current_work() -> Work:
+    """One pass over /proc can miss a process that forks at that moment, as the
+    runner does twice at a launch. Only three empty passes prove that nothing runs."""
+    work = Work((), ())
+    for _ in range(3):
+        work = find_work(read_processes(), os.getpid())
+        if work.jobs or work.sessions:
+            break
+    return work
+
+def describe_work(work: Work) -> str:
+    """`jobs=N sessions=N`, then one line for each. Commands are untrusted text for a terminal."""
+    uptime = float(Path("/proc/uptime").read_text().split()[0])
+    ticks = os.sysconf("SC_CLK_TCK")
+    lines = ["jobs={jobs} sessions={sessions}".format(**work.counts())]
+    for kind, items in (("job", work.jobs), ("session", work.sessions)):
+        for process in items:
+            started = time.time() - uptime + process.start_ticks / ticks
+            command = "".join(c if c.isprintable() else " " for c in " ".join(process.argv))
+            lines.append(f"{kind} pid={process.pid} started={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(started))}"
+                         f" command={command[:200]}")
+    return "\n".join(lines)
+
+# ── Image updates (performed by start-wh.sh on the host) ─────────────
+
+def image_revision(path: Path = IMAGE_REVISION_FILE) -> str | None:
+    """Git revision written by worker/image/build-sif.sh."""
+    try:
+        return path.read_text().strip()[:IMAGE_REVISION_CHARS] or None
+    except OSError:
+        return None
+
+def read_update_result(update_dir: Path | None) -> dict[str, str] | None:
+    """The last update of this worker, as the launcher recorded it."""
+    if update_dir is None:
+        return None
+    try:
+        result = json.loads((update_dir / UPDATE_RESULT).read_text())
+        if not UPDATE_ID.fullmatch(result["id"]) or result["status"] not in UPDATE_STATUSES:
+            raise ValueError("unexpected content")
+        return {"id": result["id"], "status": result["status"],
+                "message": str(result.get("message", ""))[:UPDATE_MESSAGE_CHARS]}
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        log.warning("cannot read the update result: %s", error)
+        return None
+
+def write_marker(path: Path, content: str) -> None:
+    """The launcher must never see a half-written marker, and a directory that a job put in
+    its place must not block it."""
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
+    temporary.write_text(content)
+    try:
+        os.replace(temporary, path)
+    except IsADirectoryError:
+        os.rename(path, path.with_name(f".old-{uuid.uuid4()}"))
+        os.replace(temporary, path)
+
+def boot_seconds() -> float:
+    """Time since the boot. Unlike the monotonic clock it goes on while the host is suspended."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+def request_update(config: Config, update: Any, reported_at: float) -> None:
+    """Pass an update from the heartbeat response on to the launcher, unless work started meanwhile.
+
+    `reported_at` is the `boot_seconds` of the report that was answered."""
+    if config.update_dir is None or not isinstance(update, dict):
+        return
+    update_id = update.get("id")
+    if not isinstance(update_id, str) or not UPDATE_ID.fullmatch(update_id):
+        log.warning("ignoring an update without a valid id")
+        return
+    result = read_update_result(config.update_dir)
+    if result is not None and result["id"] == update_id:
+        return  # the launcher has it; the server learns the status from the next report
+    force = update.get("force") is True
+    if not force:
+        counts = current_work().counts()
+        if any(counts.values()):
+            log.info("update %s waits: %s", update_id, counts)
+            return
+    if boot_seconds() - reported_at > MAX_RESPONSE_SECONDS:
+        log.warning("ignoring update %s: the response is too old; the server repeats it", update_id)
+        return
+    log.info("requesting update %s from the host%s", update_id, " (forced)" if force else "")
+    write_marker(config.wh_dir / UPDATE_MARKER, update_id + "\n" + ("force\n" if force else ""))
+
+# ── Identity ─────────────────────────────────────────────────────────
 
 def machine_id_hash(paths: Sequence[str] = MACHINE_ID_PATHS) -> str | None:
     """sha256 hex of the trimmed host machine-id (bind-mounted path first)."""
@@ -443,6 +671,10 @@ class Config:
     overlay_size_mb: str | None = None
     home: Path = Path("/root")
     pool_host_file: Path | None = None
+    # Set only by a launcher that can update the image: where it records results.
+    update_dir: Path | None = None
+    # Names this start of the container, see `reported`.
+    start_id: str | None = None
 
     @property
     def harness_dir(self) -> Path:
@@ -491,6 +723,8 @@ class Config:
             overlay_size_mb=optional("WH_OVERLAY_SIZE_MB"),
             home=Path(optional("HOME") or "/root"),
             pool_host_file=Path(p) if (p := optional("WH_POOL_HOST_FILE")) else None,
+            update_dir=Path(p) if (p := optional("WH_UPDATE_DIR")) else None,
+            start_id=optional("WH_START_ID"),
         )
 
 
@@ -547,6 +781,9 @@ def build_report(
     cache_path: str | None = None,
     overlay: dict[str, Any] | None = None,
     pool_host: dict[str, Any] | None = None,
+    revision: str | None = None,
+    activity: dict[str, int] | None = None,
+    update_result: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     report: dict[str, Any] = {
         "worker_id": worker_id,
@@ -565,6 +802,10 @@ def build_report(
         "cache_path": cache_path,
         "home_mounts": list(config.home_mounts),
         "overlay": dict(overlay) if overlay is not None else {"kind": "none", "size_mb": None, "free_mb": None},
+        "image_revision": revision,
+        "update_supported": config.update_dir is not None,
+        "activity": activity,
+        "update_result": update_result,
     }
     if config.lease_id:
         report["lease_id"] = config.lease_id
@@ -662,6 +903,9 @@ class TelemetrySampler:
             cache_path=cache_path(self.config.home),
             overlay=overlay_status(self.config.overlay_kind, self.config.overlay_size_mb),
             pool_host=read_pool_host(self.config.pool_host_file),
+            revision=image_revision(),
+            activity=current_work().counts(),
+            update_result=read_update_result(self.config.update_dir),
         )
 
         if startup_error is not None:
@@ -704,15 +948,23 @@ def run(config: Config, stop: threading.Event) -> int:
                 return 0
     if sampler.allocation is not None:
         log.info("allocated GPUs: %s", ",".join(sampler.allocation) or "(none)")
+    reported = False
     while not stop.is_set():
         interval = DEFAULT_HEARTBEAT_SECONDS
         try:
-            response = post_report(config, sampler.sample(worker_id))
+            report = sampler.sample(worker_id)
+            reported_at = boot_seconds()
+            response = post_report(config, report)
             interval = heartbeat_interval(response)
+            if not reported and config.start_id is not None:
+                # The launcher accepts a new image when this names its start.
+                write_marker(config.wh_dir / REPORTED_MARKER, config.start_id + "\n")
+            reported = True
             if response.get("stop_requested") is True:
                 log.info("orchestrator requested stop")
-                config.stop_marker.write_text(f"{time.time()}\n")
+                write_marker(config.stop_marker, f"{time.time()}\n")
                 return 0
+            request_update(config, response.get("update"), reported_at)
         except urllib.error.HTTPError as error:
             body = error.read().decode(errors="replace")[:500]
             log.warning("registration rejected: %s %s", error.code, body)
@@ -723,6 +975,9 @@ def run(config: Config, stop: threading.Event) -> int:
 
 
 def main() -> int:
+    if sys.argv[1:] == ["--activity"]:
+        print(describe_work(current_work()))
+        return 0
     logging.basicConfig(level=logging.INFO, format="[wh-worker-daemon] %(asctime)s %(levelname)s %(message)s")
     try:
         config = Config.from_env(dict(os.environ))

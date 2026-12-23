@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
-import { SlurmClient, type SlurmApi } from "../../src/slurm/client.ts";
+import { packagedRuntimeAssets, SlurmClient, type SlurmApi } from "../../src/slurm/client.ts";
 import { hashLeaseToken } from "../../src/slurm/lease.ts";
 import type { SlurmTransport } from "../../src/slurm/ssh.ts";
 import type { LeaseCreate, LeaseObservation, LeaseState } from "../../src/types.ts";
@@ -201,6 +201,14 @@ test("polling reports forward-only observations and stops at a terminal state", 
   expect(patches.map((patch) => [patch.state, patch.observed_at])).toEqual([["submitted", 1000], ["pending", 1001], ["starting", 1002], ["ended", 1004]]);
   expect(patches[1]).toEqual({ state: "pending", scheduler_job_id: "4242", reason: "Resources", observed_at: 1001 });
   expect(await client.journals().active()).toEqual([]);
+});
+
+test("the packaged launcher files are the ones in worker/", async () => {
+  // If this fails: `bun run scripts/package-runtime-assets.ts` in client/.
+  const source = (path: string) => readFile(new URL(`../../../worker/${path}`, import.meta.url), "utf8");
+  const packaged = await packagedRuntimeAssets();
+  expect(packaged["start-wh.sh"] === (await source("start-wh.sh"))).toBe(true);
+  expect(packaged["wh-allocation.sh"] === (await source("slurm/wh-allocation.sh"))).toBe(true);
 });
 
 test("journals are namespaced by orchestrator URL", async () => {
