@@ -22,6 +22,7 @@ worker/image/build-sif.sh --push   # docker build + apptainer build + apptainer 
 | --- | --- |
 | `orchestrator/Dockerfile`, `orchestrator/entrypoint.sh`, `orchestrator/healthcheck.sh` | orchestrator image: `wh-server`, tailscaled, web UI, worker/runner assets |
 | `compose.yml` | service `wh-orch` |
+| `update.sh` | update and rollback of the production orchestrator (see Operations) |
 | `env.example` | template for `wh.env` |
 | `headscale/policy.base.hujson` | base Headscale policy |
 | `proxy/swag-wh.subdomain.conf` | SWAG sites for `worker-harness.d0me.xyz` (control origin) and `*.t.worker-harness.d0me.xyz` (tunnel origins) |
@@ -308,30 +309,68 @@ worker installer. The token is single use and valid for one hour.
 
 - Upgrade: `docker compose -f deploy/compose.yml pull && docker compose -f deploy/compose.yml up -d`
   (or `git pull` and `up -d --build` when building locally).
-- Production (worker-harness.d0me.xyz) does not use the in-repo layout above. The operator
-  compose file is `/docker/worker-harness-mu/compose.yml`, and that directory is not a git
-  repository. Its `wh-orch` service builds from `./worker-harness-forreal`, a git checkout of
-  origin, with `deploy/orchestrator/Dockerfile`. To deploy commit `<sha>`:
-
-  ```bash
-  cd /docker/worker-harness-mu/worker-harness-forreal
-  git status --short                        # stop if tracked files are modified
-  PREV=$(git rev-parse HEAD)                # rollback target
-  git fetch origin && git merge-base --is-ancestor HEAD <sha>
-  git -c advice.detachedHead=false checkout --detach <sha>
-  cd .. && docker compose build wh-orch     # old container keeps serving
-  docker compose up -d --no-build wh-orch   # seconds of downtime
-  docker compose logs --since 2m wh-orch | grep "Tailnet ready"
-  ```
-
-  Before deploying, check that the live schema (`pragma user_version` of
-  `/var/lib/wh/wh.sqlite` in `wh-orch`) is not newer than the highest migration in `<sha>`.
-  Rollback: `git checkout --detach "$PREV"` in the checkout, then repeat the build and `up`.
-  Running jobs survive the restart: runners are detached on the workers, a worker counts as
-  offline only after 120 s without a heartbeat, and its jobs keep their state and GPUs until
-  it returns.
+- Production (worker-harness.d0me.xyz) does not use the in-repo layout above, see
+  "Production updates".
 - Backup: volumes `worker-harness_wh-data` (SQLite) and
   `worker-harness_tailscale-state` (node identity).
 - Lost Tailnet identity: create a new orchestrator pre-auth key (step 2),
   write it to `deploy/secrets/ts_authkey`, and restart. The entrypoint uses it
   once the backend reports `NeedsLogin`.
+
+### Production updates
+
+The operator compose file is `/docker/worker-harness-mu/compose.yml`. That directory is not
+a git repository. Its `wh-orch` service builds from `./worker-harness-forreal`, a git
+checkout of origin, with `deploy/orchestrator/Dockerfile`. `deploy/update.sh` deploys a
+pushed commit (another directory can be given with `--project DIR`):
+
+```bash
+cd /docker/worker-harness-mu/worker-harness-forreal
+git fetch origin && git show <commit>:deploy/update.sh | bash -s -- <commit>
+```
+
+This runs the script of the new commit, so it also works when the deployed version has none.
+
+1. It refuses, without changing anything, if tracked files are modified, the commit is
+   unknown or not a descendant of the deployed one, disk space is low, another update
+   runs, or an earlier one did not finish.
+2. It builds the image while the old version keeps serving.
+3. It stops `wh-orch`, saves the database, and starts the new version.
+4. It waits up to 180 s until the container runs without restarts, has logged
+   `Tailnet ready`, and passes `wh-healthcheck ready` (`WH_UPDATE_HEALTH_TIMEOUT` changes
+   the limit).
+5. If a step fails or is interrupted, it restores the old commit, image and database and
+   starts the old version. Data written by the failed version is lost.
+
+Exit code 0 means done, 1 means that the old version still runs or runs again, and 2 means
+that `wh-orch` needs attention. The message names the log and the backup.
+
+To go back to the version before the last update:
+
+```bash
+deploy/update.sh --rollback         # shows what would be lost
+deploy/update.sh --rollback --yes
+```
+
+An old server cannot use a newer database, so this also restores the backup taken at that
+update. Everything written since then is lost. The current database is saved first. Only one
+step back is possible. If that commit does not contain `deploy/update.sh`, the script is gone
+from the checkout afterwards; `git show` still works.
+
+Backups (`wh-<time>-<commit>.sqlite`) and logs are in
+`/docker/worker-harness-mu/update-backups`. They are never overwritten or deleted
+automatically, and contain all data of the server, so keep them private.
+
+Running jobs survive the restart: runners are detached on the workers, a worker counts as
+offline only after 120 s without a heartbeat, and its jobs keep their state and GPUs until
+it returns.
+
+### Worker updates
+
+Workers are updated by an admin from the web UI. An update waits until no job and no SSH
+session runs on the worker, unless it is forced. Workers installed before this feature need
+one manual update first. Run it on the worker host as the user that owns the worker:
+
+```bash
+curl -fsSL https://<host>/worker-update.sh | bash
+```
