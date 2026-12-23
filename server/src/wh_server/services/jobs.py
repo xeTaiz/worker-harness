@@ -2,8 +2,9 @@
 
 Authority is server-derived: the owner is always the principal, visibility
 comes from worker group membership, and only owners mutate their jobs
-(admins read everything). ``gpu_count == 0`` launches at once; GPU jobs join
-the tail of the worker FIFO and start through ``dispatch``.
+(admins read everything). ``gpu_count == 0`` launches at once; GPU jobs, and
+every job while an image update of the worker is pending, join the tail of the
+worker FIFO and start through ``dispatch``.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from ..errors import ApiError, not_found
 from ..repos import groups as groups_repo
 from ..repos import jobs as jobs_repo
 from ..repos import queue as queue_repo
+from ..repos import worker_updates as updates_repo
 from ..repos import workers as workers_repo
 from . import dispatch, runner_staging
 from . import workers as workers_service
@@ -81,6 +83,7 @@ def job_view(row: Row) -> dict[str, Any]:
         "failure_reason": row.get("failure_reason"),
         "lease_id": row["lease_id"],
         "worker_offline_since": row["worker_last_heartbeat"] if offline else None,
+        "worker_update": row["worker_update"] if row["state"] == "queued" else None,
     }
 
 async def _view(conn: Conn, job_id: str) -> dict[str, Any]:
@@ -141,10 +144,6 @@ async def submit_job(deps: Deps, principal: Principal, req: JobCreate) -> tuple[
             )
     record = workers_service.record_of(worker_row)
     pool_paused = is_pool and bool(worker_row["environment"].get("pool_host", {}).get("owner_active"))
-    if req.gpu_count == 0 and not is_pool and (record is None or worker_row["status"] == "offline"):
-        raise ApiError(409, "WORKER_UNAVAILABLE", "CPU jobs start immediately; the worker is offline")
-    if req.gpu_count == 0 and is_pool and not pool_paused and (record is None or worker_row["status"] == "offline"):
-        raise ApiError(409, "WORKER_UNAVAILABLE", "CPU jobs start immediately; the worker is offline")
     job_id = str(uuid.uuid4())
     now = deps.clock()
     fields: dict[str, Any] = {
@@ -167,15 +166,20 @@ async def submit_job(deps: Deps, principal: Principal, req: JobCreate) -> tuple[
         "recipient": req.recipient,
         "created_at": now,
     }
-    queue_job = req.gpu_count > 0 or pool_paused
     try:
         async with deps.db.transaction() as tx:
-            if not queue_job:
-                fields["state"] = "starting"
-            else:
+            # Decided in the transaction that inserts the job: an update is either requested first
+            # and holds the job, or finds it ``starting`` and waits for it.
+            held = await updates_repo.hold_state(tx, worker_row["id"]) is not None
+            queue_job = req.gpu_count > 0 or pool_paused or held
+            if queue_job:
                 fields["state"] = "queued"
                 fields["queue_position"] = await jobs_repo.queue_tail_position(tx, worker_row["id"]) + 1
                 await queue_repo.bump_revision(tx, worker_row["id"])
+            elif record is None or worker_row["status"] == "offline":
+                raise ApiError(409, "WORKER_UNAVAILABLE", "CPU jobs start immediately; the worker is offline")
+            else:
+                fields.update(state="starting", launch_error=dispatch.NOT_LAUNCHED)
             await jobs_repo.insert_job(tx, fields)
     except IntegrityError:
         replay = await _replay(deps.db, principal, req)
@@ -183,16 +187,14 @@ async def submit_job(deps: Deps, principal: Principal, req: JobCreate) -> tuple[
             return replay, False
         raise
     if not queue_job:
-        assert record is not None
-        row = await jobs_repo.get_job(deps.db, job_id)
-        assert row is not None
-        await dispatch.launch(deps, record, row)
+        dispatch.start_launches(deps, worker_row["id"], [job_id])
     else:
-        if worker_row["kind"] == "personal" and req.gpu_count > 0:
+        if worker_row["kind"] == "personal" and req.gpu_count > 0 and not held:
             from . import reconcile
             queued = await jobs_repo.list_worker_jobs(deps.db, worker_row["id"], ("queued",))
             await reconcile.preempt_for_personal_worker(deps, worker_row, queued, wait=False)
         await dispatch.dispatch_worker(deps, worker_row["id"])
+    await dispatch.wait_for_launch(deps, job_id)
     return await _view(deps.db, job_id), True
 
 
@@ -236,20 +238,19 @@ async def on_worker_online(deps: Deps, worker_id: str) -> None:
     if record is None or worker_row is None or worker_row["status"] == "offline":
         return
     waiting = await jobs_repo.list_worker_jobs(deps.db, worker_id, ("waiting_for_worker",))
-    to_launch: list[Row] = []
+    to_launch: list[str] = []
     for job in waiting:
         async with deps.db.transaction() as tx:
             if job["gpu_count"] == 0:
                 if await jobs_repo.transition(tx, job["id"], from_states=("waiting_for_worker",),
-                                              fields={"state": "starting"}):
-                    to_launch.append({**job, "state": "starting"})
+                                              fields={"state": "starting", "launch_error": dispatch.NOT_LAUNCHED}):
+                    to_launch.append(job["id"])
             else:
                 position = await jobs_repo.queue_tail_position(tx, worker_id) + 1
                 if await jobs_repo.transition(tx, job["id"], from_states=("waiting_for_worker",),
                                               fields={"state": "queued", "queue_position": position}):
                     await queue_repo.bump_revision(tx, worker_id)
-    for job in to_launch:
-        await dispatch.launch(deps, record, job)
+    dispatch.start_launches(deps, worker_id, to_launch)
     await dispatch.dispatch_worker(deps, worker_id)
 
 async def stop_jobs_on_worker(deps: Deps, worker_id: str, reason: str) -> None:

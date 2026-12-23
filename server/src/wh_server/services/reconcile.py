@@ -1,9 +1,10 @@
 """Reconciliation pass: runner probes, ended allocations, GPU idle handoff, queue dispatch.
 
 * Active jobs (``starting``/``running``/``stopping``) on reachable workers are
-  probed by job id; only a runner ``result.json`` with ``descendants_exited``
-  finishes a job (``finished``/``failed`` by exit code, ``stopped`` with a stop
-  reason). Probe ``lost`` (process gone, no result) and ``launch_failed`` fail it; an
+  probed by job id, or launched when they provably are not yet (``launch_error``);
+  only a runner ``result.json`` with ``descendants_exited`` finishes a job
+  (``finished``/``failed`` by exit code, ``stopped`` with a stop reason). Probe
+  ``lost`` (process gone, no result) and ``launch_failed`` fail it; an
   ``absent`` job directory of a ``starting`` job is (re)launched (the runner's
   exclusive ``launch.json`` makes that idempotent). A failed probe or a
   ``starting`` reply changes nothing: an ambiguous launch keeps its GPU claim.
@@ -14,6 +15,10 @@
   utilization is idle; idle for ``GPU_IDLE_SECONDS`` while a GPU job is queued
   on the same worker, it is stopped with reason ``gpu_idle_timeout``.
 * Workers with queued or waiting jobs are dispatched (covers missed triggers).
+* While an image update holds a worker's queue, that queue ends no other job: the
+  queued jobs could not use the GPUs that would be freed.
+* A worker whose SSH hangs delays only itself: workers are reconciled concurrently,
+  launches run in the background, and the next pass does not wait for the last one.
 """
 
 from __future__ import annotations
@@ -26,6 +31,7 @@ from ..deps import Deps
 from ..repos import jobs as jobs_repo
 from ..repos import leases as leases_repo
 from ..repos import queue as queue_repo
+from ..repos import worker_updates as updates_repo
 from ..repos import workers as workers_repo
 from . import dispatch, gpu_eligibility, runner_staging
 from . import jobs as jobs_service
@@ -39,6 +45,12 @@ GPU_IDLE_REASON = "gpu_idle_timeout"
 PROBE_TIMEOUT = 30.0
 
 async def probe_job(deps: Deps, job: Row) -> None:
+    if job["launch_error"] is not None:
+        if job["state"] == "stopping":
+            await dispatch.end_unlaunched(deps, job)
+        else:
+            dispatch.start_launches(deps, job["worker_id"], [job["id"]])
+        return
     worker = await workers_service.get_worker_record(deps.db, job["worker_id"])
     if worker is None or dispatch.is_launching(deps, job["id"]):
         return
@@ -67,10 +79,13 @@ async def probe_job(deps: Deps, job: Row) -> None:
         await dispatch.fail_job(deps, job, "runner supervisor is gone without a result")
     elif state == "launch_failed":
         launch_error = reply.view.get("launch_error") or {}
-        await dispatch.fail_launch(deps, job, str(launch_error.get("error") or "launch failed"))
+        await dispatch.fail_job(deps, job, str(launch_error.get("error") or "launch failed"))
     elif state == "absent":
         if job["state"] == "starting":
-            await dispatch.launch(deps, worker, job)  # claimed but never launched (e.g. server restart)
+            # Records that a launch command was sent once, before ``launch_error`` is set again.
+            await jobs_repo.update_job(deps.db, job["id"], {"last_probe_at": deps.clock()})
+            await dispatch.launch_attempt_failed(deps, job, "the launch command did not reach the worker")
+            dispatch.start_launches(deps, job["worker_id"], [job["id"]])
         else:
             await dispatch.fail_job(deps, job, "job directory is missing")
 
@@ -262,7 +277,8 @@ async def reconcile_worker(deps: Deps, worker: Row) -> None:
     for job in active:
         await probe_job(deps, job)
     active = await jobs_repo.list_worker_jobs(deps.db, worker["id"], jobs_repo.ACTIVE_STATES)
-    queued = await jobs_repo.list_worker_jobs(deps.db, worker["id"], ("queued",))
+    held = await updates_repo.hold_state(deps.db, worker["id"]) is not None
+    queued = [] if held else await jobs_repo.list_worker_jobs(deps.db, worker["id"], ("queued",))
     if worker["kind"] == "personal":
         await preempt_for_personal_worker(deps, worker, queued, wait=False)
     elif worker["kind"] == "pool":
@@ -281,21 +297,39 @@ async def reconcile_worker(deps: Deps, worker: Row) -> None:
         await dispatch.dispatch_worker(deps, worker["id"])
 
 
-async def reconcile_once(deps: Deps) -> None:
-    """One full pass over every worker with unfinished jobs; one worker's failure never stops the rest."""
-    worker_ids = {job["worker_id"] for job in await jobs_repo.list_jobs_in_states(deps.db, jobs_repo.ACTIVE_STATES)}
+async def reconcile_once(deps: Deps, busy: set[str] | None = None) -> None:
+    """One pass over every worker with unfinished jobs, all concurrently; one worker's failure never
+    stops the rest. ``busy``, shared by overlapping passes, has the workers that an earlier pass
+    still reconciles; this one leaves them out."""
+    busy = set() if busy is None else busy
+    active = await jobs_repo.list_jobs_in_states(deps.db, jobs_repo.ACTIVE_STATES)
+    # Attempts fail while the worker is offline or restarts for an update; that says nothing about the job.
+    dispatch.keep_launch_attempts(deps, {
+        job["id"] for job in active
+        if job["state"] == "starting" and job["worker_status"] != "offline" and job["worker_update"] != "installing"
+    })
+    worker_ids = {job["worker_id"] for job in active if job["worker_id"]}
     worker_ids |= set(await jobs_repo.workers_with_queued_jobs(deps.db))
-    for worker_id in sorted(worker_id for worker_id in worker_ids if worker_id):
-        worker = await workers_repo.get_worker(deps.db, worker_id)
-        if worker is None:
-            continue
+    worker_ids -= busy
+    busy |= worker_ids
+
+    async def reconcile(worker_id: str) -> None:
         try:
-            await reconcile_worker(deps, worker)
+            worker = await workers_repo.get_worker(deps.db, worker_id)
+            if worker is not None:
+                await reconcile_worker(deps, worker)
         except Exception:
             log.exception("reconciling worker %s failed", worker_id)
+        finally:
+            busy.discard(worker_id)
+
+    await asyncio.gather(*(reconcile(worker_id) for worker_id in worker_ids))
     await queue_repo.delete_expired_previews(deps.db, now=deps.clock())
 
 async def loop(deps: Deps) -> None:
-    while True:
-        await reconcile_once(deps)
-        await asyncio.sleep(PASS_INTERVAL_SECONDS)
+    """Start a pass every interval without waiting for the previous one, which a hanging worker may hold."""
+    busy: set[str] = set()
+    async with asyncio.TaskGroup() as passes:
+        while True:
+            passes.create_task(reconcile_once(deps, busy))
+            await asyncio.sleep(PASS_INTERVAL_SECONDS)

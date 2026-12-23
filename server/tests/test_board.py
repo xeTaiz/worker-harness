@@ -51,6 +51,21 @@ def test_fifo_head_of_line_blocking() -> None:
     assert (p["c"].start, p["c"].gpu_indices) == (NOW + 400, (1,))
     assert not any(p[j].start_assumed or p[j].end_assumed for j in "abc")
 
+def test_cpu_jobs_wait_for_no_gpu_job() -> None:
+    running = [RunningClaim("r", (0, 1), NOW, 300)]
+    p = project(NOW, TWO, running, [PendingRequest("a", 1, 100), PendingRequest("cpu", 0, 50), PendingRequest("b", 1, 10)])
+    assert (p["cpu"].start, p["cpu"].end, p["cpu"].start_assumed) == (NOW, NOW + 50, False)
+    assert p["b"].start == NOW + 300
+    never_fits = project(NOW, TWO, [], [PendingRequest("big", 3, 10), PendingRequest("cpu", 0, 50)])
+    assert never_fits["big"].blocked and not never_fits["cpu"].blocked
+
+def test_nothing_starts_before_a_pending_update() -> None:
+    held = Resources(True, (0, 1), held=True)
+    running = [RunningClaim("gpu", (0,), NOW, 300), RunningClaim("cpu", (), NOW, 500)]
+    p = project(NOW, held, running, [PendingRequest("a", 1, 100), PendingRequest("c", 0, 50)])
+    assert [(p[j].start, p[j].start_assumed, p[j].end_assumed) for j in "ac"] == [(NOW + 500, True, True)] * 2
+    assert project(NOW, held, [], [PendingRequest("a", 1, 100)])["a"].start == NOW
+
 def test_multi_gpu_job_spans_its_gpus() -> None:
     four = Resources(True, (0, 1, 2, 3))
     running = [RunningClaim("r", (0, 2), NOW, 100)]

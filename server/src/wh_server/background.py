@@ -17,6 +17,7 @@ from .services.leases import lease_expiry_loop
 from .services.workers import offline_sweep_loop
 from .services.reconcile import loop as reconcile_loop
 from .services.ssh_access import loop as ssh_listener_loop
+from .services.worker_updates import loop as worker_update_loop
 
 Loop = Callable[[Deps], Awaitable[None]]
 
@@ -25,6 +26,7 @@ BACKGROUND_LOOPS: tuple[tuple[str, Loop], ...] = (
     ("worker_offline_sweep", offline_sweep_loop),
     ("job_reconcile", reconcile_loop),
     ("ssh_listener_sweep", ssh_listener_loop),
+    ("worker_update_sweep", worker_update_loop),
 )
 
 log = logging.getLogger(__name__)

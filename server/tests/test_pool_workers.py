@@ -11,7 +11,7 @@ import aiosqlite
 import httpx
 import pytest
 
-from conftest import Identities, bearer
+from conftest import Identities, bearer, launched
 from wh_server.database import Database
 from wh_server.migrations import LATEST_VERSION, STEPS, apply_migrations
 from wh_server.ports import TailnetIdentity
@@ -449,6 +449,7 @@ async def test_pool_does_not_retake_gpu_vacated_for_owner_and_watcher_owner_acti
         "result": {"exit_code": 0, "signal": None, "finished_at": deps.clock(), "boot_id": "b", "descendants_exited": True, "stop_reason": None, "oom": False},
     })
     await dispatch.dispatch_worker(deps, pool_id)
+    await launched(deps)
     j2_running = (await control.get(f"/api/v1/jobs/{j2['id']}", headers=bearer(bob_tok))).json()
     assert j2_running["state"] == "running"
 

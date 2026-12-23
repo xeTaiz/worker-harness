@@ -155,6 +155,12 @@ export function workerLanes(worker, origin, days) {
   return { lanes, unplaced };
 }
 
+/** Heading of the jobs without a place on the timeline. */
+export function unplacedLabel(worker) {
+  if (worker.status === "offline") return "Queued while offline:";
+  return worker.worker_update ? "Waiting for the worker update:" : "Waiting for enough GPUs:";
+}
+
 /** Clock ticks every 3 h (local time) within one day row starting at `origin`. */
 export function timeTicks(origin) {
   const ticks = [];

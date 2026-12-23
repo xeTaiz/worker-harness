@@ -5,12 +5,12 @@ import { ApiError } from "./api.js";
 import {
   blockLabel, DAY, dayCount, dayLabel, dropPosition, FILTER_KEY, filterWorkers, formatClock, gpuTypes, isActiveJob,
   isAssumed, isDraggable, jobAriaLabel, jobDetails, labelMode, laneDays, laneNewJob, nominalGb, parseFilter,
-  previewImpacts, queueSummary, stepPosition, timeTicks, toggleValue, trimGpuName, userHue, VRAM_CLASSES,
+  previewImpacts, queueSummary, stepPosition, timeTicks, toggleValue, trimGpuName, unplacedLabel, userHue, VRAM_CLASSES,
   waitChip, workerLanes,
 } from "./board.js";
 import { badge, h, muted, section, showError, showNotice, table } from "./dom.js";
 import { formatDuration } from "./format.js";
-import { kindBadge, statusTone } from "./models.js";
+import { kindBadge, statusTone, updateHoldText } from "./models.js";
 
 const REFRESH_MS = 10_000;
 const VRAM_LABELS = { "<24": "< 24 GB", ">=24": "≥ 24 GB", ">=48": "≥ 48 GB", ">=80": "≥ 80 GB" };
@@ -258,6 +258,7 @@ export function mountBoard({ api, view, isCurrent, session }) {
     const kind = kindBadge(worker.kind);
     const head = h("header", { class: "worker-head" },
       h("h3", { text: worker.name }), badge(kind.label, kind.tone), badge(worker.status, statusTone(worker.status)),
+      worker.worker_update ? badge(updateHoldText(worker.worker_update), "warn") : null,
       h("span", { class: "muted", text: worker.group?.name ?? "" }));
     const rows = [];
     for (const lane of lanes) {
@@ -275,7 +276,7 @@ export function mountBoard({ api, view, isCurrent, session }) {
           dayTrack(worker, lane, day, shown.at(-1)))))));
     }
     const waiting = unplaced.length ? h("div", { class: "unplaced" },
-      h("span", { class: "muted small", text: worker.status === "offline" ? "Queued while offline:" : "Waiting for enough GPUs:" }),
+      h("span", { class: "muted small", text: unplacedLabel(worker) }),
       unplaced.map((job) => jobBlock(worker, job, null))) : null;
     return h("article", { class: "worker", "data-worker": worker.id }, head, waiting, rows);
   }

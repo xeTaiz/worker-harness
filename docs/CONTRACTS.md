@@ -42,7 +42,7 @@ registration `WH_REGISTRATION_PORT` (default 12888). The control app also serves
 
 Images: `xetaiz/wh-orch:forreal` (orchestrator, OCI) and the worker SIF built from `worker/image/Singularity.def`, pushed as `oras://docker.io/xetaiz/wh-worker:forreal-sif` (`WH_WORKER_IMAGE`). `xetaiz/wh-worker:forreal` (OCI) is the build base only.
 Public URL of the first deployment: `https://worker-harness.d0me.xyz`. Headscale:
-`https://wh-hs.d0me.xyz`, MagicDNS base `wh.d0me.xyz`. `GET /api/v1/health` and `GET /api/v1/derpmap.json` are public.
+`https://wh-hs.d0me.xyz`, MagicDNS base `wh.d0me.xyz`. `GET /api/v1/health`, `GET /api/v1/derpmap.json` and `GET /worker-update.sh` are public.
 
 CLI: `wh-server serve`, `wh-server bootstrap-admin --username NAME` (prompts the
 password twice, no echo; creates the admin, the `shared` group and the admin's
@@ -155,13 +155,17 @@ and `{{TOKEN}}` replaced; it is described in §10.
 | GET `/workers/{id}` | user | → `WorkerView` |
 | PATCH `/workers/{id}/pool` | owner/admin | `{enabled: bool}` → `WorkerView` (pool workers only; `false` drains active and queued jobs with 60 s grace) |
 | POST `/workers/{id}/ssh` | visible worker | `{client_key: "nodekey:<64 lowercase hex>"}` → `{address, derpmap_url}`; starts or reuses the caller's tailcat listener for this key |
+| POST `/workers/{id}/update` | `require_admin_web` | `{force: bool = false}` (body optional) → `WorkerView`; requests an image update, see **Updates** below |
+| DELETE `/workers/{id}/update` | `require_admin_web` | → `WorkerView`; cancels a waiting update |
+| POST `/workers/update` | `require_admin_web` | → `{requested: [{worker_id, name}], unsupported: [{worker_id, name}], command}`; requests an update of every persistent worker that supports it. `requested` includes workers with an earlier pending update, which stays as it is |
+| GET `/worker-update.sh` (no `/api/v1`) | public | → `text/x-shellscript`, the static `WH_ASSETS_DIR/worker/install/worker-update.sh` for the first update of a worker (§9) |
 | GET `/derpmap.json` | public | → Tailscale DERP map with one region (ID 900, code `wh`) from `WH_DERP_*`; 404 when `WH_DERP_HOST` is unset |
 | GET `/storages` | user | → `[StorageView]` of the user's groups |
 | POST `/workers/personal/install-tokens` | user | `{kind: "persistent"|"ephemeral", ttl_seconds?, lease?: LeaseSpec, pool?: bool = true}` → `InstallTokenView` (personal group of caller) |
 | GET `/install/{token}` | public | → `text/x-shellscript` installer (does not consume); also at `/api/v1/install/{token}` |
 | POST `/api/v1/install/{token}/redeem` | public, single use | `{hostname, machine_id_hash}` → `InstallBundle` |
 
-`WorkerView {id, name, hostname, kind: "personal"|"shared"|"ephemeral"|"pool", group: {id,name,kind}, status: "online"|"offline"|"degraded", health_reasons: [str], machine_id_hash: str|null, gpus: [Gpu], cpu: {cores, load1, used_percent}|null, ram: {total_gb, used_gb}|null, storages: [{storage_id, name, path, write_verified_at, path_ok: bool, path_error: str|null}], missing_storages: [StorageView], lease: LeaseView|null, local_volumes: [{name, path, total_gb, free_gb}]|null, cache_path: str|null, home_mounts: [str]|null, overlay: {kind: "dir"|"image"|"tmpfs"|"none", size_mb: int|null, free_mb: int|null}|null, pool_enabled: bool|null, owner_active: bool|null, owner_active_reason: str|null, memory_limit_mb: int|null, last_heartbeat: float|null}`.
+`WorkerView {id, name, hostname, kind: "personal"|"shared"|"ephemeral"|"pool", group: {id,name,kind}, status: "online"|"offline"|"degraded", health_reasons: [str], machine_id_hash: str|null, gpus: [Gpu], cpu: {cores, load1, used_percent}|null, ram: {total_gb, used_gb}|null, storages: [{storage_id, name, path, write_verified_at, path_ok: bool, path_error: str|null}], missing_storages: [StorageView], lease: LeaseView|null, local_volumes: [{name, path, total_gb, free_gb}]|null, cache_path: str|null, home_mounts: [str]|null, overlay: {kind: "dir"|"image"|"tmpfs"|"none", size_mb: int|null, free_mb: int|null}|null, pool_enabled: bool|null, owner_active: bool|null, owner_active_reason: str|null, memory_limit_mb: int|null, image_revision: str|null, update_supported: bool, activity: {jobs: int, sessions: int|null}, update: WorkerUpdate|null, last_heartbeat: float|null}`.
 `path_ok` = the reported path equals the storage's `container_path`; otherwise `path_error = "storage <name> at <path>, expected /data/<name>"`. A storage required by the worker's group at a wrong path makes the worker `degraded` with that string as health reason; an optional storage at a wrong path is storage-scoped only (entry `path_ok: false`, worker status unaffected). Either way the storage counts as observed (not in `missing_storages`).
 `Gpu {index, uuid, name, memory_total_mb, memory_used_mb, utilization_percent, busy, allocated_job_id, usable}`. Telemetry fields may be null (no heartbeat yet, or activity unknown). `usable` is the single server-side eligibility predicate (known idle activity and not claimed by the harness); dispatch, forecasts and every client display use it, and null `busy` never means free.
 `name` is a display name; `hostname` is a DNS-safe label generated by the server (`wh-<kind>-<first 8 hex of worker id>`), used as Tailnet hostname and instance name.
@@ -173,6 +177,42 @@ and `{{TOKEN}}` replaced; it is described in §10.
 `login_server` = `WH_HEADSCALE_URL`. `orchestrator_registration_url` is a base URL (`http://<orch tailnet addr>:12888`); the daemon POSTs `<base>/register`.
 `tags` (InstallBundle, LeaseGrant) is informational: the Tailnet tag is bound to the pre-auth key (Headscale >= 0.28 assigns a tagged key's tags at registration and rejects `--advertise-tags` on pre-auth-key logins), so no worker-side config (`worker.json`, lease settings) carries tags.
 Ephemeral registration without a valid lease token: 401 `LEASE_TOKEN_REQUIRED` / `INVALID_LEASE_TOKEN`. A known `worker_id` returning with a different kind, group or owner: 409 `IDENTITY_CONFLICT`.
+
+**Updates.** A restart ends every job and session in the worker's container, so an update waits
+until nothing runs there, unless an administrator forces it.
+`WorkerUpdate {id, state: "waiting"|"installing"|"succeeded"|"failed", force, message: str|null, waiting_for: {jobs, sessions}|null, requested_by: str|null, requested_at, finished_at: float|null}`
+is the worker's latest update (`null`: none, or cancelled). `activity`, and `waiting_for` while
+`waiting`, count what a restart would end now: `jobs` is the larger of the server's active jobs and
+the reported number, `sessions` is `null` when the worker did not report it. While `waiting`,
+`message` says what the update waits for, otherwise it is the worker's message.
+
+1. `waiting`: from the request on, no queued job of the worker starts. New jobs, CPU jobs included and
+   also while the worker is offline, are `queued`. Running jobs continue. The held queue ends no other
+   job: no preemption of the paired pool worker and no GPU idle handoff.
+2. `installing`: a heartbeat response carried the update (§5). It does so when the server has no
+   active job on the worker and the report shows `activity` 0/0. With `force`, at once. A job that is
+   `starting` but not launched yet then stays so and is launched after the update.
+3. The worker confirms the update with the first `update_result` that has its id. Until then, for
+   5 minutes after the first sending, every such heartbeat carries the same update, and a report
+   with activity means that the worker ignored it: back to `waiting`.
+4. `succeeded` or `failed`: as reported. Also `failed`: when a report more than 6 minutes after the
+   first sending still does not confirm the update, 30 minutes after the first sending when the
+   worker is silent since, and 30 minutes after the confirmation when there is no result. Queued jobs
+   then start. A later `succeeded` or `failed` with the same id is still recorded. A first
+   confirmation after that holds the jobs again, because the restart may still come.
+
+Jobs must not start before a restart that can still come. The launcher gives up 24 minutes after it
+accepted the update (§9), and the last activity check and the stop can add about a minute. The hold
+lasts 30 minutes from the confirmation, which comes after the acceptance. The launcher looks for an
+update every 5 seconds, and the next report confirms it. So a report that does not name the update
+one minute after the last sending means that the launcher did not accept it.
+
+Results with another id are ignored. A cancelled update that the worker reports as `installing` had
+already started, so it counts again. A new request replaces an ended update with a new id. A request
+for a waiting update keeps its id and can only add `force`.
+Errors: 409 `UPDATE_NOT_SUPPORTED` (the last report had no `update_supported: true`: the message has
+the command for the first update; ephemeral workers are never updated), 409 `UPDATE_IN_PROGRESS`
+(request or cancel while `installing`), 404 `NOT_FOUND` (cancel without a pending update).
 
 **SSH access.** The orchestrator only authorizes: SSH data goes from the client's
 tailcat to the listener on the worker, directly or through the DERP relay. There is
@@ -197,7 +237,7 @@ when the worker image has no listener helper, because the worker then restarted.
 
 | Method path | Auth | Body → Response |
 | --- | --- | --- |
-| POST `/jobs` | user | `JobCreate` → 201 `JobView` (replay → 200 same job) |
+| POST `/jobs` | user | `JobCreate` → 201 `JobView` (replay → 200 same job); waits up to 20 s for the launch, then returns the job as `starting` while the launch goes on |
 | GET `/jobs` | user | `?worker_id&state&limit` → own `[JobView]` (admins: `?all=true`) |
 | GET `/jobs/{id}` | owner/admin | → `JobView` |
 | PATCH `/jobs/{id}` | owner | `{name?, expected_seconds?, priority?}` (queued only) → `JobView` |
@@ -213,14 +253,15 @@ when the worker image has no listener helper, because the worker then restarted.
 
 `JobCreate {worker_id, name, command, gpu_count=0, cwd?, expected_seconds?, priority="normal" (low|normal|high), storages?: [str], submission_key?, recipient?}`.
 Pool workers require `pool_enabled` (else 409 `POOL_DISABLED`) and non-empty `storages` all observed on the worker (else 422 `MISSING_STORAGE`); non-pool workers reject non-empty `storages` with 422 `STORAGES_POOL_ONLY`. Every job on a pool worker gets `preemptible: true`, `WH_PREEMPTIBLE=1`, and `WH_PREEMPT_GRACE=60`. Preemption stops pool jobs with `stop_reason: "preempted"` and 60 s grace (triggered by owner host activity, paired personal GPU job submission, or `pool_enabled: false`). Tunnels and notebooks on pool workers return 409 `POOL_UNSUPPORTED`.
-CPU job on an offline or never-registered worker: 409 `WORKER_UNAVAILABLE`.
-`gpu_count == 0` starts immediately (or queues on a paused pool worker); `> 0` enters the worker FIFO.
-`JobView {id, worker_id, owner: {id, username}, name, command, cwd, gpu_count, gpu_indices, state, queue_position, priority, expected_seconds, submission_key, created_at, started_at, finished_at, exit_code, stop_reason, preemptible, storages, failure_reason, lease_id, worker_offline_since}`.
+CPU job on an offline or never-registered worker: 409 `WORKER_UNAVAILABLE`, unless an image update is pending.
+`gpu_count == 0` starts immediately; `> 0` enters the worker FIFO. CPU jobs are `queued` only on a paused pool worker or while an image update is pending (§4.3), and afterwards start without waiting for queued GPU jobs.
+`JobView {id, worker_id, owner: {id, username}, name, command, cwd, gpu_count, gpu_indices, state, queue_position, priority, expected_seconds, submission_key, created_at, started_at, finished_at, exit_code, stop_reason, preemptible, storages, failure_reason, lease_id, worker_offline_since, worker_update}`.
+`worker_update` is `"waiting"` or `"installing"` while the job is `queued` and a pending image update of its worker keeps it from starting (§4.3), else null. `QueueBoard` and the workers of `JobBoard` have the same field for the whole queue.
 States: `queued`, `starting`, `running`, `stopping`, `finished`, `failed`, `stopped`, `waiting_for_worker` (lease initial job only).
-Jobs on an offline worker keep their state and GPUs and are probed again when it returns; `worker_offline_since` is the worker's last heartbeat while the job is active and the worker is offline, else null. When the worker's lease has ended, its active jobs end. A job that ends without a result (process gone, job directory missing, allocation ended) is `failed`, or `stopped` when a stop was requested, with a `failure_reason`; jobs are never restarted automatically.
+Jobs on an offline worker keep their state and GPUs and are probed again when it returns; `worker_offline_since` is the worker's last heartbeat while the job is active and the worker is offline, else null. When the worker's lease has ended, its active jobs end. A job that ends without a result (process gone, job directory missing, allocation ended) is `failed`, or `stopped` when a stop was requested, with a `failure_reason`; jobs are never restarted automatically. A job that provably was not launched, because the connection to the worker failed before the launch command, stays `starting` with its GPUs and is launched again. While its worker is offline, the paired worker (personal or pool worker of the same machine) can take these GPUs. The job then goes from `starting` back to `queued`, to the front of the queue and without GPUs or an event, and waits for them. This is the only way back to `queued`. It is `failed` with a `failure_reason` when the worker itself cannot write the job's files, or when launching failed for 10 minutes while the worker was online. A stop ends such a job as `stopped` at the latest with the next reconcile pass, and at once when the worker is offline and no launch command was ever sent.
 `{id}` in the `/jobs/{id}` paths may be a prefix of 8-35 characters that is unique among the caller's jobs (admins: all jobs). Several matches: 409 `AMBIGUOUS_JOB_ID`.
 Logs: `next_offset` (raw bytes) is the `after` of the next read. `tail` reads at most the last 1 MiB, `truncated` = earlier output exists; the unterminated last line of an unfinished job is included, and `next_offset` is its start. `after` returns the complete lines of one 64 KiB chunk, `truncated` = the chunk was full, read again; a full chunk without a newline counts as one line, and an unterminated last line is returned only when the job is terminal. Of a line redrawn with carriage returns, logs and stream return the last non-empty segment.
-`QueueBoard {worker_id, revision, entries: [{job_id, position, owner: {username}, name, gpu_count, expected_seconds, eta_start, eta_assumed, state, mine}]}` (others' entries: no command; active jobs have `position: null`, `eta_start = started_at`, `eta_assumed: false`; queued `eta_start` is the `JobBoard` projection's `start`, `null` when the worker is offline or the job cannot be projected; `eta_assumed` = the projection's `start_assumed`).
+`QueueBoard {worker_id, revision, worker_update, entries: [{job_id, position, owner: {username}, name, gpu_count, expected_seconds, eta_start, eta_assumed, state, mine}]}` (others' entries: no command; active jobs have `position: null`, `eta_start = started_at`, `eta_assumed: false`; queued `eta_start` is the `JobBoard` projection's `start`, `null` when the worker is offline or the job cannot be projected; `eta_assumed` = the projection's `start_assumed`).
 `QueuePreview {preview_id, worker_id, job_id, from_position, to_position, revision, impacts: [{job_id, owner: {username}, delay_seconds}], expires_at}` (only jobs whose projected start changes; projected with the `JobBoard` rules).
 `JobBoard`, the per-GPU timeline (`GET /board`). Optional auth: anonymous callers see shared workers of
 shared/named groups only, with `can_reorder: false` and `mine: false`; a valid session cookie or API key
@@ -228,7 +269,7 @@ sees every worker visible to the caller (§6, incl. personal/ephemeral; admins a
 `mine` filled. Invalid or expired credentials of any kind are treated as anonymous (never 401 on this route).
 ```
 {generated_at, assumed_seconds: 3600, horizon_seconds: 604800,
- workers: [{id, name, kind, group: {id, name, kind}, status, revision, can_reorder,
+ workers: [{id, name, kind, group: {id, name, kind}, status, worker_update, revision, can_reorder,
   gpus: [{index, uuid, name, memory_total_mb, memory_nominal_gb: int|null,
           vram_class: "<24"|">=24"|">=48"|">=80", usable, external_busy,
           new_job: {tail_start: float|null, head_start: float|null, assumed: bool}}],
@@ -246,8 +287,10 @@ Workers are ordered by group name, worker name; `jobs` lists active GPU jobs (by
 `null` when unknown), and `vram_class` uses its thresholds (unknown counts as `<24`). `external_busy`: a reported GPU neither claimed by a harness job nor
 usable (busy, unknown activity or no UUID).
 Projection (one pure module, shared with QueueBoard ETAs and previews): per-GPU slot simulation of the FIFO
-with head-of-line blocking exactly like dispatch: each queued job starts at the latest of the previous job's
-start and the time its `gpu_count`-th GPU frees, on the lowest-index GPUs free then. Active jobs keep their
+with head-of-line blocking exactly like dispatch: each queued GPU job starts at the latest of the previous one's
+start and the time its `gpu_count`-th GPU frees, on the lowest-index GPUs free then. Queued CPU jobs start at
+`generated_at`. While an image update is pending, no queued job starts before all active jobs ended, and every
+start is `start_assumed`. Active jobs keep their
 `started_at` (else `created_at`) and end at `started_at + expected_seconds`; if unknown or already past,
 at `generated_at + assumed_seconds` (`end_assumed`). A queued job without `expected_seconds` runs
 `assumed_seconds` (`end_assumed`). `external_busy` GPUs free at `generated_at + assumed_seconds`. A start
@@ -326,10 +369,18 @@ browsers open it via `POST /tunnels/{tunnel_id}/ticket`, agents use the bearer k
 POST `/register` with `WorkerReport`; ephemeral workers add
 `Authorization: Bearer <lease token>`.
 
-`WorkerReport {worker_id, name, ssh_user, harness_dir, machine_id_hash, boot_id, daemon_version, gpus: [Gpu without allocated_job_id] + per-GPU {workload_process_count, display_only, activity_valid}, cpu: {cores, load1, used_percent}, ram: {total_gb, used_gb}, disk: {total_gb, used_gb}, storages: [{storage_id, path}], lease_id?, startup_error?, local_volumes?: [{name, path, total_gb, free_gb}], cache_path?: str|null, home_mounts?: [str], overlay?: {kind: "dir"|"image"|"tmpfs"|"none", size_mb: int|null, free_mb: int|null}, pool_host?: {owner_active: bool, owner_active_reason: str|null, memory_limit_mb: int|null, oom_kill_count: int|null, pool_gpu_uuids: [str]}}`.
+`WorkerReport {worker_id, name, ssh_user, harness_dir, machine_id_hash, boot_id, daemon_version, gpus: [Gpu without allocated_job_id] + per-GPU {workload_process_count, display_only, activity_valid}, cpu: {cores, load1, used_percent}, ram: {total_gb, used_gb}, disk: {total_gb, used_gb}, storages: [{storage_id, path}], lease_id?, startup_error?, local_volumes?: [{name, path, total_gb, free_gb}], cache_path?: str|null, home_mounts?: [str], overlay?: {kind: "dir"|"image"|"tmpfs"|"none", size_mb: int|null, free_mb: int|null}, pool_host?: {owner_active: bool, owner_active_reason: str|null, memory_limit_mb: int|null, oom_kill_count: int|null, pool_gpu_uuids: [str]}, image_revision?: str|null, update_supported?: bool, activity?: {jobs: int, sessions: int}|null, update_result?: {id, status: "installing"|"succeeded"|"failed", message: str}|null}`.
 GPU telemetry fields (`utilization_percent`, `memory_used_mb`, `busy`, `workload_process_count`) are `null` when `activity_valid` is false (fail closed); the server accepts null.
 Container environment (all optional; absent from older daemons, and a report without a field clears the previous value):
 `local_volumes` = statvfs of each `/local/<name>` the launcher lists in `WH_LOCAL_VOLUMES` (comma-separated names); `cache_path` = resolved target of `$HOME/.cache` when it is a symlink into `/data` or `/local`, else null; `home_mounts` = host `$HOME` folder names mounted at `<container home>/<name>` (personal workers only); `overlay` = root filesystem overlay: `dir` (overlay directory, rootless fakeroot) or `image` (ext3 image) persist across restarts, `tmpfs` (`--writable-tmpfs`) does not, `none` = read-only; `size_mb` = configured size (null for `dir`/`tmpfs` when unbounded), `free_mb` = free space in the overlay when measurable.
+
+Image updates (all optional; absent from older daemons): `image_revision` = git revision the image was
+built from, at most 64 characters (`-dirty` appended when tracked files were modified);
+`update_supported` = the host launcher can update this worker; `activity` = harness jobs
+(`wh_runner… launch` processes, also those the server no longer tracks) and interactive or SSH sessions
+that now run in this container; `update_result` = progress or outcome of the last update the worker
+accepted, repeated in every report, `message` at most 500 characters. Updates by `worker-update.sh`
+(§9) have ids of their own, which the server does not know and ignores.
 
 Server: WhoIs(peer IP) → tags decide kind/group:
 `tag:wh-worker-<group>` → shared/named; `tag:wh-personal-<username>` → personal;
@@ -339,7 +390,8 @@ different `node_id` → 409 `IDENTITY_CONFLICT`. A node that returns under a new
 (same kind, group and owner) supersedes its old worker row: 409 `IDENTITY_CONFLICT` while the
 old row is not offline and has active jobs; once it is offline, those jobs end.
 
-Response `{worker_id, kind, group_id, status, heartbeat_seconds: 30, stop_requested: bool}`.
+Response `{worker_id, kind, group_id, status, heartbeat_seconds: 30, stop_requested: bool, update: {id, force: bool}|null}`.
+`update` asks the worker to install the current image (§4.3 **Updates**, §9). The same id is repeated until a report has an `update_result` with it, so the daemon passes each id on once. Older daemons ignore the field.
 `status` is `degraded` when a required storage of the group is missing or reported at a path other than `/data/<storage name>` (reason `storage <name> at <path>, expected /data/<name>`), or the daemon reported a startup error. Unknown markers and optional storages at wrong paths are never degrading (§4.3).
 Offline after 120 s without report.
 A lease token whose lease is terminal or expired, presented by that lease's own
@@ -498,6 +550,47 @@ writes nothing when the policy is up to date. `wh-server sync-policy` runs
   Without a terminal existing local disks and cache are kept and `home_mounts` is `[]`.
 - Slurm: `worker/slurm/wh-allocation.sh` runs `start-wh.sh --lease` inside the
   allocation and handles signals/walltime.
+- Updates (persistent workers): when a heartbeat response has `update` (§5), the daemon checks
+  its activity again unless `force` is true, then writes `<WH_DIR>/update-requested`: line 1
+  the id, line 2 `force` for a forced update. The launcher on the host reacts to that marker.
+  It downloads the image while the old instance still runs, validates it, checks the activity
+  again directly before the stop unless forced, stops the instance and starts one with the new
+  image and host files. It gives up when it cannot stop the instance within 24 minutes after it
+  accepted the marker: later the server may have started jobs again (§4.3). For the same reason
+  the daemon ignores an `update` whose report was sent more than 15 s ago, and the launcher
+  reports an update as `failed` when its marker is 45 s old or older.
+  Jobs of all users can write to `WH_DIR`, so the host trusts nothing in it: it accepts only a
+  strictly matched id and flag, and never follows a symlink there. The image reference comes
+  only from `image` in the host's `worker.json`. The installer writes it from the bundle; without
+  it the launcher uses `oras://docker.io/xetaiz/wh-worker:forreal-sif`.
+- Acceptance of a new image: every start of the instance gets a random `WH_START_ID`. The daemon
+  writes it to `<WH_DIR>/reported` after its first completed report. When that file has the id of
+  this start within 180 s, the launcher accepts the image. Otherwise it starts the previous image
+  and host files again.
+- Releases: every worker (instance) has its own directory
+  `~/.local/share/wh-worker/images/releases/<instance>/`: one directory per release with the image
+  and its host files, `current` (symlink to the accepted release), `trial` (a release that is not
+  accepted yet) and `result.json` (the last `update_result`). `status/` has a copy of `result.json`
+  for the daemon and is mounted read-only at `/etc/wh/update`. Under `--fakeroot` a job can make
+  that mount writable, so the host never reads `status/`, and a job could forge the `update_result`
+  that the daemon reports. `WH_UPDATE_DIR` names the mount point. It is set only by a launcher that
+  can update the worker, and the daemon then reports `update_supported: true`. The personal and the
+  pool worker of one host update independently, also at the same time. They share only the
+  installed `start-wh.sh`, which selects the worker's release.
+- Host files: the image contains the matching `start-wh.sh`, `wh-pool-watch.py` and
+  `worker-update.sh` in `/usr/local/share/wh/host/`. They are installed together with the image.
+- First update: a worker whose launcher or image does not support updates gets one command on its
+  host, as the worker's user: `curl -fsSL <WH_PUBLIC_URL>/worker-update.sh | bash`. It keeps the
+  worker id, configuration, state and storages, and waits until the worker is idle. It runs as the
+  user unit `wh-worker-update.service`, which continues after a kill or a reboot and disables
+  itself at the end. A new image whose check was interrupted 3 times counts as failed.
+- Container environment: the launcher writes it to `<state>.env`, beside `WH_DIR` and not in it,
+  so that jobs cannot change it.
+- Ended entrypoint: when the daemon or tailscaled ends, the entrypoint ends the other one and
+  exits. Jobs go on, but the worker is offline. The launcher checks every 30 s whether a job or a
+  session is left in the container. When none is left, it stops the instance and exits with an
+  error, and the unit starts the worker again (`Restart=on-failure`). After a `stop_requested` it
+  stops the instance at once and exits 0.
 
 ## 10. Client
 

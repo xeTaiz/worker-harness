@@ -26,6 +26,17 @@ export function stateLabel(state) {
   return String(state).replaceAll("_", " ");
 }
 
+const UPDATE_HOLD_TEXT = { waiting: "worker waits for an update", installing: "worker is being updated" };
+
+/** Why queued jobs of a worker do not start (`worker_update` of a job or board worker); "" without a pending update. */
+export function updateHoldText(workerUpdate) {
+  return UPDATE_HOLD_TEXT[workerUpdate] ?? "";
+}
+
+export function jobStateText(job) {
+  return [stateLabel(job.state), updateHoldText(job.worker_update)].filter(Boolean).join(" · ");
+}
+
 export function isStoppable(job) {
   return STOPPABLE_JOB_STATES.has(job.state);
 }
@@ -79,6 +90,54 @@ function overlayText(overlay) {
   return space ? `${label} (${space})` : label;
 }
 
+function plural(count, noun) {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+/** Git revision with a 12 character hash; "-dirty" stays. */
+function revisionText(revision) {
+  return (revision ?? "").replace(/^([0-9a-f]{12})[0-9a-f]+/, "$1");
+}
+
+/** Update line of a worker card; "" when there was no update. */
+function updateText(update, now) {
+  if (!update) return "";
+  const reason = update.message ? `: ${update.message}` : "";
+  switch (update.state) {
+    case "waiting": return `Update ${update.message}`;
+    case "installing": return `Installing update${reason}`;
+    case "succeeded": return `Updated ${relativeTime(update.finished_at, now)}${reason}`;
+    default: return `Update failed ${relativeTime(update.finished_at, now)}${reason}`;
+  }
+}
+
+/** Update buttons an admin gets. "Update" on an unsupported worker answers with the one-time command. */
+function updateActions(worker) {
+  const state = worker.update?.state;
+  const pending = state === "waiting" || state === "installing";
+  return {
+    request: worker.kind !== "ephemeral" && !pending,
+    force: worker.update_supported === true && (!pending || (state === "waiting" && !worker.update.force)),
+    cancel: state === "waiting",
+  };
+}
+
+/** Confirmation of a forced update: names what the restart ends. */
+export function forceUpdateWarning(worker) {
+  const { jobs, sessions } = worker.activity;
+  const ended = sessions == null ? `${plural(jobs, "job")} and an unknown number of sessions` : `${plural(jobs, "job")} and ${plural(sessions, "session")}`;
+  return `Update ${worker.name} without waiting? The restart ends ${ended} running on it.`;
+}
+
+/** Notice after "Update all workers". */
+export function updateAllNotice({ requested, unsupported, command }) {
+  const lines = [`Update requested for ${plural(requested.length, "worker")}.`];
+  if (unsupported.length) {
+    lines.push(`Not updatable remotely yet: ${unsupported.map((worker) => worker.name).join(", ")}. Run this once on each host:`, command);
+  }
+  return lines.join("\n");
+}
+
 /** WorkerView → card data. */
 export function workerCard(worker, now) {
   return {
@@ -116,7 +175,10 @@ export function workerCard(worker, now) {
     ownerActive: worker.kind === "pool" ? Boolean(worker.owner_active) : false,
     ownerActiveReason: worker.owner_active_reason ?? "",
     memoryLimitMb: typeof worker.memory_limit_mb === "number" ? worker.memory_limit_mb : 0,
-
+    revision: revisionText(worker.image_revision),
+    update: updateText(worker.update, now),
+    updateFailed: worker.update?.state === "failed",
+    updateActions: updateActions(worker),
   };
 }
 

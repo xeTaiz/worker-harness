@@ -15,7 +15,7 @@ from ..repos import jobs as jobs_repo
 from ..repos import storages as storages_repo
 from ..repos import workers as workers_repo
 from ..services import leases as leases_service
-from . import gpu_eligibility
+from . import gpu_eligibility, worker_updates
 from ..views import StorageView, storage_path_error, storage_path_ok
 
 OFFLINE_AFTER_SECONDS = 120.0
@@ -120,6 +120,7 @@ async def _worker_view(conn: Conn, principal: Principal, row: Row) -> dict[str, 
     environment = row["environment"]
     is_pool = row["kind"] == "pool"
     pool_host = environment.get("pool_host") if is_pool else None
+    activity = await worker_updates.activity(conn, row)
     return {
         "id": row["id"],
         "name": row["name"],
@@ -148,6 +149,10 @@ async def _worker_view(conn: Conn, principal: Principal, row: Row) -> dict[str, 
         "owner_active": bool(pool_host["owner_active"]) if isinstance(pool_host, dict) and "owner_active" in pool_host else None,
         "owner_active_reason": pool_host.get("owner_active_reason") if isinstance(pool_host, dict) else None,
         "memory_limit_mb": pool_host.get("memory_limit_mb") if isinstance(pool_host, dict) else None,
+        "image_revision": environment.get("image_revision"),
+        "update_supported": worker_updates.supported(row),
+        "activity": activity,
+        "update": await worker_updates.update_view(conn, row, activity),
         "last_heartbeat": row["last_heartbeat"],
     }
 

@@ -12,9 +12,11 @@ ACTIVE_STATES = ("starting", "running", "stopping")
 TERMINAL_STATES = ("finished", "failed", "stopped")
 
 _SELECT = """SELECT j.*, u.username AS owner_username, w.status AS worker_status,
-                    w.last_heartbeat AS worker_last_heartbeat
+                    w.last_heartbeat AS worker_last_heartbeat, p.state AS worker_update
              FROM jobs AS j JOIN users AS u ON u.id = j.owner_user_id
-             LEFT JOIN workers AS w ON w.id = j.worker_id"""
+             LEFT JOIN workers AS w ON w.id = j.worker_id
+             LEFT JOIN worker_updates AS p
+                    ON p.worker_id = j.worker_id AND p.state IN ('waiting', 'installing')"""
 
 _JSON_JOB_COLUMNS = ("gpu_indices", "storages")
 
@@ -89,6 +91,13 @@ async def list_worker_jobs(conn: Conn, worker_id: str, states: Iterable[str]) ->
         (worker_id, *states),
     )
     return [_decode(row) for row in rows]
+
+async def count_active_jobs(conn: Conn, worker_id: str) -> int:
+    row = await conn.fetchone(
+        f"SELECT COUNT(*) AS n FROM jobs WHERE worker_id=? AND state IN ({_marks(ACTIVE_STATES)})",
+        (worker_id, *ACTIVE_STATES),
+    )
+    return int(row["n"]) if row else 0
 
 async def list_jobs_in_states(conn: Conn, states: Iterable[str]) -> list[Row]:
     states = tuple(states)

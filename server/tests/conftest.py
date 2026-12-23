@@ -7,6 +7,7 @@ httpx clients, and ``identities`` to create users, admins, web sessions and keys
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,7 +22,7 @@ from wh_server.auth.ratelimit import LoginRateLimiter
 from wh_server.config import Config
 from wh_server.database import Database, Row
 from wh_server.deps import Deps
-from wh_server.services import identity
+from wh_server.services import dispatch, identity
 from wh_server.testing.fakes import (
     FakeClock,
     FakeHeadscaleClient,
@@ -108,6 +109,10 @@ async def registration(deps: Deps) -> AsyncIterator[httpx.AsyncClient]:
     async with httpx.AsyncClient(transport=transport, base_url="http://wh-orch:12888") as client:
         yield client
 
+
+async def launched(deps: Deps) -> None:
+    """Wait for the launches that run in the background."""
+    await asyncio.gather(*dispatch._state(deps).launches.values())
 
 @dataclass
 class WebSession:

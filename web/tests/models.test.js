@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
-  installTokenView, isStoppable, manualSetupCommands, setupTokenView, jobOutcome, jobRuntime, partitionJobs,
-  safeHttpUrl, shellQuote, storageMarkerCommand, STORAGE_NAME_PATTERN, storagesJsonEntry, USERNAME_MAX_LENGTH, USERNAME_PATTERN, verificationSummary, workerCard,
+  forceUpdateWarning, installTokenView, isStoppable, manualSetupCommands, setupTokenView, jobOutcome, jobRuntime, jobStateText, partitionJobs,
+  safeHttpUrl, shellQuote, storageMarkerCommand, STORAGE_NAME_PATTERN, storagesJsonEntry, updateAllNotice, USERNAME_MAX_LENGTH, USERNAME_PATTERN, verificationSummary, workerCard,
 } from "../lib/models.js";
 
 const now = 10_000;
@@ -96,6 +96,58 @@ describe("workerCard", () => {
     const card = workerCard(worker, now);
     expect([card.localVolumes, card.cachePath, card.overlay, card.homeMounts]).toEqual([[], "", "", []]);
     expect(JSON.stringify(card)).not.toContain("undefined");
+  });
+});
+
+describe("worker updates", () => {
+  const worker = {
+    id: "w", name: "gpu1", kind: "shared", status: "online", image_revision: `${"0123456789abcdef".repeat(2)}01234567-dirty`,
+    update_supported: true, activity: { jobs: 2, sessions: 1 }, update: null,
+  };
+  const card = (update, overrides = {}) => workerCard({ ...worker, ...overrides, update }, now);
+
+  test("revision and state are readable", () => {
+    expect(card(null).revision).toBe("0123456789ab-dirty");
+    expect(card(null, { image_revision: null }).revision).toBe("");
+    expect(card(null).update).toBe("");
+    expect(card({ state: "waiting", message: "waits for 2 jobs to end" }).update).toBe("Update waits for 2 jobs to end");
+    expect(card({ state: "installing", message: null }).update).toBe("Installing update");
+    const succeeded = card({ state: "succeeded", message: null, finished_at: now - 120 });
+    expect([succeeded.update, succeeded.updateFailed]).toEqual(["Updated 2m ago", false]);
+    const failed = card({ state: "failed", message: "download failed", finished_at: now - 120 });
+    expect([failed.update, failed.updateFailed]).toEqual(["Update failed 2m ago: download failed", true]);
+  });
+
+  test("only possible actions are offered", () => {
+    const actions = (update, overrides) => {
+      const { request, force, cancel } = card(update, overrides).updateActions;
+      return [request && "request", force && "force", cancel && "cancel"].filter(Boolean);
+    };
+    expect(actions(null)).toEqual(["request", "force"]);
+    expect(actions({ state: "failed", finished_at: now })).toEqual(["request", "force"]);
+    expect(actions({ state: "waiting", force: false })).toEqual(["force", "cancel"]);
+    expect(actions({ state: "waiting", force: true })).toEqual(["cancel"]);
+    expect(actions({ state: "installing", force: false })).toEqual([]);
+    expect(actions(null, { update_supported: false })).toEqual(["request"]); // answers with the one-time command
+    expect(actions(null, { update_supported: false, kind: "ephemeral" })).toEqual([]);
+  });
+
+  test("the confirmation of a forced update names what it ends", () => {
+    expect(forceUpdateWarning(worker)).toBe("Update gpu1 without waiting? The restart ends 2 jobs and 1 session running on it.");
+    expect(forceUpdateWarning({ ...worker, activity: { jobs: 1, sessions: null } })).toContain("1 job and an unknown number of sessions");
+  });
+
+  test("updating all names the workers that need the command", () => {
+    const command = "curl -fsSL https://wh.example/worker-update.sh | bash";
+    expect(updateAllNotice({ requested: [{ name: "a" }], unsupported: [], command })).toBe("Update requested for 1 worker.");
+    expect(updateAllNotice({ requested: [], unsupported: [{ name: "a" }, { name: "b" }], command }).split("\n")).toEqual([
+      "Update requested for 0 workers.", "Not updatable remotely yet: a, b. Run this once on each host:", command,
+    ]);
+  });
+
+  test("a held job says what it waits for", () => {
+    expect(jobStateText({ state: "queued", worker_update: "waiting" })).toBe("queued · worker waits for an update");
+    expect(jobStateText({ state: "waiting_for_worker", worker_update: null })).toBe("waiting for worker");
   });
 });
 

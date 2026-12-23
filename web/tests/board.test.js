@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   bestEntry, blockLabel, DAY, dayCount, delaySummary, dropPosition, filterWorkers, gpuTypes, gpuVramClass, isDraggable,
   jobDetails, labelMode, laneDays, laneNewJob, MAX_DAYS, nominalGb, parseFilter, previewImpacts, queueSummary, splitInterval,
-  stepPosition, timeTicks, toggleValue, trimGpuName, userHue, USER_HUES, vramClassOf, vramMatches, waitChip, waitTone, workerLanes,
+  stepPosition, timeTicks, toggleValue, trimGpuName, unplacedLabel, userHue, USER_HUES, vramClassOf, vramMatches, waitChip, waitTone, workerLanes,
 } from "../lib/board.js";
 
 const T0 = 1_800_000_000;
@@ -82,6 +82,12 @@ describe("workerLanes", () => {
     expect(lanes[1].rows[1].map((s) => s.job.job_id)).toEqual(["q"]);
     expect(lanes[1].beyond).toBe(1);
     expect(unplaced.map((j) => j.job_id)).toEqual(["off"]);
+  });
+
+  test("the heading of unplaced jobs names what they wait for", () => {
+    expect(unplacedLabel({ status: "offline", worker_update: "installing" })).toBe("Queued while offline:");
+    expect(unplacedLabel({ status: "online", worker_update: "waiting" })).toBe("Waiting for the worker update:");
+    expect(unplacedLabel({ status: "online", worker_update: null })).toBe("Waiting for enough GPUs:");
   });
 });
 

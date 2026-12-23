@@ -20,6 +20,7 @@ from ..errors import ApiError, not_found
 from ..repos import groups as groups_repo
 from ..repos import jobs as jobs_repo
 from ..repos import queue as queue_repo
+from ..repos import worker_updates as updates_repo
 from ..repos import workers as workers_repo
 from . import board_projection as projection
 from . import dispatch, gpu_eligibility
@@ -38,6 +39,8 @@ class Snapshot:
     queued: list[Row]
     resources: projection.Resources
     running: list[projection.RunningClaim]
+    # ``waiting``/``installing`` while an image update keeps the queue from starting.
+    worker_update: str | None
 
     def project(self, now: float, order: list[Row] | None = None) -> dict[str, projection.Placement]:
         """Placements of the active jobs and of ``order`` (default: the current queue)."""
@@ -48,8 +51,10 @@ def _pending(rows: list[Row]) -> list[projection.PendingRequest]:
 
 async def snapshot(conn: Conn, worker: Row) -> Snapshot:
     jobs = await jobs_repo.list_worker_jobs(conn, worker["id"], BOARD_STATES)
-    active = [job for job in jobs if job["state"] != "queued" and job["gpu_count"] > 0]
+    started = [job for job in jobs if job["state"] != "queued"]
+    active = [job for job in started if job["gpu_count"] > 0]
     queued = [job for job in jobs if job["state"] == "queued"]
+    worker_update = await updates_repo.hold_state(conn, worker["id"])
     indices = gpu_eligibility.reported_indices(worker)
     allocated = {index for job in active for index in job["gpu_indices"]}
     paired_uuids = await dispatch.paired_claimed_gpu_uuids(conn, worker)
@@ -65,15 +70,18 @@ async def snapshot(conn: Conn, worker: Row) -> Snapshot:
         projection.RunningClaim(
             job["id"], tuple(job["gpu_indices"]), job["started_at"] or job["created_at"], job["expected_seconds"]
         )
-        for job in active
+        for job in started
     ]
     return Snapshot(
         worker=worker,
         revision=worker["queue_revision"],
         active=active,
         queued=queued,
-        resources=projection.Resources(worker["status"] != "offline", tuple(indices), external),
+        resources=projection.Resources(
+            worker["status"] != "offline", tuple(indices), external, held=worker_update is not None
+        ),
         running=running,
+        worker_update=worker_update,
     )
 
 def _entry(job: Row, position: int | None, eta: float | None, eta_assumed: bool,
@@ -104,7 +112,12 @@ def board_of(snap: Snapshot, *, now: float, viewer_id: str | None) -> dict[str, 
         placement = placements[job["id"]]
         eta = None if placement.blocked else placement.start
         entries.append(_entry(job, job["queue_position"], eta, placement.start_assumed, viewer_id))
-    return {"worker_id": snap.worker["id"], "revision": snap.revision, "entries": entries}
+    return {
+        "worker_id": snap.worker["id"],
+        "revision": snap.revision,
+        "worker_update": snap.worker_update,
+        "entries": entries,
+    }
 
 async def _visible_worker_row(conn: Conn, principal: Principal, worker_id: str) -> Row:
     row = await workers_repo.get_worker(conn, worker_id)
@@ -202,6 +215,7 @@ async def job_board(deps: Deps, principal: Principal | None) -> dict[str, Any]:
             "kind": worker["kind"],
             "group": {"id": worker["group_id"], "name": worker["group_name"], "kind": worker["group_kind"]},
             "status": worker["status"],
+            "worker_update": snap.worker_update,
             "revision": snap.revision,
             "can_reorder": principal is not None
             and await workers_service.can_reorder(deps.db, principal, worker["id"]),

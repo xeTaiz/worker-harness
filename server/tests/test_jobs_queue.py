@@ -11,7 +11,7 @@ from typing import Any
 import httpx
 import pytest
 
-from conftest import Identities, bearer
+from conftest import Identities, bearer, launched
 from wh_server.auth.principal import Principal
 from wh_server.database import Row
 from wh_server.deps import Deps
@@ -23,7 +23,7 @@ from wh_server.services import jobs as jobs_service
 from wh_server.services import reconcile, runner_staging
 from wh_server.services import usage as usage_service
 from wh_server.services import workers as workers_service
-from wh_server.ports import TransportResult
+from wh_server.ports import TransportResult, WorkerRecord
 from wh_server.testing.fakes import FakeClock, FakeWorkerTransport
 
 HARNESS = "/home/wh/.wh"
@@ -210,6 +210,7 @@ async def test_gpu_fifo_head_of_line_blocking_and_indices(deps: Deps, setup: dic
 
     script_runner(deps, "probe", finished(0), a["id"])
     await reconcile.reconcile_once(deps)
+    await launched(deps)
     b_row = await jobs_repo.get_job(deps.db, b["id"])
     c_row = await jobs_repo.get_job(deps.db, c["id"])
     assert b_row["state"] == "running" and b_row["gpu_indices"] == [0, 1]
@@ -567,6 +568,7 @@ async def test_waiting_jobs_dispatch_on_worker_online(deps: Deps, setup: dict[st
     assert (await jobs_repo.get_job(deps.db, cpu_job))["state"] == "waiting_for_worker"
     await deps.db.execute("UPDATE workers SET status='online' WHERE id=?", (worker,))
     await jobs_service.on_worker_online(deps, worker)
+    await launched(deps)
     cpu = await jobs_repo.get_job(deps.db, cpu_job)
     gpu_row = await jobs_repo.get_job(deps.db, gpu_job)
     assert cpu["state"] == "running" and cpu["lease_id"] == lease_id
@@ -608,6 +610,7 @@ async def test_idle_handoff_requires_waiting_gpu_work(deps: Deps, clock: FakeClo
     await reconcile.reconcile_once(deps)
     row = await jobs_repo.get_job(deps.db, job["id"])
     assert row["state"] == "stopped" and row["stop_reason"] == "gpu_idle_timeout"
+    await launched(deps)
     assert (await jobs_repo.get_job(deps.db, waiting["id"]))["state"] == "running"
 
 async def test_outage_does_not_count_as_idle_time(deps: Deps, clock: FakeClock, setup: dict[str, Any]) -> None:
@@ -810,16 +813,61 @@ async def test_ambiguous_launch_fails_only_on_positive_evidence(deps: Deps, setu
     b = await submit(deps, setup["bob"], worker, gpu_count=1)
     assert b["state"] == "queued"
     await reconcile.reconcile_once(deps)
+    await launched(deps)
     row = await jobs_repo.get_job(deps.db, a["id"])
-    assert row["state"] == "failed" and row["launch_error"] == "boom"
+    assert row["state"] == "failed" and row["failure_reason"] == "boom"
     assert (await jobs_repo.get_job(deps.db, b["id"]))["state"] == "running"  # GPU released only now
 
-async def test_launch_never_sent_fails_at_once(deps: Deps, setup: dict[str, Any]) -> None:
+async def test_only_the_worker_itself_reports_write_errors(deps: Deps, tmp_path: Path) -> None:
+    """The real commands in a real shell: a file is in the way of the directory."""
+    worker = WorkerRecord(id="w", name="w", kind="shared", dns_name="w", ssh_user="wh", harness_dir=str(tmp_path))
+
+    async def run(record: Any, command: str, *, stdin: bytes | None = None, timeout: float = 60) -> TransportResult:
+        done = subprocess.run(["sh", "-c", command], input=stdin, capture_output=True, check=False)
+        return TransportResult(exit_code=done.returncode, stdout="", stderr=done.stderr.decode())
+
+    deps.transport.run = run  # type: ignore[method-assign]
+    files = {"script.sh": ("true\n", 0o700)}
+    assert isinstance(await runner_staging.ensure_runner(deps, worker), runner_staging.Runner)
+    assert await runner_staging.write_job_dir(deps, worker, "a", files) is None
+    assert (tmp_path / "jobs" / "a" / "script.sh").read_text() == "true\n"
+
+    (tmp_path / "bin").rename(tmp_path / "old")
+    for blocked in (tmp_path / "bin", tmp_path / "jobs" / "b"):
+        blocked.write_text("")
+    for error in (
+        await runner_staging.ensure_runner(deps, worker, force=True),
+        await runner_staging.write_job_dir(deps, worker, "b", files),
+    ):
+        assert isinstance(error, runner_staging.WriteError) and error.on_worker, error
+
+async def test_cut_upload_never_replaces_the_runner(deps: Deps, tmp_path: Path) -> None:
+    """The connection is lost during the upload, and the rest of the command still runs in a real shell."""
+    worker = WorkerRecord(id="w", name="w", kind="shared", dns_name="w", ssh_user="wh", harness_dir=str(tmp_path))
+    length: int | None = None
+
+    async def run(record: Any, command: str, *, stdin: bytes | None = None, timeout: float = 60) -> TransportResult:
+        assert stdin is not None
+        done = subprocess.run(["sh", "-c", command], input=stdin[:length], capture_output=True, check=False)
+        return TransportResult(exit_code=done.returncode, stdout="", stderr=done.stderr.decode())
+
+    deps.transport.run = run  # type: ignore[method-assign]
+    runner = await runner_staging.ensure_runner(deps, worker)
+    assert isinstance(runner, runner_staging.Runner)
+    length = 8  # still valid base64
+    error = await runner_staging.ensure_runner(deps, worker, force=True)
+    assert isinstance(error, runner_staging.WriteError) and not error.on_worker and "incomplete" in error.message
+    assert [path.name for path in (tmp_path / "bin").iterdir()] == [runner.filename]
+    assert (tmp_path / "bin" / runner.filename).read_bytes() == RUNNER_SOURCE
+
+async def test_worker_that_cannot_store_the_runner_fails_the_job_at_once(deps: Deps, setup: dict[str, Any]) -> None:
     worker = await add_worker(deps, group_id=setup["shared"], gpus=1)
-    deps.transport.script("mkdir -p /home/wh/.wh/bin", exit_code=1, stderr="disk full")  # type: ignore[attr-defined]
+    deps.transport.script(  # type: ignore[attr-defined]
+        "mkdir -p /home/wh/.wh/bin", exit_code=runner_staging.WRITE_ERROR_EXIT_CODE, stderr="disk full"
+    )
     job = await submit(deps, setup["alice"], worker, gpu_count=1)
     row = await jobs_repo.get_job(deps.db, job["id"])
-    assert row["state"] == "failed" and "staging the runner failed" in row["launch_error"]
+    assert row["state"] == "failed" and "staging the runner failed" in row["failure_reason"]
 
 # ── Review fixes: one GPU eligibility rule (R3) ───────────────────────
 
@@ -843,6 +891,7 @@ async def test_dispatch_forecast_and_view_share_gpu_eligibility(
     view = (await control.get(f"/api/v1/workers/{worker}", headers=bearer(token))).json()
     assert [g["usable"] for g in view["gpus"]] == [False, True]
     await reconcile.reconcile_once(deps)
+    await launched(deps)
     row = await jobs_repo.get_job(deps.db, job["id"])
     assert row["state"] == "running" and row["gpu_indices"] == [1]
     view = (await control.get(f"/api/v1/workers/{worker}", headers=bearer(token))).json()

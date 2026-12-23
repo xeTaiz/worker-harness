@@ -33,6 +33,9 @@ RUNNER_ASSET = Path("runner") / "wh_runner.py"
 LOG_FILE = "output.log"
 LOG_CHUNK_BYTES = 65536
 LOG_TAIL_BYTES = 1024 * 1024
+# The commands that write files on a worker end with this code when the worker itself could not
+# write them. SSH, the shell and timeouts have other codes (255, 126, 127, 124).
+WRITE_ERROR_EXIT_CODE = 74
 
 # Writes {name: {"content": str, "mode": int}} from stdin JSON into the directory argv[1].
 _WRITE_FILES = (
@@ -50,6 +53,21 @@ class _Staging:
     locks: dict[tuple[str, str], asyncio.Lock] = field(default_factory=dict)
 
 _staging: weakref.WeakKeyDictionary[Database, _Staging] = weakref.WeakKeyDictionary()
+
+@dataclass(frozen=True)
+class WriteError:
+    """Files were not written on the worker, so nothing that needs them was started."""
+
+    message: str
+    on_worker: bool
+    """The worker reported the error itself. False: no connection, a timeout or a lost reply, so
+    a later attempt may work."""
+
+def _write_error(what: str, result: TransportResult) -> WriteError:
+    return WriteError(
+        f"{what} failed ({result.exit_code}): {result.stderr.strip()}",
+        on_worker=result.exit_code == WRITE_ERROR_EXIT_CODE,
+    )
 
 @dataclass(frozen=True)
 class Runner:
@@ -85,15 +103,20 @@ async def _stage(deps: Deps, worker: WorkerRecord, runner: Runner) -> TransportR
     target = runner_path(worker, runner)
     directory = target.rsplit("/", 1)[0]
     temporary = f"{target}.{uuid.uuid4().hex}.tmp"
+    # A lost connection can cut off the upload and still let the rest of the command run, even after
+    # a later upload succeeded. The checksum keeps such a file from replacing a complete runner.
+    tmp = shlex.quote(temporary)
+    failed = f"{{ rm -f {tmp}; exit {WRITE_ERROR_EXIT_CODE}; }}"
     command = (
-        f"mkdir -p {shlex.quote(directory)} && base64 -d > {shlex.quote(temporary)}"
-        f" && chmod 0755 {shlex.quote(temporary)} && mv -f {shlex.quote(temporary)} {shlex.quote(target)}"
-        f" || {{ rm -f {shlex.quote(temporary)}; exit 1; }}"
+        f"mkdir -p {shlex.quote(directory)} && base64 -d > {tmp} || {failed}; "
+        f"echo {shlex.quote(f'{runner.digest}  {temporary}')} | sha256sum -c --status"
+        f" || {{ rm -f {tmp}; echo 'the upload is incomplete' >&2; exit 1; }}; "
+        f"chmod 0755 {tmp} && mv -f {tmp} {shlex.quote(target)} || {failed}"
     )
     return await deps.transport.run(worker, command, stdin=base64.b64encode(runner.content))
 
-async def ensure_runner(deps: Deps, worker: WorkerRecord, *, force: bool = False) -> Runner | str:
-    """The staged runner, or an error message when staging failed.
+async def ensure_runner(deps: Deps, worker: WorkerRecord, *, force: bool = False) -> Runner | WriteError:
+    """The staged runner, or the error when staging failed.
 
     Serialized per (worker, digest): callers that waited for a concurrent first
     staging reuse it. ``force`` (the file vanished) always uploads again; the
@@ -110,7 +133,7 @@ async def ensure_runner(deps: Deps, worker: WorkerRecord, *, force: bool = False
         staging.staged.discard(key)
         result = await _stage(deps, worker, runner)
         if result.exit_code != 0:
-            return f"staging the runner failed ({result.exit_code}): {result.stderr.strip()}"
+            return _write_error("staging the runner", result)
         staging.staged.add(key)
     return runner
 
@@ -118,12 +141,12 @@ async def ensure_runner(deps: Deps, worker: WorkerRecord, *, force: bool = False
 class RunnerReply:
     """Parsed runner output; ``view`` is None when the call produced no JSON object.
 
-    ``sent`` is False only when the runner command was never executed (staging failed).
+    ``staging_error`` is set only when the runner command was never executed.
     """
 
     view: dict[str, Any] | None
     error: str | None
-    sent: bool = True
+    staging_error: WriteError | None = None
 
 async def run_runner(
     deps: Deps, worker: WorkerRecord, args: list[str], *, timeout: float = 60
@@ -131,8 +154,8 @@ async def run_runner(
     """Run one runner command, staging (or re-staging a vanished) runner as needed."""
     for attempt in range(2):
         runner = await ensure_runner(deps, worker, force=attempt > 0)
-        if isinstance(runner, str):
-            return RunnerReply(None, runner, sent=False)
+        if isinstance(runner, WriteError):
+            return RunnerReply(None, runner.message, staging_error=runner)
         result = await deps.transport.run(worker, runner_command(worker, runner, args), timeout=timeout)
         if _runner_missing(result) and attempt == 0:
             continue
@@ -151,16 +174,17 @@ def _parse(result: TransportResult) -> RunnerReply:
 
 async def write_job_dir(
     deps: Deps, worker: WorkerRecord, job_id: str, files: dict[str, tuple[str, int]]
-) -> str | None:
-    """Create the job directory with ``{name: (content, mode)}``; an error message on failure."""
+) -> WriteError | None:
+    """Create the job directory with ``{name: (content, mode)}``; the error on failure."""
     directory = job_dir(worker, job_id)
     payload = json.dumps({name: {"content": content, "mode": mode} for name, (content, mode) in files.items()})
     command = (
         f"mkdir -p {shlex.quote(directory)} && python3 -c {shlex.quote(_WRITE_FILES)} {shlex.quote(directory)}"
+        f" || exit {WRITE_ERROR_EXIT_CODE}"
     )
     result = await deps.transport.run(worker, command, stdin=payload.encode())
     if result.exit_code != 0:
-        return f"writing the job directory failed ({result.exit_code}): {result.stderr.strip()}"
+        return _write_error("writing the job directory", result)
     return None
 
 @dataclass(frozen=True)

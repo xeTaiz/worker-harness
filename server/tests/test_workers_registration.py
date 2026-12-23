@@ -61,7 +61,7 @@ async def test_shared_tag_registers_shared_worker(
     shared = await groups_repo.get_group_by_tag(deps.db, "tag:wh-worker-shared")
     assert data == {
         "worker_id": body["worker_id"], "kind": "shared", "group_id": shared["id"],
-        "status": "online", "heartbeat_seconds": 30, "stop_requested": False,
+        "status": "online", "heartbeat_seconds": 30, "stop_requested": False, "update": None,
     }
     row = await workers_repo.get_worker(deps.db, body["worker_id"])
     assert row["owner_user_id"] is None

@@ -3,32 +3,44 @@
 Every state change goes through a guarded ``repos.jobs.transition`` in one
 transaction with its event, so a lost race (a concurrent stop, a reconcile
 pass) never double-applies. GPU claims are serialized per worker by an
-in-process lock; the FIFO head blocks every later queued job until enough of
+in-process lock; the FIFO head blocks every later queued GPU job until enough of
 the worker's GPUs are usable (``gpu_eligibility``: known idle, not claimed by a
 ``starting``/``running``/``stopping`` job). Jobs see their GPUs by device UUID.
+While an image update of the worker is pending, no job is claimed.
 
 A launch whose outcome is unknown (transport error, no runner reply) keeps
 the job ``starting`` with its GPU claim; the reconciler probes the job
-directory by job id and only positive evidence (``launch_failed``, a lost
-supervisor, or a launch that was never sent) fails it.
+directory by job id and only positive evidence (``launch_failed`` or a lost
+supervisor) fails it.
+
+``launch_error`` of a ``starting`` or ``stopping`` job is set exactly while the
+job is provably not launched. Every claim sets it, and it is cleared before the
+launch command is sent. The reconciler launches such a job again. It fails when
+the worker reports the error itself, or when all attempts failed for
+``LAUNCH_RETRY_SECONDS`` while the worker was online.
+
+Launches run in background tasks (``start_launches``), because a worker whose
+SSH hangs would otherwise hold up whoever started them.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import shlex
 import signal as signal_module
 import weakref
 from dataclasses import dataclass, field
+from itertools import takewhile
 from typing import Any
 
 from ..database import Conn, Database, Row, Transaction
 from ..deps import Deps
-from ..ports import WorkerRecord
 from ..repos import events as events_repo
 from ..repos import jobs as jobs_repo
 from ..repos import queue as queue_repo
+from ..repos import worker_updates as updates_repo
 from ..repos import workers as workers_repo
 from . import gpu_eligibility, runner_staging
 from . import workers as workers_service
@@ -38,11 +50,26 @@ STOP_TRANSPORT_TIMEOUT = STOP_GRACE_SECONDS + 30
 PREEMPT_GRACE_SECONDS = 60
 PREEMPT_TRANSPORT_TIMEOUT = PREEMPT_GRACE_SECONDS + 30
 LAUNCH_TRANSPORT_TIMEOUT = 60
+# Claimed jobs of one worker that are launched at the same time (each needs a few SSH calls).
+LAUNCH_CONCURRENCY = 5
+LAUNCH_RETRY_SECONDS = 10 * 60
+# How long a submission waits for the launch of its job. Clients give up after 60 s.
+LAUNCH_WAIT_SECONDS = 20
+NOT_LAUNCHED = "not launched yet"
+STOPPED_UNLAUNCHED = "stopped before it was launched"
+GPU_TAKEN = "the paired worker took a GPU of the job"
+
+log = logging.getLogger(__name__)
 
 @dataclass
 class _State:
     locks: dict[str, asyncio.Lock] = field(default_factory=dict)
-    launching: set[str] = field(default_factory=set)
+    # Job id → its launch, which waits for a slot of the worker or runs. A job never has two.
+    launches: dict[str, asyncio.Task[None]] = field(default_factory=dict)
+    launch_slots: dict[str, asyncio.Semaphore] = field(default_factory=dict)
+    # Job id → start of its first and of its latest launch attempt. In memory, so the time while the
+    # server is down does not count.
+    launch_attempts: dict[str, tuple[float, float]] = field(default_factory=dict)
 
 _states: weakref.WeakKeyDictionary[Database, _State] = weakref.WeakKeyDictionary()
 
@@ -53,7 +80,7 @@ def worker_lock(deps: Deps, worker_id: str) -> asyncio.Lock:
     return _state(deps).locks.setdefault(worker_id, asyncio.Lock())
 
 def is_launching(deps: Deps, job_id: str) -> bool:
-    return job_id in _state(deps).launching
+    return job_id in _state(deps).launches
 
 # ── Events ────────────────────────────────────────────────────────────
 
@@ -196,13 +223,6 @@ async def mark_running(deps: Deps, job: Row, runtime: dict[str, Any]) -> None:
     if not await move(deps, job, from_states=("starting",), state="running", fields=fields):
         await jobs_repo.update_job(deps.db, job["id"], fields)
 
-async def fail_launch(deps: Deps, job: Row, error: str) -> None:
-    now = deps.clock()
-    await move(
-        deps, job, from_states=("starting", "stopping"), state="failed",
-        fields={"launch_error": error, "finished_at": now}, details={"error": error},
-    )
-
 async def fail_job(deps: Deps, job: Row, reason: str) -> None:
     """``fail_job_in`` in its own transaction."""
     async with deps.db.transaction() as tx:
@@ -210,16 +230,17 @@ async def fail_job(deps: Deps, job: Row, reason: str) -> None:
 
 
 async def fail_job_in(tx: Transaction, job: Row, reason: str, *, now: float) -> None:
-    """End an active job without a result: ``failed``, or ``stopped`` when a stop was requested.
-
-    ``stop_reason`` is set exactly when a job becomes ``stopping``, so the guards read the
-    current state and a stop requested after ``job`` was loaded still counts.
-    """
-    fields = {"finished_at": now, "gpu_idle_since": None, "failure_reason": reason}
-    details = {"error": reason, "failure_reason": reason}
-    for from_states, state in ((("starting", "running"), "failed"), (("stopping",), "stopped")):
-        if await _move(tx, job, from_states=from_states, state=state, fields=fields, details=details, now=now):
-            return
+    """End an active job without a result: ``failed``, or ``stopped`` when a stop was requested
+    (also one after ``job`` was loaded)."""
+    current = await jobs_repo.get_job(tx, job["id"])
+    if current is None:
+        return
+    await _move(
+        tx, current, from_states=jobs_repo.ACTIVE_STATES,
+        state="stopped" if current["state"] == "stopping" else "failed",
+        fields={"finished_at": now, "gpu_idle_since": None, "failure_reason": reason},
+        details={"error": reason, "failure_reason": reason, "stop_reason": current["stop_reason"]}, now=now,
+    )
 
 # ── Launch ────────────────────────────────────────────────────────────
 
@@ -269,41 +290,137 @@ async def _claimed_gpu_uuids(deps: Deps, job: Row) -> list[str] | str:
         return f"claimed GPUs {missing} are no longer reported with a device UUID"
     return [uuids[index] for index in job["gpu_indices"]]
 
-async def launch(deps: Deps, worker: WorkerRecord, job: Row) -> None:
-    """Write the job directory and ``launch`` it; the job is in ``starting`` (claimed) already."""
-    state = _state(deps)
-    if job["id"] in state.launching:
+async def end_unlaunched(deps: Deps, job: Row) -> None:
+    """End a job that is provably not launched if it was stopped: there is no process to wait for."""
+    async with deps.db.transaction() as tx:
+        current = await jobs_repo.get_job(tx, job["id"])
+        if current is not None and current["state"] == "stopping":
+            await fail_job_in(tx, current, STOPPED_UNLAUNCHED, now=deps.clock())
+
+def _launch_never_sent(job: Row) -> bool:
+    """No launch command was ever sent for the job. The reconciler probes a job only after one was
+    sent, and records in ``last_probe_at`` that it found nothing."""
+    return job["launch_error"] is not None and job["last_probe_at"] is None
+
+async def launch_attempt_failed(deps: Deps, job: Row, error: str) -> None:
+    """The latest attempt did not launch the job, and that was no error on the worker. The job keeps
+    its claim for the next attempt, unless its attempts failed for ``LAUNCH_RETRY_SECONDS``.
+
+    The time ends with the latest attempt, not now: when the connection returns after a long
+    outage, the job gets another attempt first.
+    """
+    if not await jobs_repo.transition(
+        deps.db, job["id"], from_states=("starting",), fields={"launch_error": error}
+    ):
+        await end_unlaunched(deps, job)
         return
-    state.launching.add(job["id"])
-    try:
-        gpu_uuids = await _claimed_gpu_uuids(deps, job)
-        if isinstance(gpu_uuids, str):
-            await fail_launch(deps, job, gpu_uuids)
-            return
-        files: dict[str, tuple[str, int]] = {
-            "script.sh": (job_script(job["cwd"], job["command"]), 0o700),
-            "env.json": (json.dumps(job_env(job, gpu_uuids)), 0o600),
-        }
-        if job.get("preemptible"):
-            worker_storages = await workers_repo.list_worker_storages(deps.db, worker.id)
-            files["sandbox.json"] = (json.dumps(sandbox_spec(job, worker_storages)), 0o600)
-        error = await runner_staging.write_job_dir(deps, worker, job["id"], files)
-        if error is not None:
-            await fail_launch(deps, job, error)  # nothing was launched
+    first, latest = _state(deps).launch_attempts.get(job["id"], (0.0, 0.0))
+    if latest - first >= LAUNCH_RETRY_SECONDS:
+        minutes = LAUNCH_RETRY_SECONDS // 60
+        await fail_job(deps, job, f"the job could not be launched for {minutes} minutes: {error}")
+    elif latest == first:
+        log.warning("job %s is not launched yet, the reconciler tries again: %s", job["id"], error)
+
+def keep_launch_attempts(deps: Deps, job_ids: set[str]) -> None:
+    """Forget the launch attempts of all jobs except ``job_ids``."""
+    attempts = _state(deps).launch_attempts
+    for job_id in attempts.keys() - job_ids:
+        del attempts[job_id]
+
+async def _requeue(tx: Transaction, job: Row) -> None:
+    """Give up the claim of a job that is provably not launched. It returns to the front of the
+    queue, behind older jobs that returned before (queued jobs have a ``launch_error`` only then)."""
+    queued = await jobs_repo.list_worker_jobs(tx, job["worker_id"], ("queued",))
+    if not await jobs_repo.transition(tx, job["id"], from_states=("starting",), fields={
+        "state": "queued", "gpu_indices": [], "launch_error": GPU_TAKEN,
+    }):
+        return
+    returned = takewhile(
+        lambda row: row["launch_error"] is not None and row["created_at"] <= job["created_at"], queued
+    )
+    order = [row["id"] for row in queued]
+    order.insert(len(list(returned)), job["id"])
+    await jobs_repo.set_queue_positions(tx, job["worker_id"], order)
+    await queue_repo.bump_revision(tx, job["worker_id"])
+    log.info("job %s is queued again: %s", job["id"], GPU_TAKEN)
+
+async def _launch(deps: Deps, job_id: str) -> None:
+    """Write the job directory and ``launch`` it, if the job is still claimed and not launched.
+
+    A stop may come at any time after the claim. It first changes the state and then calls the
+    runner, which can record the stop only in an existing job directory. The state is therefore
+    checked again once the directory exists: an earlier stop is visible there, and a later one is
+    recorded in the directory, where the runner finds it.
+
+    Nothing is launched once an update was sent to the worker, because its restart would end the
+    job. The reconciler launches the job after the update.
+
+    Claims of an offline worker do not count for the paired worker (personal <-> pool), so that one
+    may have claimed the job's GPUs meanwhile. The job then waits for them in the queue again.
+    """
+    job = await jobs_repo.get_job(deps.db, job_id)
+    if job is None or job["launch_error"] is None:
+        return
+    if job["state"] != "starting":
+        await end_unlaunched(deps, job)
+        return
+    if job["worker_update"] == "installing":
+        return
+    now = deps.clock()
+    attempts = _state(deps).launch_attempts
+    attempts[job_id] = (attempts.get(job_id, (now, now))[0], now)
+    worker = await workers_service.get_worker_record(deps.db, job["worker_id"])
+    if worker is None:
+        await fail_job(deps, job, "worker has no transport address")
+        return
+    gpu_uuids = await _claimed_gpu_uuids(deps, job)
+    if isinstance(gpu_uuids, str):
+        await fail_job(deps, job, gpu_uuids)
+        return
+    files: dict[str, tuple[str, int]] = {
+        "script.sh": (job_script(job["cwd"], job["command"]), 0o700),
+        "env.json": (json.dumps(job_env(job, gpu_uuids)), 0o600),
+    }
+    if job.get("preemptible"):
+        worker_storages = await workers_repo.list_worker_storages(deps.db, worker.id)
+        files["sandbox.json"] = (json.dumps(sandbox_spec(job, worker_storages)), 0o600)
+    # Staged first, so that nothing slow comes between the checks below and the launch.
+    runner = await runner_staging.ensure_runner(deps, worker)
+    if isinstance(runner, runner_staging.WriteError):
+        error = runner
+    else:
+        error = await runner_staging.write_job_dir(deps, worker, job_id, files)
+    if error is None:
+        async with deps.db.transaction() as tx:
+            if await updates_repo.hold_state(tx, worker.id) == "installing":
+                return
+            worker_row = await queue_repo.get_worker_row(tx, worker.id)
+            if worker_row is not None and not await paired_claimed_gpu_uuids(tx, worker_row) & set(gpu_uuids):
+                # Cleared before the launch command is sent: from then on the job may be running.
+                claimed = await jobs_repo.transition(
+                    tx, job_id, from_states=("starting",), fields={"launch_error": None}
+                )
+            else:
+                claimed = False
+                await _requeue(tx, job)
+        if not claimed:  # queued again or stopped meanwhile
+            await end_unlaunched(deps, job)
             return
         reply = await runner_staging.run_runner(
-            deps, worker, ["launch", runner_staging.job_dir(worker, job["id"])],
+            deps, worker, ["launch", runner_staging.job_dir(worker, job_id)],
             timeout=LAUNCH_TRANSPORT_TIMEOUT,
         )
-        await apply_launch_reply(deps, job, reply)
-    finally:
-        state.launching.discard(job["id"])
+        error = reply.staging_error
+        if error is None:
+            await apply_launch_reply(deps, job, reply)
+            return
+    if error.on_worker:
+        await fail_job(deps, job, error.message)
+    else:
+        await launch_attempt_failed(deps, job, error.message)
 
 async def apply_launch_reply(deps: Deps, job: Row, reply: runner_staging.RunnerReply) -> None:
     """Apply a ``launch`` reply; anything short of positive evidence leaves the job ``starting``."""
-    if not reply.sent:
-        await fail_launch(deps, job, reply.error or "the runner could not be staged")
-        return
     view = reply.view or {}
     probe_state = view.get("state")
     if probe_state == "running":
@@ -315,7 +432,7 @@ async def apply_launch_reply(deps: Deps, job: Row, reply: runner_staging.RunnerR
             await apply_result(deps, fresh, view)
     elif probe_state == "launch_failed":
         launch_error = view.get("launch_error") or {}
-        await fail_launch(deps, job, str(launch_error.get("error") or "launch failed"))
+        await fail_job(deps, job, str(launch_error.get("error") or "launch failed"))
     elif probe_state == "lost":
         await fail_job(deps, job, "runner supervisor is gone without a result")
     # Otherwise (``starting``, a runner error, a dropped connection, no reply) the
@@ -362,18 +479,26 @@ async def _paired_personal_has_queued_gpu_job(conn: Conn, pool_worker: Row) -> b
         return False
     paired = await workers_repo.find_paired_personal_workers(conn, owner_id, machine_hash)
     for personal in paired:
+        if await updates_repo.hold_state(conn, personal["id"]):
+            continue  # its jobs cannot start now
         queued = await jobs_repo.list_worker_jobs(conn, personal["id"], ("queued",))
         if any(job["gpu_count"] > 0 for job in queued):
             return True
     return False
 
 
-async def _claim_heads(deps: Deps, worker_id: str) -> list[Row]:
-    """Move FIFO heads that fit into ``starting`` with their GPU indices, in one transaction."""
-    claimed: list[Row] = []
+async def _claim_heads(deps: Deps, worker_id: str) -> list[str]:
+    """Move FIFO heads that fit into ``starting`` with their GPU indices, in one transaction.
+
+    CPU jobs are queued only by an update or a paused pool worker. They need no GPU, so a waiting
+    GPU job does not hold them back.
+    """
+    claimed: list[str] = []
     async with deps.db.transaction() as tx:
         worker_row = await queue_repo.get_worker_row(tx, worker_id)
         if worker_row is None or worker_row["status"] == "offline":
+            return []
+        if await updates_repo.hold_state(tx, worker_id):
             return []
         if worker_row["kind"] == "pool":
             if not worker_row.get("pool_enabled", True):
@@ -385,33 +510,58 @@ async def _claim_heads(deps: Deps, worker_id: str) -> list[Row]:
                 return []
         free = await usable_gpu_indices(tx, worker_row)
         queued = await jobs_repo.list_worker_jobs(tx, worker_id, ("queued",))
+        remaining: list[str] = []
+        gpu_blocked = False
         for job in queued:
-            if job["gpu_count"] > len(free):
-                break
+            if job["gpu_count"] > 0 and (gpu_blocked or job["gpu_count"] > len(free)):
+                gpu_blocked = True
+                remaining.append(job["id"])
+                continue
             indices, free = free[: job["gpu_count"]], free[job["gpu_count"]:]
             await jobs_repo.transition(tx, job["id"], from_states=("queued",), fields={
                 "state": "starting", "gpu_indices": indices, "queue_position": None, "gpu_idle_since": None,
+                "launch_error": NOT_LAUNCHED,
             })
-            claimed.append({**job, "state": "starting", "gpu_indices": indices, "queue_position": None})
+            claimed.append(job["id"])
         if claimed:
-            remaining = [job["id"] for job in queued[len(claimed):]]
             await jobs_repo.set_queue_positions(tx, worker_id, remaining)
             await queue_repo.bump_revision(tx, worker_id)
     return claimed
 
-async def dispatch_worker(deps: Deps, worker_id: str) -> list[str]:
-    """Start every FIFO head that fits now; returns the ids of the jobs launched."""
+async def _launch_in_slot(deps: Deps, worker_id: str, job_id: str) -> None:
+    slots = _state(deps).launch_slots.setdefault(worker_id, asyncio.Semaphore(LAUNCH_CONCURRENCY))
+    async with slots:
+        try:
+            await _launch(deps, job_id)
+        except Exception as error:
+            log.exception("launching job %s on worker %s failed", job_id, worker_id)
+            job = await jobs_repo.get_job(deps.db, job_id)
+            # Without ``launch_error`` the command may have been sent, and only a probe can tell.
+            if job is not None and job["launch_error"] is not None:
+                await launch_attempt_failed(deps, job, f"{type(error).__name__}: {error}")
+
+def start_launches(deps: Deps, worker_id: str, job_ids: list[str]) -> None:
+    """Launch jobs that are ``starting`` already in the background: at most ``LAUNCH_CONCURRENCY``
+    at a time on one worker, in this order and independently of each other. A job that is being
+    launched already is left alone."""
+    launches = _state(deps).launches
+    for job_id in job_ids:
+        if job_id not in launches:
+            launches[job_id] = asyncio.create_task(_launch_in_slot(deps, worker_id, job_id))
+            launches[job_id].add_done_callback(lambda _, job_id=job_id: launches.pop(job_id))
+
+async def wait_for_launch(deps: Deps, job_id: str) -> None:
+    """Wait up to ``LAUNCH_WAIT_SECONDS`` for the launch of a job. The launch goes on when the time
+    is over or the caller is cancelled."""
+    launch = _state(deps).launches.get(job_id)
+    if launch is not None:
+        await asyncio.wait({launch}, timeout=LAUNCH_WAIT_SECONDS)
+
+async def dispatch_worker(deps: Deps, worker_id: str) -> None:
+    """Claim every job that can start now, in queue order, and start their launches."""
     async with worker_lock(deps, worker_id):
         claimed = await _claim_heads(deps, worker_id)
-    if not claimed:
-        return []
-    worker = await workers_service.get_worker_record(deps.db, worker_id)
-    for job in claimed:
-        if worker is None:
-            await fail_launch(deps, job, "worker has no transport address")
-        else:
-            await launch(deps, worker, job)
-    return [job["id"] for job in claimed]
+    start_launches(deps, worker_id, claimed)
 
 # ── Stop ──────────────────────────────────────────────────────────────
 
@@ -419,7 +569,9 @@ async def mark_stopping(
     deps: Deps, job: Row, reason: str, *, grace: int = STOP_GRACE_SECONDS, preempt_reason: str | None = None
 ) -> bool:
     """Phase 1 of stopping: mark queued jobs stopped immediately or transition active jobs to
-    ``stopping`` and emit ``job_preempting``. Returns True when a runner stop call is needed."""
+    ``stopping`` and emit ``job_preempting``. Returns True when a runner stop call is needed.
+
+    A job on an offline worker ends at once if no launch command was ever sent for it."""
     now = deps.clock()
     if job["state"] in ("queued", "waiting_for_worker"):
         async with deps.db.transaction() as tx:
@@ -446,6 +598,13 @@ async def mark_stopping(
             tx, job["id"], from_states=("starting", "running"),
             fields={"state": "stopping", "stop_reason": reason, "stop_requested_at": now},
         )
+        current = await jobs_repo.get_job(tx, job["id"])
+        if (
+            current is not None and current["state"] == "stopping"
+            and current["worker_status"] == "offline" and _launch_never_sent(current)
+        ):
+            await fail_job_in(tx, current, STOPPED_UNLAUNCHED, now=now)
+            return False
         if changed and reason == "preempted":
             await emit_preempting(tx, job, now=now, reason=preempt_reason or reason, grace=grace)
     return True

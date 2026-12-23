@@ -3,8 +3,8 @@ import { query } from "./lib/api.js";
 import { badge, button, copyBlock, copyText, field, form, h, muted, section, showNotice, table } from "./lib/dom.js";
 import { formatDuration, formatTimestamp, nowSeconds, relativeTime } from "./lib/format.js";
 import {
-  installTokenView, isStoppable, jobOutcome, jobRuntime, jobTone,
-  manualSetupCommands, partitionJobs, safeHttpUrl, setupTokenView, stateLabel, workerCard,
+  forceUpdateWarning, installTokenView, isStoppable, jobOutcome, jobRuntime, jobStateText, jobTone,
+  manualSetupCommands, partitionJobs, safeHttpUrl, setupTokenView, stateLabel, updateAllNotice, workerCard,
 } from "./lib/models.js";
 import { mountBoard } from "./lib/board-view.js";
 import { startShell } from "./lib/shell.js";
@@ -32,7 +32,7 @@ function mountJobs({ api, view, isCurrent }) {
     const parts = partitionJobs(jobs);
     const link = (job) => h("a", { href: `#job/${enc(job.id)}`, text: job.name });
     live.replaceChildren(parts.live.length ? table(["Job", "Worker", "State", "Queue", "GPUs", "Runtime", ""], parts.live.map((job) => [
-      link(job), names.get(job.worker_id) ?? job.worker_id, badge(stateLabel(job.state), jobTone(job.state)),
+      link(job), names.get(job.worker_id) ?? job.worker_id, badge(jobStateText(job), jobTone(job.state)),
       job.queue_position == null ? "—" : String(job.queue_position), String(job.gpu_count), jobRuntime(job, now),
       isStoppable(job) ? stopButton(api, job, refresh) : "",
     ])) : muted("No live jobs."));
@@ -57,7 +57,7 @@ function mountJob({ api, view, arg, isCurrent }) {
     const now = nowSeconds();
     detail.replaceChildren(
       h("h3", { text: job.name }),
-      h("p", {}, badge(stateLabel(job.state), jobTone(job.state)), ` ${jobOutcome(job)}`),
+      h("p", {}, badge(jobStateText(job), jobTone(job.state)), ` ${jobOutcome(job)}`),
       table(["Field", "Value"], [
         ["Worker", job.worker_id], ["GPUs", `${job.gpu_count} ${job.gpu_indices?.length ? `(${job.gpu_indices.join(",")})` : ""}`],
         ["Queue position", job.queue_position == null ? "—" : String(job.queue_position)],
@@ -78,14 +78,32 @@ function mountJob({ api, view, arg, isCurrent }) {
   return refresh;
 }
 
-function workerArticle(card, { api, refresh } = {}) {
+function updateButtons(card, { api, refresh }) {
+  const path = `/workers/${enc(card.id)}`;
+  const request = async (force) => {
+    await api(`${path}/update`, { method: "POST", body: { force } });
+    await refresh();
+  };
+  return [
+    card.updateActions.request ? button("Update", () => request(false)) : null,
+    card.updateActions.force ? button("Force update", async () => {
+      if (confirm(forceUpdateWarning(await api(path)))) await request(true);
+    }, { kind: "danger" }) : null,
+    card.updateActions.cancel ? button("Cancel update", async () => {
+      await api(`${path}/update`, { method: "DELETE" });
+      await refresh();
+    }) : null,
+  ];
+}
+
+function workerArticle(card, { api, refresh, isAdmin }) {
   const poolInfo = [];
   if (card.isPool) {
     poolInfo.push(card.poolEnabled ? "Pool: enabled" : "Pool: disabled");
     if (card.ownerActive) poolInfo.push("Owner active (paused)");
     if (card.memoryLimitMb > 0) poolInfo.push(`RAM limit: ${Math.round(card.memoryLimitMb / 1024)} GB`);
   }
-  const poolToggle = card.isOwnedPool && api && refresh
+  const poolToggle = card.isOwnedPool
     ? button(card.poolEnabled ? "Disable pool" : "Enable pool", async () => {
         await api(`/workers/${enc(card.id)}/pool`, { method: "PATCH", body: { enabled: !card.poolEnabled } });
         await refresh();
@@ -95,9 +113,11 @@ function workerArticle(card, { api, refresh } = {}) {
     h("header", { class: "card-head" },
       h("h3", { text: card.name }), badge(card.kind.label, card.kind.tone),
       badge(card.status, card.statusTone), h("span", { class: "muted", text: card.group }),
-      poolToggle),
+      poolToggle, isAdmin ? updateButtons(card, { api, refresh }) : null),
     h("p", { class: "muted", text: `${card.gpus} · ${card.cpu} · RAM ${card.ram} · heartbeat ${card.heartbeat}` }),
     poolInfo.length ? h("p", { class: "muted", text: poolInfo.join(" · ") }) : null,
+    card.revision ? h("p", { class: "muted" }, "Image revision ", h("code", { text: card.revision })) : null,
+    card.update ? h("p", { class: card.updateFailed ? "warning" : "muted", text: card.update }) : null,
     card.healthReasons.length ? h("ul", { class: "warning" }, card.healthReasons.map((reason) => h("li", { text: reason }))) : null,
     card.missingStorages.length ? h("p", { class: "warning", text: `Missing storages: ${card.missingStorages.join(", ")}` }) : null,
     card.storages.length ? table(["Storage", "Path", "Write"], card.storages.map((storage) => [
@@ -113,14 +133,21 @@ function workerArticle(card, { api, refresh } = {}) {
     card.homeMounts.length ? h("p", { class: "muted", text: `Home folders: ${card.homeMounts.join(", ")}` }) : null);
 }
 
-function mountWorkers({ api, view, isCurrent }) {
+function mountWorkers({ api, view, session, isCurrent }) {
   const list = h("div", { class: "cards" }, muted("Loading workers…"));
-  view.append(section("Workers I can use", list));
+  const isAdmin = session.user.is_admin;
+  const updateAll = isAdmin ? h("div", { class: "row" }, button("Update all workers", async () => {
+    if (!confirm("Update all workers? Each one starts no new jobs until it is updated, and updates once nothing runs on it.")) return;
+    const result = await api("/workers/update", { method: "POST" });
+    await refresh();
+    showNotice(updateAllNotice(result));
+  })) : null;
+  view.append(section("Workers I can use", updateAll, list));
   const refresh = async () => {
     const workers = await api("/workers");
     if (!isCurrent()) return;
     const now = nowSeconds();
-    const cards = workers.map((worker) => workerArticle(workerCard(worker, now), { api, refresh }));
+    const cards = workers.map((worker) => workerArticle(workerCard(worker, now), { api, refresh, isAdmin }));
     list.replaceChildren(...(cards.length ? cards : [muted("No visible workers.")]));
   };
   return refresh;

@@ -1,8 +1,10 @@
 """Per-GPU queue projection shared by QueueBoard ETAs, reorder previews and the job board.
 
 Pure functions only (CONTRACTS §4.4). The simulation is strict FIFO with
-head-of-line blocking, exactly like dispatch: queued jobs are admitted in order,
+head-of-line blocking, exactly like dispatch: queued GPU jobs are admitted in order,
 never before the job ahead of them, on the lowest-index GPUs free at that time.
+Queued CPU jobs wait for no other job. While an image update holds the queue,
+nothing starts before every running job ended.
 Unknown inputs never block the forecast; they are replaced by ``assumed_seconds``
 and every placement that depends on an assumption is flagged:
 
@@ -11,8 +13,8 @@ and every placement that depends on an assumption is flagged:
 * a queued job without an estimate runs ``assumed_seconds`` (``end_assumed``);
 * a GPU busy outside the harness (or with unknown activity) frees at
   ``now + assumed_seconds``;
-* a start that waits on an assumed release, or comes after an assumed start,
-  is ``start_assumed`` (and so is its end).
+* a start that waits on an assumed release, comes after an assumed start, or waits
+  for an image update (its duration is unknown), is ``start_assumed`` (and so is its end).
 
 Jobs that cannot be projected (worker offline, more GPUs than the worker has,
 or behind such a job) are placed at ``now`` with no GPUs and ``blocked`` set.
@@ -45,6 +47,8 @@ class Resources:
     online: bool
     gpu_indices: tuple[int, ...]
     external_busy: frozenset[int] = frozenset()
+    # An image update is pending: queued jobs start after every running job ended.
+    held: bool = False
 
 @dataclass(frozen=True)
 class Placement:
@@ -93,20 +97,25 @@ def project(
             if index in free:
                 free[index] = (end, end_assumed)
 
-    admission, admission_assumed = now, False
+    earliest = max((placement.end for placement in placements.values()), default=now) if resources.held else now
+    admission, admission_assumed = earliest, resources.held
     blocked = not resources.online
     for request in pending:
         known = _duration(request.expected_seconds)
         duration = known if known is not None else float(assumed_seconds)
+        if request.gpu_count == 0 and resources.online:
+            placements[request.job_id] = Placement(
+                earliest, earliest + duration, resources.held, resources.held or known is None, ()
+            )
+            continue
         pool = free if request.gpu_subset is None else {i: free[i] for i in request.gpu_subset if i in free}
         if blocked or request.gpu_count > len(pool):
             blocked = True
             placements[request.job_id] = Placement(now, now + duration, True, True, (), blocked=True)
             continue
-        count = max(request.gpu_count, 0)
         times = sorted(time for time, _ in pool.values())
-        start = max(admission, times[count - 1]) if count else admission
-        chosen = tuple(index for index in sorted(pool) if pool[index][0] <= start)[:count]
+        start = max(admission, times[request.gpu_count - 1])
+        chosen = tuple(index for index in sorted(pool) if pool[index][0] <= start)[: request.gpu_count]
         start_assumed = admission_assumed or any(free[index][1] for index in chosen)
         end_assumed = start_assumed or known is None
         end = start + duration

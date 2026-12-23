@@ -34,6 +34,7 @@ from ..views import storage_path_error, storage_path_ok
 from . import dispatch
 from . import jobs as jobs_service
 from . import leases as leases_service
+from . import worker_updates
 
 log = logging.getLogger(__name__)
 
@@ -86,7 +87,14 @@ class ReportPoolHost(_Report):
     oom_kill_count: int | None = Field(default=None, ge=0)
     pool_gpu_uuids: list[str] = Field(default_factory=list, max_length=64)
 
-ENVIRONMENT_FIELDS = ("local_volumes", "cache_path", "home_mounts", "overlay", "pool_host")
+class ReportActivity(_Report):
+    jobs: int = Field(ge=0)
+    sessions: int = Field(ge=0)
+
+ENVIRONMENT_FIELDS = (
+    "local_volumes", "cache_path", "home_mounts", "overlay", "pool_host",
+    "image_revision", "update_supported", "activity",
+)
 
 class WorkerReport(_Report):
     worker_id: str = Field(min_length=1, max_length=100)
@@ -110,6 +118,11 @@ class WorkerReport(_Report):
     home_mounts: list[str] | None = Field(default=None, max_length=256)
     overlay: ReportOverlay | None = None
     pool_host: ReportPoolHost | None = None
+    # Image updates (services/worker_updates.py); absent from older daemons.
+    image_revision: str | None = Field(default=None, max_length=64)
+    update_supported: bool = False
+    activity: ReportActivity | None = None
+    update_result: worker_updates.UpdateResult | None = None
 
 class RegisterResponse(BaseModel):
     worker_id: str
@@ -118,6 +131,7 @@ class RegisterResponse(BaseModel):
     status: str
     heartbeat_seconds: int = HEARTBEAT_SECONDS
     stop_requested: bool
+    update: worker_updates.UpdateOrder | None = None
 
 @dataclass(frozen=True)
 class Placement:
@@ -319,6 +333,7 @@ async def _register(
             )
         worker = await workers_repo.get_worker(tx, report.worker_id)
         assert worker is not None
+        update = await worker_updates.on_report(tx, worker, report.update_result, now=now)
     if failed_lease is not None:
         await leases_service.after_finish(deps, failed_lease)
         return RegisterResponse(
@@ -351,4 +366,5 @@ async def _register(
         group_id=worker["group_id"],
         status=worker["status"],
         stop_requested=worker["stop_requested"],
+        update=update,
     )
