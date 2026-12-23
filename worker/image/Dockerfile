@@ -16,9 +16,11 @@ RUN rm -f /etc/apt/sources.list.d/*nvidia* /etc/apt/sources.list.d/cuda* \
     && apt-get update -o Acquire::Retries=5 \
     && apt-get install -y --no-install-recommends \
         ca-certificates curl wget git openssh-client jq rsync file vim less \
-        python3 python3-pip python3-venv iproute2 procps \
+        python3 python3-pip python3-venv iproute2 procps bubblewrap \
         build-essential cmake ninja-build pkg-config ccache \
+        ripgrep fd-find unzip zstd rclone iputils-ping gh \
     && ln -sf /usr/bin/python3 /usr/bin/python \
+    && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
