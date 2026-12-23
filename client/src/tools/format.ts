@@ -1,12 +1,13 @@
 /** Human-readable renderings of API objects for agents (OMP and MCP). */
 import { isThisMachine } from "../machine.ts";
 import type {
-  InstallTokenView,
+  JobLogs,
   JobView,
   LeaseView,
   LocalVolume,
   NotebookView,
   QueueBoard,
+  QueuePreview,
   StorageView,
   TunnelView,
   UsageReport,
@@ -33,6 +34,13 @@ export function workerLabel(worker: WorkerView, localHash: string | null): strin
 }
 
 const NO_DATA = "no data yet";
+const MAX_COMMAND_CHARS = 2000;
+const MAX_LOG_CHARS = 20000;
+
+/** The server accepts this prefix wherever it takes a job ID. */
+function shortId(id: string): string {
+  return id.slice(0, 8);
+}
 
 function known(value: number | null | undefined): value is number {
   return typeof value === "number" && Number.isFinite(value);
@@ -60,7 +68,7 @@ function ramSummary(ram: WorkerView["ram"]): string {
 
 function gpuState(gpu: WorkerView["gpus"][number]): string {
   if (gpu.usable === true) return "free";
-  if (gpu.allocated_job_id) return `job=${gpu.allocated_job_id}`;
+  if (gpu.allocated_job_id) return `job=${shortId(gpu.allocated_job_id)}`;
   if (gpu.busy === true) return "busy";
   if (gpu.busy === null) return "activity unknown";
   return "not usable";
@@ -133,21 +141,26 @@ export function formatStorages(storages: StorageView[]): string {
   return storages.map((storage) => `${storage.name} id=${storage.id} at ${storage.container_path}: ${storage.description}`).join("\n");
 }
 
-export function formatJob(job: JobView): string {
+function jobLine(job: JobView, id: string): string {
   const gpus = job.gpu_count > 0 ? ` gpus=${job.gpu_count}${job.gpu_indices.length ? `[${job.gpu_indices.join(",")}]` : ""}` : " cpu";
   const position = job.queue_position === null ? "" : ` queue#${job.queue_position}`;
   const exit = job.exit_code === null ? "" : ` exit=${job.exit_code}`;
   const stop = job.stop_reason ? ` stop_reason=${job.stop_reason}` : "";
   const preempt = job.preemptible ? " [preemptible]" : "";
   const failure = job.failure_reason ? ` failure_reason=${job.failure_reason}` : "";
-  return `${job.name} id=${job.id} ${job.state}${preempt}${position}${gpus} worker=${job.worker_id}${exit}${stop}${failure}`;
+  const offline = known(job.worker_offline_since) ? ` (worker offline since ${time(job.worker_offline_since)})` : "";
+  return `${job.name} id=${id} ${job.state}${preempt}${position}${gpus} worker=${job.worker_id}${exit}${stop}${failure}${offline}`;
+}
+
+export function formatJob(job: JobView): string {
+  return jobLine(job, shortId(job.id));
 }
 
 
 export function formatJobDetail(job: JobView): string {
   return [
-    formatJob(job),
-    `command: ${job.command}`,
+    jobLine(job, job.id),
+    `command: ${job.command.length > MAX_COMMAND_CHARS ? `${job.command.slice(0, MAX_COMMAND_CHARS).toWellFormed()}… (cut)` : job.command}`,
     `cwd: ${job.cwd ?? "-"}  priority: ${job.priority}  expected: ${duration(job.expected_seconds)}`,
     `created ${time(job.created_at)}, started ${time(job.started_at)}, finished ${time(job.finished_at)}`,
   ].join("\n");
@@ -157,13 +170,45 @@ export function formatJobs(jobs: JobView[]): string {
   return jobs.length === 0 ? "No jobs." : jobs.map(formatJob).join("\n");
 }
 
+/**
+ * `next_offset` lies after the returned lines, so it never recovers dropped text.
+ * An `after` page is printed whole: the server limits it, and `truncated` means
+ * that more follows. Tail and follow output keeps its end.
+ */
+export function formatLogs(logs: JobLogs, request: { after?: number; follow?: boolean } = {}): string {
+  const { after, follow = false } = request;
+  let text = logs.lines.length ? logs.lines.join("\n") : "(no log lines)";
+  let note = "";
+  if (after !== undefined && !follow) {
+    if (logs.truncated) note = `(more output follows, continue with after=${logs.next_offset})\n`;
+  } else {
+    const cut = text.length > MAX_LOG_CHARS;
+    if (cut) text = text.slice(-MAX_LOG_CHARS).toWellFormed();
+    if (after !== undefined) {
+      if (cut || logs.truncated) note = `(earlier output dropped, read it with after=${after} and without follow_seconds)\n`;
+    } else if (cut) note = "(earlier output dropped, use a smaller tail, or after=0 without tail and follow_seconds to read from the start)\n";
+    else if (logs.truncated) note = "(earlier lines truncated)\n";
+  }
+  return `${note}${text}\nnext_offset=${logs.next_offset}`;
+}
+
+export function formatQueuePreview(preview: QueuePreview): string {
+  const lines = [`job=${shortId(preview.job_id)} from position ${preview.from_position} to ${preview.to_position} on worker ${preview.worker_id}`];
+  for (const impact of preview.impacts) {
+    const change = `${duration(Math.abs(impact.delay_seconds))} ${impact.delay_seconds > 0 ? "later" : "earlier"}`;
+    lines.push(`  job=${shortId(impact.job_id)} by ${impact.owner.username} starts ${change}`);
+  }
+  if (preview.impacts.length === 0) lines.push("  no expected start time changes");
+  return lines.join("\n");
+}
+
 export function formatQueue(board: QueueBoard): string {
   if (board.entries.length === 0) return `Queue of worker ${board.worker_id} is empty (revision ${board.revision}).`;
   const lines = [`Queue of worker ${board.worker_id}, revision ${board.revision}:`];
   for (const entry of board.entries) {
     const mine = entry.mine ? " (mine)" : "";
     lines.push(
-      `  ${entry.position === null ? "active" : `${entry.position}.`} ${entry.name} job=${entry.job_id} ${entry.state} by ${entry.owner.username}${mine}, ` +
+      `  ${entry.position === null ? "active" : `${entry.position}.`} ${entry.name} job=${shortId(entry.job_id)} ${entry.state} by ${entry.owner.username}${mine}, ` +
         `${entry.gpu_count} GPU, expected ${duration(entry.expected_seconds)}, eta ${time(entry.eta_start)}`,
     );
   }
@@ -181,7 +226,7 @@ export function formatLeases(leases: LeaseView[]): string {
 }
 
 export function formatTunnel(tunnel: TunnelView): string {
-  return `${tunnel.name} id=${tunnel.id} worker=${tunnel.worker_id} port ${tunnel.remote_port} → ${tunnel.origin} (agents: send Authorization: Bearer <WH API key>; browsers: open_tunnel)`;
+  return `${tunnel.name} id=${tunnel.id} worker=${tunnel.worker_id} port ${tunnel.remote_port} → ${tunnel.origin} (agents: send Authorization: Bearer <WH API key>; browsers: tunnel op=open)`;
 }
 
 export function formatTunnels(tunnels: TunnelView[]): string {
@@ -190,15 +235,11 @@ export function formatTunnels(tunnels: TunnelView[]): string {
 
 export function formatNotebook(notebook: NotebookView): string {
   const origin = notebook.origin ?? "none (tunnel gone)";
-  return `notebook id=${notebook.id} ${notebook.state} worker=${notebook.worker_id} job=${notebook.job_id} tunnel=${notebook.tunnel_id ?? "none"} origin=${origin} marimo_token=${notebook.marimo_token}`;
+  return `notebook id=${notebook.id} ${notebook.state} worker=${notebook.worker_id} job=${shortId(notebook.job_id)} tunnel=${notebook.tunnel_id ?? "none"} origin=${origin} marimo_token=${notebook.marimo_token}`;
 }
 
 export function formatNotebooks(notebooks: NotebookView[]): string {
   return notebooks.length === 0 ? "No notebooks." : notebooks.map(formatNotebook).join("\n");
-}
-
-export function formatInstallToken(token: InstallTokenView): string {
-  return `${token.kind} personal-worker installer (expires ${time(token.expires_at)}). Run on the target machine:\n${token.command}`;
 }
 
 function formatUsageRows(rows: Record<string, unknown>[]): string[] {

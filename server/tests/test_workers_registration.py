@@ -455,6 +455,34 @@ async def test_node_rebinding_with_active_job_or_other_owner_conflicts(
     assert (await workers_repo.get_worker(deps.db, old["worker_id"]))["tailnet_node_id"] == "node-1"
 
 
+async def test_node_rebinding_ends_active_jobs_of_the_offline_row(
+    deps: Deps, registration: httpx.AsyncClient, identities: Identities
+) -> None:
+    await identities.admin()
+    alice = await identities.user("alice")
+    deps.tailnet.identities[PEER] = node("tag:wh-worker-shared", node_id="node-1")
+    old, new = report(), report()
+    assert (await registration.post("/register", json=old)).status_code == 200
+    for job_id, state in (("j1", "running"), ("j2", "stopping")):
+        await deps.db.execute(
+            """INSERT INTO jobs (id, owner_user_id, actor_id, worker_id, worker_name, name, command,
+                   gpu_count, gpu_indices, state, priority, created_at)
+               VALUES (?, ?, 'test', ?, 'gpu1', 'j', 'true', 0, '[]', ?, 'normal', 1)""",
+            (job_id, alice["id"], old["worker_id"], state),
+        )
+    assert (await registration.post("/register", json=new)).status_code == 409
+    await deps.db.execute("UPDATE workers SET status='offline' WHERE id=?", (old["worker_id"],))
+    response = await registration.post("/register", json=new)
+    assert response.status_code == 200, response.text
+    jobs = await deps.db.fetchall("SELECT state, failure_reason FROM jobs ORDER BY id")
+    reason = "the worker returned under a new worker id"
+    assert [(job["state"], job["failure_reason"]) for job in jobs] == [("failed", reason), ("stopped", reason)]
+    events = await deps.db.fetchall("SELECT type FROM events WHERE user_id=? ORDER BY sequence", (alice["id"],))
+    assert [event["type"] for event in events] == ["job_failed", "job_stopped"]
+    assert (await workers_repo.get_worker(deps.db, old["worker_id"]))["tailnet_node_id"] is None
+    assert (await workers_repo.get_worker(deps.db, new["worker_id"]))["tailnet_node_id"] == "node-1"
+
+
 async def test_schema_rejects_two_rows_on_one_node(deps: Deps, identities: Identities) -> None:
     await identities.admin()
     shared = await groups_repo.get_group_by_tag(deps.db, "tag:wh-worker-shared")

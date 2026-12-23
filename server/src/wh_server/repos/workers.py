@@ -8,8 +8,6 @@ from typing import Any
 
 from ..database import Conn, Row, Transaction
 
-ACTIVE_JOB_STATES = ("starting", "running", "stopping")
-
 JSON_COLUMNS = (
     "tailnet_addresses", "tailnet_tags", "health_reasons", "gpus", "cpu", "ram", "disk", "environment",
 )
@@ -30,16 +28,9 @@ async def get_worker_by_node(conn: Conn, node_id: str) -> Row | None:
     row = await conn.fetchone("SELECT * FROM workers WHERE tailnet_node_id=?", (node_id,))
     return decode(row) if row else None
 
-async def count_active_jobs(conn: Conn, worker_id: str) -> int:
-    row = await conn.fetchone(
-        f"SELECT COUNT(*) AS n FROM jobs WHERE worker_id=? AND state IN ({','.join('?' * len(ACTIVE_JOB_STATES))})",
-        (worker_id, *ACTIVE_JOB_STATES),
-    )
-    return int(row["n"]) if row else 0
-
 async def supersede(tx: Transaction, worker_id: str, *, by_worker_id: str) -> None:
     """Retire a worker row whose Tailnet node re-registered under a new worker id: it drops the
-    node binding and goes offline; its jobs stay where they are (none is active, see registration)."""
+    node binding and goes offline; its queued jobs stay with it (none is active, see registration)."""
     await tx.execute(
         """UPDATE workers SET tailnet_node_id=NULL, status='offline', health_reasons=?
            WHERE id=?""",

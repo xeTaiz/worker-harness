@@ -5,8 +5,6 @@
 import { resolveConnection, type Connection } from "./config.ts";
 import { field } from "./json.ts";
 import type {
-  InstallTokenRequest,
-  InstallTokenView,
   JobCreate,
   JobLogs,
   JobState,
@@ -155,9 +153,6 @@ export class WhApi {
   listStorages(): Promise<StorageView[]> {
     return this.request("GET", "/storages");
   }
-  createPersonalInstallToken(body: InstallTokenRequest): Promise<InstallTokenView> {
-    return this.request("POST", "/workers/personal/install-tokens", { body });
-  }
 
   createJob(body: JobCreate): Promise<JobView> {
     return this.request("POST", "/jobs", { body });
@@ -174,8 +169,9 @@ export class WhApi {
   stopJob(id: string, reason?: string): Promise<JobView> {
     return this.request("POST", `/jobs/${encodeURIComponent(id)}/stop`, { body: reason === undefined ? {} : { reason } });
   }
-  getJobLogs(id: string, tail?: number): Promise<JobLogs> {
-    return this.request("GET", `/jobs/${encodeURIComponent(id)}/logs`, { query: { tail } });
+  /** `tail` and `after` exclude each other. */
+  getJobLogs(id: string, range: { tail?: number; after?: number } = {}): Promise<JobLogs> {
+    return this.request("GET", `/jobs/${encodeURIComponent(id)}/logs`, { query: range });
   }
 
   getQueue(workerId: string): Promise<QueueBoard> {

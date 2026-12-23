@@ -72,7 +72,7 @@ function job(state: JobView["state"], exit_code: number | null): JobView {
   return {
     id: "probe-job", worker_id: "pw-1", owner: { id: "u1", username: "alice" }, name: "probe", command: "", cwd: null,
     gpu_count: 0, gpu_indices: [], state, queue_position: null, priority: "normal", expected_seconds: null, submission_key: null,
-    created_at: 1, started_at: 1, finished_at: null, exit_code, stop_reason: null, lease_id: null,
+    created_at: 1, started_at: 1, finished_at: null, exit_code, stop_reason: null, lease_id: null, worker_offline_since: null,
   };
 }
 

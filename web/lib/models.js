@@ -2,12 +2,12 @@
 import { formatDuration, relativeTime } from "./format.js";
 
 const STOPPABLE_JOB_STATES = new Set(["queued", "starting", "running", "waiting_for_worker"]);
-const TERMINAL_JOB_STATES = new Set(["finished", "failed", "stopped", "lost"]);
+const TERMINAL_JOB_STATES = new Set(["finished", "failed", "stopped"]);
 const KIND_LABELS = { personal: "Personal", shared: "Shared", ephemeral: "Ephemeral", pool: "Pool" };
 const STATUS_TONES = { online: "ok", degraded: "warn", offline: "bad" };
 const JOB_TONES = {
   queued: "wait", waiting_for_worker: "wait", starting: "run", running: "run", stopping: "warn",
-  finished: "ok", failed: "bad", stopped: "muted", lost: "bad",
+  finished: "ok", failed: "bad", stopped: "muted",
 };
 
 export function kindBadge(kind) {

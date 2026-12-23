@@ -15,7 +15,7 @@
   traffic for the port there. No ``--base-url``: the tunnel origin serves marimo
   at ``/``.
 * State follows the job: queued/starting/waiting → ``starting``; running/stopping
-  → ``running``; finished/stopped → ``stopped``; failed/lost → ``failed``. A
+  → ``running``; finished/stopped → ``stopped``; failed → ``failed``. A
   terminal notebook's tunnel is closed. DELETE stops the job, closes the tunnel
   and removes the notebook.
 """
@@ -50,7 +50,6 @@ JOB_TO_NOTEBOOK_STATE = {
     "finished": "stopped",
     "stopped": "stopped",
     "failed": "failed",
-    "lost": "failed",
 }
 TERMINAL = frozenset({"stopped", "failed"})
 

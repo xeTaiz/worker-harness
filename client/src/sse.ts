@@ -128,6 +128,8 @@ export async function followEvents(api: WhApi, options: EventStreamOptions): Pro
 }
 
 export interface LogStreamOptions extends ReconnectOptions {
+  /** Byte offset to start after; the whole log when omitted. */
+  after?: number;
   onLine: (line: string) => Promise<void> | void;
 }
 
@@ -137,13 +139,14 @@ export interface LogStreamOptions extends ReconnectOptions {
  * after the line>` (CONTRACTS §4.4); a dropped connection — including a clean
  * close without `end` — resumes with `after=<last offset>` (also sent as
  * `Last-Event-ID`), and frames at or before that offset are not redelivered.
- * Keepalive comments are ignored by `readSse`.
+ * Keepalive comments are ignored by `readSse`. Resolves to the offset after the
+ * last delivered line (`after` when there was none).
  */
-export async function followJobLogs(api: WhApi, jobId: string, options: LogStreamOptions): Promise<void> {
+export async function followJobLogs(api: WhApi, jobId: string, options: LogStreamOptions): Promise<number | undefined> {
   const { signal } = options;
   const base = options.reconnectMs ?? 1000;
   let delay = base;
-  let offset: number | undefined;
+  let offset = options.after;
   while (!signal.aborted) {
     let ended = false;
     try {
@@ -166,14 +169,15 @@ export async function followJobLogs(api: WhApi, jobId: string, options: LogStrea
         if (id !== undefined) offset = id;
         delay = base;
       });
-      if (ended) return;
+      if (ended) return offset;
       throw new Error("Log stream closed before the job ended");
     } catch (error) {
-      if (signal.aborted) return;
+      if (signal.aborted) return offset;
       if (isPermanent(error)) throw error;
       options.onError?.(error);
     }
     await sleep(delay, signal);
     delay = Math.min(delay * 2, options.maxReconnectMs ?? 30_000);
   }
+  return offset;
 }

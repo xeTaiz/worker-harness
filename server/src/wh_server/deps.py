@@ -38,11 +38,6 @@ class Deps:
     clock: Clock = system_clock
     login_limiter: LoginRateLimiter = field(default_factory=LoginRateLimiter)
     tunnel_upstream: UpstreamResolver = tailnet_upstream
-    started_at: float = field(init=False)
-    """When this process started; worker silence before it is not counted."""
-
-    def __post_init__(self) -> None:
-        self.started_at = self.clock()
 
 
 def get_deps(request: Request) -> Deps:

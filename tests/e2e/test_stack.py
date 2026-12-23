@@ -382,7 +382,7 @@ const [workerId, cwd] = process.argv.slice(2);
 const job = await api.createJob({ worker_id: workerId, name: "e2e-hello", command: "echo hello; sleep 1; echo done", cwd });
 let current = job;
 const deadline = Date.now() + 30_000;
-while (!["finished", "failed", "stopped", "lost"].includes(current.state) && Date.now() < deadline) {
+while (!["finished", "failed", "stopped"].includes(current.state) && Date.now() < deadline) {
   await Bun.sleep(250);
   current = await api.getJob(job.id);
 }
@@ -458,11 +458,11 @@ def test_mcp_server_lists_the_personal_worker(world: World, personal: dict[str, 
         assert tools is not None and {t["name"] for t in tools["result"]["tools"]} == {"wh_read", "wh_dispatch"}
         call = mcp_call(process, lines, {
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-            "params": {"name": "wh_read", "arguments": {"action": "list_workers"}},
+            "params": {"name": "wh_read", "arguments": {"action": "workers"}},
         })
         assert call is not None and not call["result"].get("isError"), call
         details = call["result"]["structuredContent"]["details"]
-        assert [w["id"] for w in details] == [personal["id"]]
+        assert [w["id"] for w in details["workers"]] == [personal["id"]]
         text = call["result"]["content"][0]["text"]
         assert "alice-laptop" in text and "this machine" in text
     finally:

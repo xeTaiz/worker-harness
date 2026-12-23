@@ -97,7 +97,7 @@ if os.path.commonpath([root,os.path.realpath(probe)])!=root: raise SystemExit('p
 with open(probe) as f: sys.stdout.write(f.read(1024))
 `;
 
-const TERMINAL_JOB: Readonly<Record<string, true>> = { finished: true, failed: true, stopped: true, lost: true };
+const TERMINAL_JOB: Readonly<Record<string, true>> = { finished: true, failed: true, stopped: true };
 
 export interface WriteProbeOptions {
   api: StorageApi;

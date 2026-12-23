@@ -102,7 +102,7 @@ describe("workerCard", () => {
 describe("jobs", () => {
   test("only non-terminal jobs are stoppable", () => {
     expect(["queued", "starting", "running", "waiting_for_worker"].every((state) => isStoppable({ state }))).toBe(true);
-    expect(["stopping", "finished", "failed", "stopped", "lost"].some((state) => isStoppable({ state }))).toBe(false);
+    expect(["stopping", "finished", "failed", "stopped"].some((state) => isStoppable({ state }))).toBe(false);
   });
 
   test("partition orders live by creation and history by finish", () => {
@@ -110,7 +110,7 @@ describe("jobs", () => {
       { id: "old", state: "running", created_at: 1 },
       { id: "f1", state: "finished", created_at: 2, finished_at: 50 },
       { id: "new", state: "queued", created_at: 9 },
-      { id: "f2", state: "lost", created_at: 3, finished_at: 90 },
+      { id: "f2", state: "failed", created_at: 3, finished_at: 90 },
     ];
     const { live, done } = partitionJobs(jobs);
     expect(live.map((job) => job.id)).toEqual(["new", "old"]);
@@ -126,7 +126,7 @@ describe("jobs", () => {
   test("outcome prefers stop reason, then exit code", () => {
     expect(jobOutcome({ state: "stopped", stop_reason: "user", exit_code: 143 })).toBe("stopped: user");
     expect(jobOutcome({ state: "failed", exit_code: 2 })).toBe("exit 2");
-    expect(jobOutcome({ state: "lost", exit_code: null })).toBe("lost");
+    expect(jobOutcome({ state: "failed", exit_code: null })).toBe("failed");
     expect(jobOutcome({ state: "running", exit_code: null })).toBe("—");
   });
 });

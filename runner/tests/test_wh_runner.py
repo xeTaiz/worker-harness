@@ -241,6 +241,54 @@ def test_changed_boot_id_is_reported_lost(tmp_path):
     run("stop", str(jobdir), "--reason", "cleanup", "--grace", "1")
 
 
+def launch_pids(jobdir: Path) -> "list[int]":
+    """Live processes whose command line is ``... launch <jobdir>``."""
+    pids = []
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdigit():
+            try:
+                argv = (entry / "cmdline").read_bytes().split(b"\0")
+            except OSError:
+                continue
+            if b"launch" in argv and str(jobdir).encode() in argv:
+                pids.append(int(entry.name))
+    return pids
+
+def test_launch_that_died_before_runtime_is_lost(tmp_path):
+    """A launch.json of any runner version without a live launch process never starts."""
+    jobdir = make_job(tmp_path, "touch started")
+    (jobdir / "launch.json").write_text(json.dumps({"requested_at": 1.0}))
+    assert run("probe", str(jobdir))[0] == {"state": "lost"}
+    view, _ = run("launch", str(jobdir))  # launch.json stays exclusive
+    assert view["already_launched"] is True
+    assert run("probe", str(jobdir))[0] == {"state": "lost"}
+    assert not (tmp_path / "started").exists()
+
+@pytest.mark.parametrize("supervisor_dies", [False, True])
+def test_supervisor_without_runtime_is_starting_while_it_lives(tmp_path, supervisor_dies):
+    jobdir = make_job(tmp_path, "exit 0")
+    (jobdir / "env.json").unlink()
+    os.mkfifo(str(jobdir / "env.json"))  # the supervisor blocks here, before runtime.json
+    launcher = subprocess.Popen(
+        [sys.executable, str(RUNNER), "launch", str(jobdir)], stdout=subprocess.DEVNULL)
+    try:
+        wait_for(lambda: [pid for pid in launch_pids(jobdir) if pid != launcher.pid])
+        launcher.kill()  # e.g. the SSH session ended
+        launcher.wait()
+        assert run("probe", str(jobdir))[0] == {"state": "starting"}
+        if not supervisor_dies:
+            (jobdir / "env.json").write_text("{}")
+            assert wait_finished(jobdir)["result"]["exit_code"] == 0
+    finally:
+        while launch_pids(jobdir):
+            for pid in launch_pids(jobdir):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            time.sleep(0.05)
+    assert run("probe", str(jobdir))[0]["state"] == ("lost" if supervisor_dies else "finished")
+
 def test_missing_script_is_launch_failed(tmp_path):
     jobdir = make_job(tmp_path, "", script=False)
     view, code = run("launch", str(jobdir))

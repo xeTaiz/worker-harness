@@ -111,7 +111,6 @@ export type JobState =
   | "finished"
   | "failed"
   | "stopped"
-  | "lost"
   | "waiting_for_worker";
 
 export const JOB_STATES: readonly JobState[] = [
@@ -122,7 +121,6 @@ export const JOB_STATES: readonly JobState[] = [
   "finished",
   "failed",
   "stopped",
-  "lost",
   "waiting_for_worker",
 ];
 
@@ -168,11 +166,16 @@ export interface JobView {
   storages?: string[];
   failure_reason?: string | null;
   lease_id: string | null;
+  /** Last heartbeat of the worker while it is offline and the job is active, else null. */
+  worker_offline_since: number | null;
 }
 
 export interface JobLogs {
   lines: string[];
+  /** Lines were left out: earlier ones for `tail`, later ones for `after`. */
   truncated: boolean;
+  /** Byte offset after the last returned line; pass it as `after` to read on. */
+  next_offset: number;
 }
 
 export interface QueueEntry {
@@ -194,10 +197,16 @@ export interface QueueBoard {
   entries: QueueEntry[];
 }
 
-/** CONTRACTS names `QueuePreview` without fixing its fields; only `preview_id` is relied upon. */
 export interface QueuePreview {
   preview_id: string;
-  [field: string]: unknown;
+  worker_id: string;
+  job_id: string;
+  from_position: number;
+  to_position: number;
+  revision: number;
+  /** Jobs whose expected start changes; a negative delay means earlier. */
+  impacts: { job_id: string; owner: { username: string }; delay_seconds: number }[];
+  expires_at: number;
 }
 
 /** CONTRACTS fixes only the two top-level lists (gpu_seconds, cpu_job_seconds per row). */
@@ -281,20 +290,6 @@ export interface LeaseObservation {
   observed_at: number;
 }
 
-export interface InstallTokenRequest {
-  kind: "persistent" | "ephemeral";
-  ttl_seconds?: number;
-  lease?: LeaseSpec;
-}
-
-export interface InstallTokenView {
-  token: string;
-  command: string;
-  expires_at: number;
-  kind: "persistent" | "ephemeral";
-  group_id: string;
-}
-
 export interface TunnelCreate {
   worker_id: string;
   remote_port: number;
@@ -340,7 +335,6 @@ export type EventType =
   | "job_finished"
   | "job_failed"
   | "job_stopped"
-  | "job_lost"
   | "job_preempting"
   | "worker_ready"
   | "worker_degraded"

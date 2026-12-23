@@ -24,7 +24,7 @@ from ..services.jobs import JobCreate, JobUpdate
 router = APIRouter(prefix="/api/v1/jobs", tags=["jobs"])
 
 JobState = Literal[
-    "queued", "starting", "running", "stopping", "finished", "failed", "stopped", "lost", "waiting_for_worker"
+    "queued", "starting", "running", "stopping", "finished", "failed", "stopped", "waiting_for_worker"
 ]
 
 class StopRequest(BaseModel):
@@ -40,6 +40,13 @@ class LogStreamSettings:
 
 def get_log_stream_settings() -> LogStreamSettings:
     return LogStreamSettings()
+
+
+async def resolved_job_id(
+    job_id: str, principal: Principal = Depends(require_user), deps: Deps = Depends(get_deps)
+) -> str:
+    """The path's job id, which may be a unique prefix of 8-35 characters."""
+    return await jobs_service.resolve_job_id(deps.db, principal, job_id)
 
 @router.post("", status_code=201)
 async def submit(
@@ -63,20 +70,25 @@ async def list_jobs(
 
 @router.get("/{job_id}")
 async def get_job(
-    job_id: str, principal: Principal = Depends(require_user), deps: Deps = Depends(get_deps)
+    job_id: str = Depends(resolved_job_id),
+    principal: Principal = Depends(require_user),
+    deps: Deps = Depends(get_deps),
 ) -> dict[str, Any]:
     return await jobs_service.get_job(deps, principal, job_id)
 
 @router.patch("/{job_id}")
 async def update_job(
-    job_id: str, req: JobUpdate, principal: Principal = Depends(require_user), deps: Deps = Depends(get_deps)
+    req: JobUpdate,
+    job_id: str = Depends(resolved_job_id),
+    principal: Principal = Depends(require_user),
+    deps: Deps = Depends(get_deps),
 ) -> dict[str, Any]:
     return await jobs_service.update_job(deps, principal, job_id, req)
 
 @router.post("/{job_id}/stop")
 async def stop_job(
-    job_id: str,
     req: StopRequest | None = None,
+    job_id: str = Depends(resolved_job_id),
     principal: Principal = Depends(require_user),
     deps: Deps = Depends(get_deps),
 ) -> dict[str, Any]:
@@ -84,15 +96,21 @@ async def stop_job(
 
 @router.get("/{job_id}/logs")
 async def logs(
-    job_id: str,
-    tail: int = Query(default=200, ge=1, le=10000),
+    job_id: str = Depends(resolved_job_id),
+    tail: int | None = Query(default=None, ge=1, le=10000),
+    after: int | None = Query(default=None, ge=0),
     principal: Principal = Depends(require_user),
     deps: Deps = Depends(get_deps),
 ) -> dict[str, Any]:
-    return await jobs_service.job_logs(deps, principal, job_id, tail)
+    if tail is not None and after is not None:
+        raise ApiError(422, "INVALID_QUERY", "use either tail or after, not both")
+    return await jobs_service.job_logs(
+        deps, principal, job_id, tail=200 if tail is None else tail, after=after
+    )
 
 def _log_frame(line: bytes, cursor: int) -> str:
-    return f"event: log\nid: {cursor}\ndata: {line.decode(errors='replace')}\n\n"
+    text = runner_staging.collapse(line.decode(errors="replace"))
+    return f"event: log\nid: {cursor}\ndata: {text}\n\n"
 
 async def _log_stream(
     deps: Deps, job_id: str, settings: LogStreamSettings, start: int = 0
@@ -146,7 +164,7 @@ def _resume_cursor(after: int | None, last_event_id: str | None) -> int:
 
 @router.get("/{job_id}/logs/stream")
 async def stream_logs(
-    job_id: str,
+    job_id: str = Depends(resolved_job_id),
     after: int | None = Query(default=None, ge=0),
     last_event_id: str | None = Header(default=None),
     principal: Principal = Depends(require_user),

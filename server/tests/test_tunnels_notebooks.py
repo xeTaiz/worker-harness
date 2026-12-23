@@ -8,7 +8,7 @@ import json
 import shlex
 import uuid
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Any, get_args
 
 import httpx
 import pytest
@@ -24,7 +24,9 @@ from wh_server.deps import Deps
 from wh_server.repos import groups as groups_repo
 from wh_server.repos import jobs as jobs_repo
 from wh_server.repos import workers as workers_repo
+from wh_server.routers.jobs import JobState
 from wh_server.services import identity, proxy, runner_staging
+from wh_server.services.notebooks import JOB_TO_NOTEBOOK_STATE
 from wh_server.services.proxy import TUNNEL_COOKIE
 from wh_server.testing.fakes import FakeClock, FakeWorkerTransport
 
@@ -656,9 +658,10 @@ async def test_notebook_state_follows_job(
     notebook = (await control.post(NOTEBOOKS, headers=world["alice_key"], json={
         "worker_id": world["worker"], "cwd": "/data/proj",
     })).json()
-    await jobs_repo.update_job(deps.db, notebook["job_id"], {"state": "lost"})
+    await jobs_repo.update_job(deps.db, notebook["job_id"], {"state": "failed"})
     view = (await control.get(f"{NOTEBOOKS}/{notebook['id']}", headers=world["alice_key"])).json()
     assert view["state"] == "failed"
+    assert set(JOB_TO_NOTEBOOK_STATE) == set(get_args(JobState))
     assert (await control.get(TUNNELS, headers=world["alice_key"])).json() == []
     listed = (await control.get(NOTEBOOKS, headers=world["alice_key"])).json()
     assert [n["state"] for n in listed] == ["failed"]

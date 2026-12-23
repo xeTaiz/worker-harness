@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import uuid
-from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -274,16 +275,155 @@ async def test_list_jobs_own_and_admin_all(deps: Deps, control: httpx.AsyncClien
     everything = (await control.get(JOBS, headers=bearer(admin_token), params={"all": "true"})).json()
     assert sorted(j["owner"]["username"] for j in everything) == ["alice", "bob"]
 
+def shell_log(deps: Deps, job_id: str, tmp_path: Path) -> Path:
+    """Run log reads of the job in a real shell against the returned local file."""
+    log = tmp_path / "output.log"
+    remote = f"{HARNESS}/jobs/{job_id}/output.log"
+    transport: FakeWorkerTransport = deps.transport  # type: ignore[assignment]
+    original = transport.run
+
+    async def run(record: Any, command: str, **kwargs: Any) -> Any:
+        if remote not in command:
+            return await original(record, command, **kwargs)
+        done = subprocess.run(["bash", "-c", command.replace(remote, str(log))], capture_output=True, check=False)
+        return TransportResult(exit_code=done.returncode, stdout=done.stdout.decode(errors="replace"),
+                               stderr=done.stderr.decode(errors="replace"))
+
+    transport.run = run  # type: ignore[method-assign]
+    return log
+
+
 async def test_logs_tail(deps: Deps, control: httpx.AsyncClient, identities: Identities,
-                         setup: dict[str, Any]) -> None:
+                         setup: dict[str, Any], tmp_path: Path) -> None:
     worker = await add_worker(deps, group_id=setup["shared"])
     script_runner(deps, "launch", RUNNING)
     job = await submit(deps, setup["alice"], worker)
-    deps.transport.script("if [ -f", stdout="5\nline4\nline5\n")  # type: ignore[attr-defined]
+    log = shell_log(deps, job["id"], tmp_path)
     _, token = await identities.api_key(setup["alice"])
-    response = await control.get(f"{JOBS}/{job['id']}/logs", headers=bearer(token), params={"tail": 2})
-    assert response.json() == {"lines": ["line4", "line5"], "truncated": True}
-    assert "tail -n 2" in deps.transport.calls[-1].command  # type: ignore[attr-defined]
+    url = f"{JOBS}/{job['id']}/logs"
+
+    async def read(**params: int) -> dict[str, Any]:
+        response = await control.get(url, headers=bearer(token), params=params)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    assert await read() == {"lines": [], "truncated": False, "next_offset": 0}  # no log yet
+    log.write_bytes(b"line1\nline2\n\n10%\r50%\r100%\r\nl\xc3\xb6ss\x0b1\n")
+    assert await read(tail=2) == {"lines": ["100%", "löss\x0b1"], "truncated": True, "next_offset": 35}
+    assert await read() == {
+        "lines": ["line1", "line2", "", "100%", "löss\x0b1"], "truncated": False, "next_offset": 35,
+    }
+    both = await control.get(url, headers=bearer(token), params={"tail": 2, "after": 0})
+    assert both.status_code == 422
+    assert (await control.get(url, headers=bearer(token), params={"after": -1})).status_code == 422
+
+    # The unterminated line of a running job is shown, and read whole from next_offset later.
+    log.write_bytes(b"a\n5%\r7")
+    assert await read() == {"lines": ["a", "7"], "truncated": False, "next_offset": 2}
+    log.write_bytes(b"a\n5%\r70%\n")
+    assert await read(after=2) == {"lines": ["70%"], "truncated": False, "next_offset": 9}
+
+    # At most 1 MiB is read; the line cut by that limit is left out.
+    limit = runner_staging.LOG_TAIL_BYTES
+    log.write_bytes("ö".encode() * limit + b"\r\nend\n")
+    assert await read() == {"lines": ["end"], "truncated": True, "next_offset": 2 * limit + 6}
+    log.write_bytes("ö".encode() * limit + b"x")  # one endless line, cut inside a character
+    page = await read()
+    assert page["lines"] == ["ö" * (limit // 2 - 1) + "x"] and page["truncated"] is True
+
+
+async def test_failed_tail_does_not_skip_output(deps: Deps, setup: dict[str, Any]) -> None:
+    worker = await add_worker(deps, group_id=setup["shared"])
+    script_runner(deps, "launch", RUNNING)
+    job = await submit(deps, setup["alice"], worker)
+    deps.transport.script("if [ -f", exit_code=255, stdout="500\n")  # type: ignore[attr-defined]
+    page = await jobs_service.job_logs(deps, principal(setup["alice"]), job["id"], tail=200, after=None)
+    assert page == {"lines": [], "truncated": False, "next_offset": 0}
+
+
+async def test_logs_after_returns_every_line_once(
+    deps: Deps, control: httpx.AsyncClient, identities: Identities, setup: dict[str, Any], tmp_path: Path
+) -> None:
+    worker = await add_worker(deps, group_id=setup["shared"])
+    script_runner(deps, "launch", RUNNING)
+    job = await submit(deps, setup["alice"], worker)
+    log = shell_log(deps, job["id"], tmp_path)
+    _, token = await identities.api_key(setup["alice"])
+
+    async def read_all(offset: int) -> tuple[list[str], int]:
+        lines: list[str] = []
+        while True:
+            page = (await control.get(f"{JOBS}/{job['id']}/logs", headers=bearer(token),
+                                      params={"after": offset})).json()
+            assert page["next_offset"] > offset or not page["truncated"]
+            lines += page["lines"]
+            offset = page["next_offset"]
+            if not page["truncated"]:
+                return lines, offset
+
+    expected = [f"zeile {i} äöü€😀" for i in range(6000)]
+    data = "".join(f"{line}\n" for line in expected).encode()
+    assert len(data) > 2 * runner_staging.LOG_CHUNK_BYTES
+    log.write_bytes(data + b"par")
+    first, offset = await read_all(0)
+    assert first == expected and offset == len(data)  # the partial line is held back
+    assert await read_all(offset) == ([], offset)
+    log.write_bytes(data + b"partial\nlast")
+    second, offset = await read_all(offset)
+    assert second == ["partial"]
+
+    script_runner(deps, "probe", finished(0), job["id"])
+    await reconcile.reconcile_once(deps)
+    assert await read_all(offset) == (["last"], offset + 4)
+    assert await read_all(offset + 4) == ([], offset + 4)
+
+    # A line longer than a chunk arrives in pieces cut between characters.
+    long_line = "x" + "€" * 50_000
+    log.write_bytes(long_line.encode() + b"\nnext\n")
+    pieces, offset = await read_all(0)
+    assert "".join(pieces[:-1]) == long_line and pieces[-1] == "next"
+    assert offset == len(long_line.encode()) + 6
+
+
+async def test_job_id_prefixes(
+    deps: Deps, control: httpx.AsyncClient, identities: Identities, setup: dict[str, Any]
+) -> None:
+    worker = await add_worker(deps, group_id=setup["shared"], gpus=0)
+    ids = {
+        "a1": "abcdef01-0000-4000-8000-000000000001",
+        "a2": "abcdef01-0000-4000-8000-000000000002",
+        "b1": "abcdef01-1111-4000-8000-000000000003",
+        "b2": "12345678-0000-4000-8000-000000000004",
+    }
+    for key, job_id in ids.items():
+        job = await submit(deps, setup["alice" if key[0] == "a" else "bob"], worker, gpu_count=1)
+        await deps.db.execute("UPDATE jobs SET id=? WHERE id=?", (job_id, job["id"]))
+    tokens = {name: (await identities.api_key(setup[name]))[1] for name in ("alice", "bob", "admin")}
+
+    async def get(name: str, ref: str) -> tuple[int, str]:
+        response = await control.get(f"{JOBS}/{ref}", headers=bearer(tokens[name]))
+        body = response.json()
+        return response.status_code, body["id"] if response.status_code == 200 else body["detail"]["code"]
+
+    assert await get("alice", "abcdef01") == (409, "AMBIGUOUS_JOB_ID")
+    assert await get("alice", ids["a1"]) == (200, ids["a1"])
+    # Other users' jobs neither match nor make a prefix ambiguous.
+    assert await get("bob", "abcdef01") == (200, ids["b1"])
+    assert await get("alice", "12345678") == (404, "NOT_FOUND")
+    assert await get("alice", ids["b1"][:35]) == (404, "NOT_FOUND")
+    assert await get("alice", ids["b1"]) == (404, "NOT_FOUND")
+    assert await get("admin", "12345678") == (200, ids["b2"])
+    assert await get("admin", "abcdef01") == (409, "AMBIGUOUS_JOB_ID")
+    assert await get("bob", "1234567") == (404, "NOT_FOUND")  # too short
+
+    headers = bearer(tokens["bob"])
+    edited = await control.patch(f"{JOBS}/12345678", headers=headers, json={"name": "renamed"})
+    assert edited.status_code == 200 and edited.json()["name"] == "renamed"
+    assert (await control.get(f"{JOBS}/12345678/logs", headers=headers)).status_code == 200
+    stopped = await control.post(f"{JOBS}/12345678/stop", headers=headers)
+    assert stopped.status_code == 200 and stopped.json()["id"] == ids["b2"]
+    stream = await control.get(f"{JOBS}/12345678/logs/stream", headers=headers)
+    assert stream.text == "event: end\ndata: stopped\n\n"
 
 async def test_log_stream_emits_lines_until_finished(deps: Deps, control: httpx.AsyncClient,
                                                      identities: Identities, setup: dict[str, Any]) -> None:
@@ -294,10 +434,10 @@ async def test_log_stream_emits_lines_until_finished(deps: Deps, control: httpx.
     job = await submit(deps, setup["alice"], worker)
     script_runner(deps, "probe", finished(0), job["id"])
     await reconcile.reconcile_once(deps)
-    deps.transport.script("if [ -f", stdout=base64.b64encode(b"a\nb\n").decode())  # type: ignore[attr-defined]
+    deps.transport.script("if [ -f", stdout=base64.b64encode(b"a\n1%\r9%\r\n").decode())  # type: ignore[attr-defined]
     _, token = await identities.api_key(setup["alice"])
     response = await control.get(f"{JOBS}/{job['id']}/logs/stream", headers=bearer(token))
-    assert response.text == "event: log\nid: 2\ndata: a\n\nevent: log\nid: 4\ndata: b\n\nevent: end\ndata: finished\n\n"
+    assert response.text == "event: log\nid: 2\ndata: a\n\nevent: log\nid: 9\ndata: 9%\n\nevent: end\ndata: finished\n\n"
 
 # ── Reconcile ─────────────────────────────────────────────────────────
 
@@ -307,7 +447,7 @@ async def test_log_stream_emits_lines_until_finished(deps: Deps, control: httpx.
         (finished(0), "finished", "job_finished"),
         (finished(3), "failed", "job_failed"),
         (finished(None, "gpu_idle_timeout"), "stopped", "job_stopped"),
-        ({"state": "lost", "runtime": RUNNING["runtime"]}, "lost", "job_lost"),
+        ({"state": "lost", "runtime": RUNNING["runtime"]}, "failed", "job_failed"),
     ],
 )
 async def test_reconcile_transitions(
@@ -320,9 +460,14 @@ async def test_reconcile_transitions(
     await reconcile.reconcile_once(deps)
     row = await jobs_repo.get_job(deps.db, job["id"])
     assert row["state"] == state
-    if state == "failed":
-        assert row["exit_code"] == 3
     events = await events_of(deps, setup["alice"])
+    if probe["state"] == "lost":
+        reason = "runner supervisor is gone without a result"
+        assert row["failure_reason"] == reason and row["finished_at"] == deps.clock()
+        details = json.loads(events[-1]["details"])
+        assert details["error"] == details["failure_reason"] == reason
+    elif state == "failed":
+        assert row["exit_code"] == 3
     assert [e["type"] for e in events] == ["job_started", event]
     assert events[-1]["recipient"] == "r1" and events[-1]["job_id"] == job["id"]
     assert await jobs_repo.allocated_gpus(deps.db, worker) == {}
@@ -330,31 +475,70 @@ async def test_reconcile_transitions(
     await reconcile.reconcile_once(deps)
     assert len(await events_of(deps, setup["alice"])) == 2
 
-async def test_offline_worker_jobs_lost_after_grace(deps: Deps, clock: FakeClock, setup: dict[str, Any]) -> None:
+async def test_process_gone_after_stop_request_is_stopped(deps: Deps, setup: dict[str, Any]) -> None:
     worker = await add_worker(deps, group_id=setup["shared"])
     script_runner(deps, "launch", RUNNING)
     job = await submit(deps, setup["alice"], worker)
-    await deps.db.execute("UPDATE workers SET status='offline' WHERE id=?", (worker,))
-    clock.advance(120 + 300)
+    await jobs_service.stop_job(deps, principal(setup["alice"]), job["id"], None)
+    script_runner(deps, "probe", {"state": "lost", "runtime": RUNNING["runtime"]}, job["id"])
     await reconcile.reconcile_once(deps)
-    assert (await jobs_repo.get_job(deps.db, job["id"]))["state"] == "running"
-    clock.advance(400)
-    await reconcile.reconcile_once(deps)
-    assert (await jobs_repo.get_job(deps.db, job["id"]))["state"] == "lost"
-    assert (await events_of(deps, setup["alice"]))[-1]["type"] == "job_lost"
+    row = await jobs_repo.get_job(deps.db, job["id"])
+    assert row["state"] == "stopped" and row["stop_reason"] == "user_requested"
+    assert row["failure_reason"] == "runner supervisor is gone without a result"
+    assert (await events_of(deps, setup["alice"]))[-1]["type"] == "job_stopped"
 
-async def test_silence_before_server_start_does_not_count(deps: Deps, clock: FakeClock, setup: dict[str, Any]) -> None:
-    worker = await add_worker(deps, group_id=setup["shared"])
+
+@pytest.mark.parametrize(("probe", "state"), [(RUNNING, "running"), (finished(0), "finished")])
+async def test_offline_worker_keeps_jobs_until_it_returns(
+    deps: Deps, clock: FakeClock, setup: dict[str, Any], probe: dict[str, Any], state: str
+) -> None:
+    worker = await add_worker(deps, group_id=setup["shared"], gpus=1)
     script_runner(deps, "launch", RUNNING)
-    job = await submit(deps, setup["alice"], worker)
-    clock.advance(3600)  # server outage: no heartbeats could arrive
-    restarted = replace(deps)
+    alice = principal(setup["alice"])
+    job = await submit(deps, setup["alice"], worker, gpu_count=1)
+    queued = await submit(deps, setup["bob"], worker, gpu_count=1)
+    assert job["worker_offline_since"] is None
+    last_heartbeat = clock()
+    clock.advance(3600)
+    async with deps.db.transaction() as tx:
+        await workers_service.mark_stale_workers_offline(tx, now=clock())
+    script_runner(deps, "probe", probe, job["id"])
+    await reconcile.reconcile_once(deps)
+    view = await jobs_service.get_job(deps, alice, job["id"])
+    assert view["state"] == "running" and view["worker_offline_since"] == last_heartbeat
+    assert await jobs_repo.allocated_gpus(deps.db, worker) == {0: job["id"]}
+    waiting = await jobs_service.get_job(deps, principal(setup["bob"]), queued["id"])
+    assert waiting["state"] == "queued" and waiting["worker_offline_since"] is None
+
+    async with deps.db.transaction() as tx:
+        await workers_repo.record_registration(tx, worker, fields={"status": "online"}, now=clock())
+    await reconcile.reconcile_once(deps)
+    view = await jobs_service.get_job(deps, alice, job["id"])
+    assert view["state"] == state and view["worker_offline_since"] is None
+
+
+@pytest.mark.parametrize(("lease_state", "state"), [("ready", "running"), ("ended", "failed")])
+async def test_offline_lease_worker_ends_jobs_only_with_its_lease(
+    deps: Deps, setup: dict[str, Any], lease_state: str, state: str
+) -> None:
+    alice = setup["alice"]
+    personal = await groups_repo.get_personal_group(deps.db, alice["id"])
+    worker = await add_worker(deps, group_id=personal["id"], kind="ephemeral", owner=alice["id"], gpus=1)
+    now = deps.clock()
+    await deps.db.execute(
+        """INSERT INTO leases (id, worker_id, owner_user_id, launcher, request_id, spec, token_hash,
+                               state, created_at, updated_at, expires_at)
+           VALUES ('l1', ?, ?, 'local', 'r', '{}', 'h', ?, ?, ?, ?)""",
+        (worker, alice["id"], lease_state, now, now, now + 3600),
+    )
+    script_runner(deps, "launch", RUNNING)
+    job = await submit(deps, alice, worker, gpu_count=1)
     await deps.db.execute("UPDATE workers SET status='offline' WHERE id=?", (worker,))
-    await reconcile.reconcile_once(restarted)
-    assert (await jobs_repo.get_job(deps.db, job["id"]))["state"] == "running"
-    clock.advance(120 + 600)
-    await reconcile.reconcile_once(restarted)
-    assert (await jobs_repo.get_job(deps.db, job["id"]))["state"] == "lost"
+    await reconcile.reconcile_once(deps)
+    row = await jobs_repo.get_job(deps.db, job["id"])
+    assert row["state"] == state
+    assert row["failure_reason"] == (None if state == "running" else "the allocation ended")
+    assert len(await jobs_repo.allocated_gpus(deps.db, worker)) == (1 if state == "running" else 0)
 
 # ── Leases' waiting jobs ──────────────────────────────────────────────
 
@@ -425,6 +609,21 @@ async def test_idle_handoff_requires_waiting_gpu_work(deps: Deps, clock: FakeClo
     row = await jobs_repo.get_job(deps.db, job["id"])
     assert row["state"] == "stopped" and row["stop_reason"] == "gpu_idle_timeout"
     assert (await jobs_repo.get_job(deps.db, waiting["id"]))["state"] == "running"
+
+async def test_outage_does_not_count_as_idle_time(deps: Deps, clock: FakeClock, setup: dict[str, Any]) -> None:
+    worker, job = await _idle_setup(deps, setup, kind="shared")
+    await submit(deps, setup["bob"], worker, gpu_count=1)
+    await reconcile.reconcile_once(deps)
+    clock.advance(3600)
+    await deps.db.execute("UPDATE workers SET status='offline' WHERE id=?", (worker,))
+    await reconcile.reconcile_once(deps)
+    await deps.db.execute("UPDATE workers SET status='online' WHERE id=?", (worker,))
+    await reconcile.reconcile_once(deps)
+    assert (await jobs_repo.get_job(deps.db, job["id"]))["state"] == "running"
+    clock.advance(600)
+    await reconcile.reconcile_once(deps)
+    assert (await jobs_repo.get_job(deps.db, job["id"]))["state"] == "stopped"
+
 
 async def test_idle_timer_resets_on_activity(deps: Deps, clock: FakeClock, setup: dict[str, Any]) -> None:
     worker, job = await _idle_setup(deps, setup, kind="shared")

@@ -9,10 +9,12 @@ from typing import Any
 from ..database import Conn, Row, Transaction
 
 ACTIVE_STATES = ("starting", "running", "stopping")
-TERMINAL_STATES = ("finished", "failed", "stopped", "lost")
+TERMINAL_STATES = ("finished", "failed", "stopped")
 
-_SELECT = """SELECT j.*, u.username AS owner_username FROM jobs AS j
-             JOIN users AS u ON u.id = j.owner_user_id"""
+_SELECT = """SELECT j.*, u.username AS owner_username, w.status AS worker_status,
+                    w.last_heartbeat AS worker_last_heartbeat
+             FROM jobs AS j JOIN users AS u ON u.id = j.owner_user_id
+             LEFT JOIN workers AS w ON w.id = j.worker_id"""
 
 _JSON_JOB_COLUMNS = ("gpu_indices", "storages")
 
@@ -39,6 +41,18 @@ async def insert_job(tx: Transaction, fields: dict[str, Any]) -> None:
 async def get_job(conn: Conn, job_id: str) -> Row | None:
     row = await conn.fetchone(f"{_SELECT} WHERE j.id=?", (job_id,))
     return _decode(row) if row else None
+
+async def ids_with_prefix(conn: Conn, prefix: str, *, owner_user_id: str | None, limit: int) -> list[str]:
+    """Ids starting with ``prefix`` (lowercase hex and dashes), sorted; ``owner_user_id=None`` searches all."""
+    owned = "" if owner_user_id is None else "AND owner_user_id=?"
+    owner = () if owner_user_id is None else (owner_user_id,)
+    # "g" sorts after every character of an id, so the range is exactly the prefix and uses the primary key.
+    rows = await conn.fetchall(
+        f"SELECT id FROM jobs WHERE id>=? AND id<? {owned} ORDER BY id LIMIT ?",
+        (prefix, prefix + "g", *owner, limit),
+    )
+    return [row["id"] for row in rows]
+
 
 async def get_by_submission_key(conn: Conn, owner_user_id: str, submission_key: str) -> Row | None:
     row = await conn.fetchone(

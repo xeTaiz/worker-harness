@@ -179,7 +179,7 @@ Ephemeral registration without a valid lease token: 401 `LEASE_TOKEN_REQUIRED` /
 | GET `/jobs/{id}` | owner/admin | → `JobView` |
 | PATCH `/jobs/{id}` | owner | `{name?, expected_seconds?, priority?}` (queued only) → `JobView` |
 | POST `/jobs/{id}/stop` | owner | `{reason?}` → `JobView` |
-| GET `/jobs/{id}/logs` | owner/admin | `?tail=200` → `{lines: [str], truncated}` |
+| GET `/jobs/{id}/logs` | owner/admin | `?tail=200` or `?after=<byte offset>` (both: 422 `INVALID_QUERY`) → `{lines: [str], truncated, next_offset}` |
 | GET `/jobs/{id}/logs/stream` | owner/admin | `?after=<byte offset>` or `Last-Event-ID`; SSE `event: log`, `id: <byte offset after the line>`, data = one complete line; keepalive comment every 15 s; final `event: end`, data = terminal job state |
 | GET `/workers/{id}/queue` | visible worker | → `QueueBoard` |
 | POST `/workers/{id}/queue/preview` | see rules | `{job_id, to_position}` → `QueuePreview` |
@@ -192,8 +192,11 @@ Ephemeral registration without a valid lease token: 401 `LEASE_TOKEN_REQUIRED` /
 Pool workers require `pool_enabled` (else 409 `POOL_DISABLED`) and non-empty `storages` all observed on the worker (else 422 `MISSING_STORAGE`); non-pool workers reject non-empty `storages` with 422 `STORAGES_POOL_ONLY`. Every job on a pool worker gets `preemptible: true`, `WH_PREEMPTIBLE=1`, and `WH_PREEMPT_GRACE=60`. Preemption stops pool jobs with `stop_reason: "preempted"` and 60 s grace (triggered by owner host activity, paired personal GPU job submission, or `pool_enabled: false`). Tunnels and notebooks on pool workers return 409 `POOL_UNSUPPORTED`.
 CPU job on an offline or never-registered worker: 409 `WORKER_UNAVAILABLE`.
 `gpu_count == 0` starts immediately (or queues on a paused pool worker); `> 0` enters the worker FIFO.
-`JobView {id, worker_id, owner: {id, username}, name, command, cwd, gpu_count, gpu_indices, state, queue_position, priority, expected_seconds, submission_key, created_at, started_at, finished_at, exit_code, stop_reason, preemptible, storages, failure_reason, lease_id}`.
-States: `queued`, `starting`, `running`, `stopping`, `finished`, `failed`, `stopped`, `lost`, `waiting_for_worker` (lease initial job only).
+`JobView {id, worker_id, owner: {id, username}, name, command, cwd, gpu_count, gpu_indices, state, queue_position, priority, expected_seconds, submission_key, created_at, started_at, finished_at, exit_code, stop_reason, preemptible, storages, failure_reason, lease_id, worker_offline_since}`.
+States: `queued`, `starting`, `running`, `stopping`, `finished`, `failed`, `stopped`, `waiting_for_worker` (lease initial job only).
+Jobs on an offline worker keep their state and GPUs and are probed again when it returns; `worker_offline_since` is the worker's last heartbeat while the job is active and the worker is offline, else null. When the worker's lease has ended, its active jobs end. A job that ends without a result (process gone, job directory missing, allocation ended) is `failed`, or `stopped` when a stop was requested, with a `failure_reason`; jobs are never restarted automatically.
+`{id}` in the `/jobs/{id}` paths may be a prefix of 8-35 characters that is unique among the caller's jobs (admins: all jobs). Several matches: 409 `AMBIGUOUS_JOB_ID`.
+Logs: `next_offset` (raw bytes) is the `after` of the next read. `tail` reads at most the last 1 MiB, `truncated` = earlier output exists; the unterminated last line of an unfinished job is included, and `next_offset` is its start. `after` returns the complete lines of one 64 KiB chunk, `truncated` = the chunk was full, read again; a full chunk without a newline counts as one line, and an unterminated last line is returned only when the job is terminal. Of a line redrawn with carriage returns, logs and stream return the last non-empty segment.
 `QueueBoard {worker_id, revision, entries: [{job_id, position, owner: {username}, name, gpu_count, expected_seconds, eta_start, eta_assumed, state, mine}]}` (others' entries: no command; active jobs have `position: null`, `eta_start = started_at`, `eta_assumed: false`; queued `eta_start` is the `JobBoard` projection's `start`, `null` when the worker is offline or the job cannot be projected; `eta_assumed` = the projection's `start_assumed`).
 `QueuePreview {preview_id, worker_id, job_id, from_position, to_position, revision, impacts: [{job_id, owner: {username}, delay_seconds}], expires_at}` (only jobs whose projected start changes; projected with the `JobBoard` rules).
 `JobBoard`, the per-GPU timeline (`GET /board`). Optional auth: anonymous callers see shared workers of
@@ -268,7 +271,7 @@ returns JSON `[Event]` and closes. Only the caller's events; `recipient` filters
 to events tagged with that sub-address (events without a recipient are always
 included).
 `Event {sequence, type, worker_id, job_id, lease_id, recipient, details, created_at}`.
-Types: `job_started`, `job_finished`, `job_failed`, `job_stopped`, `job_lost`,
+Types: `job_started`, `job_finished`, `job_failed`, `job_stopped`,
 `job_preempting`, `worker_ready`, `worker_degraded`, `lease_failed`, `lease_ended`, `checkpoint_requested`.
 
 ### 4.7 Tunnels and notebooks (stage 1: HTTP/WebSocket proxy on isolated origins)
@@ -309,7 +312,9 @@ Server: WhoIs(peer IP) → tags decide kind/group:
 `tag:wh-worker-<group>` → shared/named; `tag:wh-personal-<username>` → personal;
 `tag:wh-ephemeral` → requires valid lease token, group = owner's personal.
 No identity or no matching tag → 403 `UNKNOWN_NODE`. A `worker_id` bound to a
-different `node_id` → 409 `IDENTITY_CONFLICT`.
+different `node_id` → 409 `IDENTITY_CONFLICT`. A node that returns under a new `worker_id`
+(same kind, group and owner) supersedes its old worker row: 409 `IDENTITY_CONFLICT` while the
+old row is not offline and has active jobs; once it is offline, those jobs end.
 
 Response `{worker_id, kind, group_id, status, heartbeat_seconds: 30, stop_requested: bool}`.
 `status` is `degraded` when a required storage of the group is missing or reported at a path other than `/data/<storage name>` (reason `storage <name> at <path>, expected /data/<name>`), or the daemon reported a startup error. Unknown markers and optional storages at wrong paths are never degrading (§4.3).
@@ -340,7 +345,7 @@ Commands (all print one JSON object to stdout, exit 0 unless the command itself 
 | Command | Behavior |
 | --- | --- |
 | `launch <jobdir>` | detaches (double fork, new session), becomes subreaper, writes `runtime.json`, runs `script.sh`; returns after `runtime.json` exists or `launch_error.json` was written |
-| `probe <jobdir>` | `{state: absent|starting|running|finished|lost|launch_failed, runtime?, result?}`; `lost` = runtime present, process gone or boot changed, no result |
+| `probe <jobdir>` | `{state: absent|starting|running|finished|lost|launch_failed, runtime?, result?}`; `lost` = launched, but no process that runs or can still start the job is left (or boot changed), no result; without `runtime` when it died before `runtime.json` |
 | `stop <jobdir> --reason R --grace S` | TERM to the whole tree, KILL after S; sticky; result records `stop_reason` |
 | `signal <jobdir> --name checkpoint` | USR1 to the job's process group |
 
@@ -479,12 +484,12 @@ writes nothing when the policy is up to date. `wh-server sync-policy` runs
   `{"orchestrator_url"}`.
 - One API module (`client/src/api.ts`) used by the OMP extension
   (`client/src/extension/`) and the MCP server (`client/src/mcp/`).
-- Tools: `wh_read` (list_workers, get_worker, list_storages, list_jobs, get_job,
-  get_job_logs, get_queue, list_leases, list_tunnels, list_notebooks, get_usage)
-  and `wh_dispatch` (run_job, set_pool, stop_job, update_job, preview_queue_move,
-  commit_queue_move, add_tunnel, remove_tunnel, open_tunnel, start_notebook, stop_notebook,
-  create_lease_install, cluster_submit). Slash command `/wh-pool [on|off|status]` toggles or
-  inspects this machine's pool worker.
+- Tools: `wh_read` (logs, jobs, workers) and `wh_dispatch` (run, stop, move, tunnel,
+  notebook, cluster_submit). `tunnel` takes `op` list, add, open or remove; `notebook`
+  takes `op` list, start or stop. `move` edits a queued job and previews `to_position`;
+  `confirm: true` commits the move. `worker` parameters accept ID, name or hostname
+  (case-insensitive). Slash commands: `/wh-usage` shows usage, `/wh-pool [on|off|status]`
+  toggles or inspects this machine's pool worker, `/cluster-add` adds a Slurm cluster.
 - "This machine": sha256 hex of `/etc/machine-id` contents (trimmed) equals a
   personal or pool worker's `machine_id_hash` → labelled `this machine`.
 - Slurm client state: `${XDG_STATE_HOME:-~/.local/state}/worker-harness/slurm/`,

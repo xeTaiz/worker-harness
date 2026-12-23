@@ -1,14 +1,14 @@
-"""Reconciliation pass: runner probes, lost workers, GPU idle handoff, queue dispatch.
+"""Reconciliation pass: runner probes, ended allocations, GPU idle handoff, queue dispatch.
 
 * Active jobs (``starting``/``running``/``stopping``) on reachable workers are
   probed by job id; only a runner ``result.json`` with ``descendants_exited``
   finishes a job (``finished``/``failed`` by exit code, ``stopped`` with a stop
-  reason). Probe ``lost`` makes the job ``lost``; ``launch_failed`` fails it; an
+  reason). Probe ``lost`` (process gone, no result) and ``launch_failed`` fail it; an
   ``absent`` job directory of a ``starting`` job is (re)launched (the runner's
   exclusive ``launch.json`` makes that idempotent). A failed probe or a
   ``starting`` reply changes nothing: an ambiguous launch keeps its GPU claim.
-* Jobs on a worker that has been offline for ``LOST_AFTER_OFFLINE_SECONDS``
-  beyond the offline threshold become ``lost``; earlier they are left alone.
+* Jobs on an offline worker keep their state and GPUs; the probe continues when
+  the worker returns. The worker of a finished lease cannot return: its jobs end.
 * GPU idle handoff (ARCHITECTURE §9), ``shared`` workers only: a running GPU
   job whose GPUs all report valid telemetry with no workload process and 0 %
   utilization is idle; idle for ``GPU_IDLE_SECONDS`` while a GPU job is queued
@@ -24,6 +24,7 @@ import logging
 from ..database import Row
 from ..deps import Deps
 from ..repos import jobs as jobs_repo
+from ..repos import leases as leases_repo
 from ..repos import queue as queue_repo
 from ..repos import workers as workers_repo
 from . import dispatch, gpu_eligibility, runner_staging
@@ -33,22 +34,9 @@ from . import workers as workers_service
 log = logging.getLogger(__name__)
 
 PASS_INTERVAL_SECONDS = 10.0
-LOST_AFTER_OFFLINE_SECONDS = 600.0
 GPU_IDLE_SECONDS = 600.0
 GPU_IDLE_REASON = "gpu_idle_timeout"
 PROBE_TIMEOUT = 30.0
-
-def worker_lost(worker: Row, now: float, started_at: float) -> bool:
-    """Offline for ``LOST_AFTER_OFFLINE_SECONDS`` after the offline threshold passed.
-
-    Silence counts from ``started_at`` at the earliest: heartbeats could not
-    arrive while the server was down.
-    """
-    if worker["status"] != "offline":
-        return False
-    last = worker["last_heartbeat"]
-    since = started_at if last is None else max(last, started_at)
-    return now - since >= workers_service.OFFLINE_AFTER_SECONDS + LOST_AFTER_OFFLINE_SECONDS
 
 async def probe_job(deps: Deps, job: Row) -> None:
     worker = await workers_service.get_worker_record(deps.db, job["worker_id"])
@@ -74,9 +62,9 @@ async def probe_job(deps: Deps, job: Row) -> None:
             await dispatch.request_stop(deps, job, reason, grace=grace)
     elif state == "finished":
         if not await dispatch.apply_result(deps, job, reply.view):
-            await dispatch.mark_lost(deps, job, "result without proof that descendants exited")
+            await dispatch.fail_job(deps, job, "result without proof that descendants exited")
     elif state == "lost":
-        await dispatch.mark_lost(deps, job, "runner supervisor is gone without a result")
+        await dispatch.fail_job(deps, job, "runner supervisor is gone without a result")
     elif state == "launch_failed":
         launch_error = reply.view.get("launch_error") or {}
         await dispatch.fail_launch(deps, job, str(launch_error.get("error") or "launch failed"))
@@ -84,7 +72,7 @@ async def probe_job(deps: Deps, job: Row) -> None:
         if job["state"] == "starting":
             await dispatch.launch(deps, worker, job)  # claimed but never launched (e.g. server restart)
         else:
-            await dispatch.mark_lost(deps, job, "job directory is missing")
+            await dispatch.fail_job(deps, job, "job directory is missing")
 
 def _stop_overdue(deps: Deps, job: Row) -> bool:
     requested = job["stop_requested_at"]
@@ -260,13 +248,16 @@ async def idle_handoff(deps: Deps, worker: Row, active: list[Row], queued: list[
             await dispatch.request_stop(deps, job, GPU_IDLE_REASON)
 
 async def reconcile_worker(deps: Deps, worker: Row) -> None:
-    now = deps.clock()
     active = await jobs_repo.list_worker_jobs(deps.db, worker["id"], jobs_repo.ACTIVE_STATES)
-    if worker_lost(worker, now, deps.started_at):
-        for job in active:
-            await dispatch.mark_lost(deps, job, "worker offline")
-        return
     if worker["status"] == "offline":
+        lease = await leases_repo.get_lease_by_worker(deps.db, worker["id"]) if active else None
+        if lease is not None and lease["state"] in leases_repo.TERMINAL_STATES:
+            for job in active:
+                await dispatch.fail_job(deps, job, "the allocation ended")
+            return
+        for job in active:
+            if job["gpu_idle_since"] is not None:  # an outage is not observed idleness
+                await jobs_repo.update_job(deps.db, job["id"], {"gpu_idle_since": None})
         return
     for job in active:
         await probe_job(deps, job)

@@ -17,6 +17,7 @@ from ..deps import Deps
 from ..errors import ApiError
 from ..ports import TailnetIdentity
 from ..repos import groups as groups_repo
+from ..repos import jobs as jobs_repo
 from ..repos import leases as leases_repo
 from ..repos import storages as storages_repo
 from ..repos import users as users_repo
@@ -30,6 +31,7 @@ from ..tailnet_tags import (
     pool_username_from_tag,
 )
 from ..views import storage_path_error, storage_path_ok
+from . import dispatch
 from . import jobs as jobs_service
 from . import leases as leases_service
 
@@ -224,14 +226,17 @@ async def register(
             stop_requested=True,
         )
 
-async def _bind_node(tx: Transaction, identity: TailnetIdentity, placement: Placement, worker_id: str) -> None:
+async def _bind_node(
+    tx: Transaction, identity: TailnetIdentity, placement: Placement, worker_id: str, *, now: float
+) -> None:
     """One Tailnet node, one schedulable worker (CONTRACTS §5).
 
     A node already bound to another worker row re-registers under a new worker id when the
     daemon lost its id file but kept its Tailnet state. That rebind is accepted only for the
-    same kind, group and owner and only while the old row has no starting/running/stopping
-    job: the old row is superseded (node binding dropped, offline) in this transaction and
-    nothing is moved; its queued jobs stay with it. Anything else is 409 ``IDENTITY_CONFLICT``.
+    same kind, group and owner and only while the old row is offline or has no
+    starting/running/stopping job: the old row is superseded (node binding dropped, offline)
+    in this transaction. Its active jobs end, because nothing will report for it again; its
+    queued jobs stay with it. Anything else is 409 ``IDENTITY_CONFLICT``.
     """
     bound = await workers_repo.get_worker_by_node(tx, identity.node_id)
     if bound is None or bound["id"] == worker_id:
@@ -240,8 +245,11 @@ async def _bind_node(tx: Transaction, identity: TailnetIdentity, placement: Plac
         placement.kind, placement.group_id, placement.owner_user_id,
     ):
         raise ApiError(409, "IDENTITY_CONFLICT", "the Tailnet node is bound to a worker of another group or owner")
-    if await workers_repo.count_active_jobs(tx, bound["id"]):
+    active = await jobs_repo.list_worker_jobs(tx, bound["id"], jobs_repo.ACTIVE_STATES)
+    if active and bound["status"] != "offline":
         raise ApiError(409, "IDENTITY_CONFLICT", "the Tailnet node is bound to another worker with running jobs")
+    for job in active:
+        await dispatch.fail_job_in(tx, job, "the worker returned under a new worker id", now=now)
     await workers_repo.supersede(tx, bound["id"], by_worker_id=worker_id)
 
 async def _register(
@@ -258,7 +266,7 @@ async def _register(
                 placement.kind, placement.group_id, placement.owner_user_id,
             ):
                 raise ApiError(409, "IDENTITY_CONFLICT", "worker_id belongs to another group or owner")
-        await _bind_node(tx, identity, placement, report.worker_id)
+        await _bind_node(tx, identity, placement, report.worker_id, now=now)
         if existing is None:
             await workers_repo.insert_worker(
                 tx,

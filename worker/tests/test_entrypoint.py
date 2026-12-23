@@ -37,6 +37,7 @@ def container(tmp_path, fake_bin):
         WH_REGISTRATION_URL="http://100.64.0.1:12888",
         WH_DAEMON=str(daemon),
         WH_TS_WAIT_SECONDS="3",
+        WH_LOCAL_DIR=str(tmp_path / "local"),
         DAEMON_OUT=str(tmp_path / "daemon.json"),
     )
     return {"tmp": tmp_path, "env": env}
@@ -80,6 +81,59 @@ def test_worker_env_carries_driver_library_path_for_jobs(container):
     worker_env = json.loads((Path(container["env"]["WH_DIR"]) / "harness" / "worker-env.json").read_text())
     assert worker_env["LD_LIBRARY_PATH"].split(":")[0] == "/.singularity.d/libs"
     assert worker_env["PATH"].split(":")[:2] == ["/usr/local/cuda/bin", "/usr/local/nvidia/bin"]
+
+
+def worker_env_uv_cache(container) -> Path:
+    path = Path(container["env"]["WH_DIR"]) / "harness" / "worker-env.json"
+    return Path(json.loads(path.read_text())["UV_CACHE_DIR"])
+
+
+def test_uv_cache_prefers_first_writable_local_disk(container):
+    local = container["tmp"] / "local"
+    (local / "a-readonly").mkdir(parents=True)
+    (local / "a-readonly").chmod(0o500)
+    (local / "b-disk").mkdir()
+    (local / "c-disk").mkdir()
+    result = run_entrypoint(container, FAKE_BACKEND_STATE="Running")
+    assert result.returncode == 0, result.stderr
+    expected = local / "b-disk" / ".wh-uv-cache" / "box-1"
+    assert worker_env_uv_cache(container) == expected
+    assert expected.is_dir()
+
+
+def test_uv_cache_falls_back_to_worker_dir(container):
+    result = run_entrypoint(container, FAKE_BACKEND_STATE="Running")
+    assert result.returncode == 0, result.stderr
+    expected = Path(container["env"]["WH_DIR"]) / "cache" / "uv"
+    assert worker_env_uv_cache(container) == expected
+    assert expected.is_dir()
+
+
+@pytest.mark.parametrize("next_disk", [True, False])
+def test_uv_cache_skips_disk_with_unwritable_cache_dir(container, next_disk):
+    local = container["tmp"] / "local"
+    blocked = local / "a-shared" / ".wh-uv-cache"
+    blocked.mkdir(parents=True)
+    blocked.chmod(0o500)
+    if next_disk:
+        (local / "b-disk").mkdir()
+    result = run_entrypoint(container, FAKE_BACKEND_STATE="Running")
+    assert result.returncode == 0, result.stderr
+    expected = (local / "b-disk" / ".wh-uv-cache" / "box-1" if next_disk
+                else Path(container["env"]["WH_DIR"]) / "cache" / "uv")
+    assert worker_env_uv_cache(container) == expected
+    assert expected.is_dir()
+
+
+def test_worker_env_sh_survives_sourcing_awkward_values(container):
+    wh_dir = container["tmp"] / "it's a \"worker\"\n$(dir)"
+    result = run_entrypoint(container, FAKE_BACKEND_STATE="Running", WH_DIR=str(wh_dir))
+    assert result.returncode == 0, result.stderr
+    sourced = subprocess.run(
+        ["bash", "-c", 'source "$1" && printenv -0 UV_CACHE_DIR', "bash", str(wh_dir / "harness" / "worker-env.sh")],
+        env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=30, check=True,
+    )
+    assert sourced.stdout == f"{wh_dir}/cache/uv\0"
 
 
 

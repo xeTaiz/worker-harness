@@ -22,6 +22,7 @@ export TAILSCALE_SSH_DEFAULT_PATH="${PATH}"
 : "${WH_LOGIN_SERVER:?WH_LOGIN_SERVER is required}"
 : "${WH_REGISTRATION_URL:?WH_REGISTRATION_URL is required}"
 WH_DAEMON="${WH_DAEMON:-/usr/local/lib/wh/wh_worker_daemon.py}"
+WH_LOCAL_DIR="${WH_LOCAL_DIR:-/local}"
 WH_TS_WAIT_SECONDS="${WH_TS_WAIT_SECONDS:-30}"
 
 TS_STATE_DIR="${WH_DIR}/tailscale/state"
@@ -50,16 +51,37 @@ elif [ -L "$cache_link" ]; then
   rm -f "$cache_link"
 fi
 
+# uv needs hard links, symlinks and no-overwrite rename, which the shared rclone
+# mounts lack: keep its cache on a local disk when there is one. A disk can be
+# full, or another user's .wh-uv-cache can block ours: skip it, never fail.
+UV_CACHE_DIR=""
+for dir in "$WH_LOCAL_DIR"/*; do
+  candidate="${dir}/.wh-uv-cache/${WH_WORKER_NAME}"
+  if [ -d "$dir" ] && mkdir -p "$candidate" 2>/dev/null && [ -w "$candidate" ]; then
+    UV_CACHE_DIR="$candidate"
+    break
+  fi
+done
+if [ -z "$UV_CACHE_DIR" ]; then
+  UV_CACHE_DIR="${WH_DIR}/cache/uv"
+  mkdir -p "$UV_CACHE_DIR" || log "WARNING: cannot create uv cache $UV_CACHE_DIR"
+fi
+export UV_CACHE_DIR
+
 # Jobs run in Tailscale SSH sessions, which inherit only TAILSCALE_SSH_DEFAULT_PATH.
-# wh_runner merges this file into every job's environment (job env.json wins).
-python3 - "${WH_DIR}/harness/worker-env.json" <<'PY'
-import json, os, sys
-path = sys.argv[1]
-tmp = path + ".tmp"
-with open(tmp, "w") as f:
-    json.dump({"PATH": os.environ["PATH"], "LD_LIBRARY_PATH": os.environ["LD_LIBRARY_PATH"]}, f)
-os.replace(tmp, path)
+# wh_runner merges worker-env.json into every job's environment (job env.json
+# wins); worker-env.sh carries the same variables for shells to source.
+python3 - "${WH_DIR}/harness" <<'PY'
+import json, os, shlex, sys
+env = {key: os.environ[key] for key in ("PATH", "LD_LIBRARY_PATH", "UV_CACHE_DIR")}
+exports = "".join(f"export {key}={shlex.quote(value)}\n" for key, value in env.items())
+for name, content in (("worker-env.json", json.dumps(env)), ("worker-env.sh", exports)):
+    path = os.path.join(sys.argv[1], name)
+    with open(path + ".tmp", "w") as f:
+        f.write(content)
+    os.replace(path + ".tmp", path)
 PY
+uv cache prune >/dev/null 2>&1 &
 
 authkey="${TS_AUTHKEY:-}"
 if [ -z "$authkey" ] && [ -n "${TS_AUTHKEY_FILE:-}" ] && [ -r "$TS_AUTHKEY_FILE" ]; then

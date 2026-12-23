@@ -18,6 +18,8 @@ test("stdio server lists both tools, executes a call and pushes events as channe
   const event = { sequence: 4, type: "job_finished", worker_id: "w-1", job_id: "j-1", lease_id: null, recipient: null, details: { exit_code: 0 }, created_at: Date.now() / 1000 + 60 };
   const fake = startFakeApi({
     "GET /workers": () => Response.json([worker()]),
+    "GET /storages": () => Response.json([]),
+    "GET /leases": () => Response.json([]),
     "GET /events": () => {
       const stream = sseResponse();
       stream.send(`id: 4\nevent: wh-event\ndata: ${JSON.stringify(event)}\n\n`);
@@ -76,7 +78,7 @@ test("stdio server lists both tools, executes a call and pushes events as channe
     const readSchema = listed.tools[0].inputSchema;
     expect(readSchema.required).toEqual(["action"]);
 
-    const called = CallToolResultSchema.parse(await request("tools/call", { name: "wh_read", arguments: { action: "list_workers" } }));
+    const called = CallToolResultSchema.parse(await request("tools/call", { name: "wh_read", arguments: { action: "workers" } }));
     expect(called.isError).not.toBe(true);
     expect(called.content[0]).toMatchObject({ type: "text" });
     expect(JSON.stringify(called.content)).toContain("gpu-box [shared, group shared]");

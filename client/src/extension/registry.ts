@@ -131,10 +131,10 @@ export class GroupedTool {
 
 /** Both grouped tools plus slash commands; implements the slice hook interface. */
 export class ToolRegistry implements HarnessRegistry {
-  readonly read = new GroupedTool("wh_read", "Inspect Worker Harness workers, storages, jobs, queues, leases, tunnels, notebooks and usage.");
+  readonly read = new GroupedTool("wh_read", "Inspect Worker Harness workers, storages, leases, queues, jobs and job logs.");
   readonly dispatch = new GroupedTool(
     "wh_dispatch",
-    "Run and manage Worker Harness jobs, queue order, tunnels, notebooks, worker installers and ephemeral workers.",
+    "Run and manage Worker Harness jobs, queue order, tunnels, notebooks and ephemeral workers.",
   );
   private readonly commandTable: Record<string, CommandSpec> = {};
 

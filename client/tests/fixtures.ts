@@ -45,6 +45,7 @@ export function job(overrides: Partial<JobView> = {}): JobView {
     exit_code: null,
     stop_reason: null,
     lease_id: null,
+    worker_offline_since: null,
     ...overrides,
   };
 }

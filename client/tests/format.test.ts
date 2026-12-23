@@ -1,6 +1,54 @@
 import { describe, expect, test } from "bun:test";
-import { formatQueue, formatStorages, formatWorkerDetail, formatWorkers } from "../src/tools/format.ts";
-import { board, worker } from "./fixtures.ts";
+import { formatJob, formatJobDetail, formatLogs, formatQueue, formatStorages, formatWorkerDetail, formatWorkers } from "../src/tools/format.ts";
+import { board, job, worker } from "./fixtures.ts";
+
+describe("jobs", () => {
+  const id = "0a1b2c3d-1111-4222-8333-444455556666";
+
+  test("lists shorten the ID, the detail keeps it and cuts a long command", () => {
+    const long = job({ id, command: `${"x".repeat(2000)}TAIL` });
+    expect(formatJob(long)).toContain("id=0a1b2c3d queued");
+    const detail = formatJobDetail(long);
+    expect(detail).toContain(`id=${id} queued`);
+    expect(detail).toContain(`command: ${"x".repeat(2000)}… (cut)`);
+    expect(detail).not.toContain("TAIL");
+  });
+
+  test("an active job on an offline worker says since when", () => {
+    expect(formatJob(job({ state: "running", worker_offline_since: 1_700_000_000 }))).toEndWith("(worker offline since 2023-11-14T22:13:20Z)");
+    expect(formatJob(job({ state: "running" }))).not.toContain("offline");
+  });
+});
+
+describe("log text", () => {
+  const long = { lines: ["START", "x".repeat(20000), "END"], truncated: false, next_offset: 20010 };
+
+  test("an after page over 20000 characters is printed whole", () => {
+    expect(formatLogs(long, { after: 0 })).toBe(`${long.lines.join("\n")}\nnext_offset=20010`);
+    expect(formatLogs({ ...long, truncated: true }, { after: 0 })).toBe(
+      `(more output follows, continue with after=20010)\n${long.lines.join("\n")}\nnext_offset=20010`,
+    );
+  });
+
+  test("cut follow output with after points back to the original offset", () => {
+    const [first, ...rest] = formatLogs(long, { after: 7, follow: true }).split("\n");
+    expect(first).toBe("(earlier output dropped, read it with after=7 and without follow_seconds)");
+    expect(rest.slice(-2)).toEqual(["END", "next_offset=20010"]);
+  });
+
+  test("tail text over 20000 characters keeps its end and says that earlier output was dropped", () => {
+    const text = formatLogs(long);
+    const [first, ...rest] = text.split("\n");
+    expect(first).toBe("(earlier output dropped, use a smaller tail, or after=0 without tail and follow_seconds to read from the start)");
+    expect(rest.slice(0, -1).join("\n")).toHaveLength(20000);
+    expect(rest.slice(-2)).toEqual(["END", "next_offset=20010"]);
+    expect(text).not.toContain("START");
+  });
+
+  test("text of exactly 20000 characters is not cut", () => {
+    expect(formatLogs({ lines: ["x".repeat(20000)], truncated: false, next_offset: 20001 })).toBe(`${"x".repeat(20000)}\nnext_offset=20001`);
+  });
+});
 
 describe("worker telemetry", () => {
   test("a reserved worker without any heartbeat renders 'no data yet' instead of throwing", () => {

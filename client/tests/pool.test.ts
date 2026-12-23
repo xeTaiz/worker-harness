@@ -55,7 +55,7 @@ describe("pool worker formatting and actions", () => {
       priority: "normal", expected_seconds: null, submission_key: null,
       created_at: 1, started_at: 2, finished_at: 3, exit_code: null,
       stop_reason: null, preemptible: true, storages: ["datasets"],
-      failure_reason: "oom: guest memory limit 32768 MiB exceeded", lease_id: null,
+      failure_reason: "oom: guest memory limit 32768 MiB exceeded", lease_id: null, worker_offline_since: null,
     };
     const text = formatJob(job);
     expect(text).toContain("[preemptible]");
@@ -81,7 +81,7 @@ describe("pool worker formatting and actions", () => {
     expect(stopped.content).toContain("Preempted after checkpoint grace");
   });
 
-  test("set_pool action and /wh-pool command toggle local pool worker", async () => {
+  test("/wh-pool toggles the local pool worker", async () => {
     const calls: Array<{ method: string; url: string; body: unknown }> = [];
     const pool = makePoolWorker();
     const api = new WhApi({
@@ -100,13 +100,10 @@ describe("pool worker formatting and actions", () => {
       },
     });
     const registry = createToolRegistry(api, "abc123");
-    const dispatchTool = registry.tool("wh_dispatch")!;
-    const res = await dispatchTool.execute({ action: "set_pool", enabled: false }, { recipient: "r1" });
-    expect(res.text).toContain("Pool disabled");
-    expect(res.text).toContain("pool=off");
+    const [, cmd] = registry.commands().find(([name]) => name === "wh-pool")!;
+    expect(await cmd.handler("off", {} as never)).toContain("pool=off");
     expect(calls[1]).toEqual({ method: "PATCH", url: "https://wh.test/api/v1/workers/pool-1/pool", body: { enabled: false } });
 
-    const [, cmd] = registry.commands().find(([name]) => name === "wh-pool")!;
     const cmdOut = await cmd.handler("on", {} as never);
     expect(cmdOut).toContain("Pool on");
     expect(cmdOut).toContain("pool=on");

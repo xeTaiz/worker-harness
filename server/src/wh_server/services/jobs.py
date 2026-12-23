@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 from typing import Any, Literal
 
@@ -55,6 +56,7 @@ class JobUpdate(BaseModel):
     priority: Literal["low", "normal", "high"] | None = None
 
 def job_view(row: Row) -> dict[str, Any]:
+    offline = row["state"] in jobs_repo.ACTIVE_STATES and row["worker_status"] == "offline"
     return {
         "id": row["id"],
         "worker_id": row["worker_id"],
@@ -78,6 +80,7 @@ def job_view(row: Row) -> dict[str, Any]:
         "storages": list(row.get("storages") or []),
         "failure_reason": row.get("failure_reason"),
         "lease_id": row["lease_id"],
+        "worker_offline_since": row["worker_last_heartbeat"] if offline else None,
     }
 
 async def _view(conn: Conn, job_id: str) -> dict[str, Any]:
@@ -271,6 +274,23 @@ async def readable_job(conn: Conn, principal: Principal, job_id: str) -> Row:
         raise not_found("job")
     return row
 
+JOB_ID_PREFIX = re.compile(r"[0-9a-f-]{8,35}")
+
+
+async def resolve_job_id(conn: Conn, principal: Principal, ref: str) -> str:
+    """The full id for a unique prefix among the caller's jobs (admins: all jobs).
+
+    Anything else is returned as it is; the caller's lookup then answers 404.
+    """
+    if JOB_ID_PREFIX.fullmatch(ref) is None:
+        return ref
+    owner = None if principal.is_admin else principal.user_id
+    ids = await jobs_repo.ids_with_prefix(conn, ref, owner_user_id=owner, limit=2)
+    if len(ids) > 1 and ids[0] != ref:
+        raise ApiError(409, "AMBIGUOUS_JOB_ID", f"several jobs start with {ref}; use more characters of the id")
+    return ids[0] if ids else ref
+
+
 async def _owned_job(conn: Conn, principal: Principal, job_id: str) -> Row:
     row = await jobs_repo.get_job(conn, job_id)
     if row is None or row["owner_user_id"] != principal.user_id:
@@ -305,10 +325,17 @@ async def stop_job(deps: Deps, principal: Principal, job_id: str, reason: str | 
     await dispatch.request_stop(deps, row, reason or "user_requested")
     return await _view(deps.db, job_id)
 
-async def job_logs(deps: Deps, principal: Principal, job_id: str, tail: int) -> dict[str, Any]:
+async def job_logs(
+    deps: Deps, principal: Principal, job_id: str, *, tail: int, after: int | None
+) -> dict[str, Any]:
+    """The last ``tail`` lines, or the lines from byte offset ``after`` when it is given."""
     row = await readable_job(deps.db, principal, job_id)
     record = await workers_service.get_worker_record(deps.db, row["worker_id"]) if row["worker_id"] else None
     if record is None or row["state"] in ("queued", "waiting_for_worker"):
-        return {"lines": [], "truncated": False}
-    lines, truncated = await runner_staging.log_tail(deps, record, job_id, tail)
-    return {"lines": lines, "truncated": truncated}
+        return {"lines": [], "truncated": False, "next_offset": after or 0}
+    ended = row["state"] in jobs_repo.TERMINAL_STATES
+    if after is None:
+        page = await runner_staging.log_tail(deps, record, job_id, tail, ended=ended)
+    else:
+        page = await runner_staging.log_after(deps, record, job_id, after, ended=ended)
+    return {"lines": page.lines, "truncated": page.truncated, "next_offset": page.next_offset}

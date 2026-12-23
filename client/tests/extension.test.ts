@@ -5,7 +5,7 @@ import type { CommandUI } from "../src/extension/registry.ts";
 import { formatEvent } from "../src/notifications.ts";
 import { SessionStore } from "../src/state.ts";
 import type { WhEvent } from "../src/types.ts";
-import { worker } from "./fixtures.ts";
+import { job, worker } from "./fixtures.ts";
 import { sseResponse, startFakeApi, type FakeApi } from "./fake-api.ts";
 
 let fake: FakeApi | undefined;
@@ -70,8 +70,10 @@ describe("OMP extension", () => {
         stream.send(`id: 1\nevent: wh-event\ndata: ${JSON.stringify(event(1))}\n\n`);
         return stream.response;
       },
-      "POST /jobs": (request) => Response.json({ id: "j-2", echoed: request.body }, { status: 201 }),
+      "POST /jobs": () => Response.json(job({ id: "j-2" }), { status: 201 }),
       "GET /workers": () => Response.json([worker({ kind: "personal", machine_id_hash: "h".repeat(64) })]),
+      "GET /storages": () => Response.json([]),
+      "GET /leases": () => Response.json([]),
     });
     registerExtension(host, { api: fake.api, localHash: "h".repeat(64), env, log: () => {} });
     expect(Object.keys(host.tools).sort()).toEqual(["wh_dispatch", "wh_read"]);
@@ -87,9 +89,9 @@ describe("OMP extension", () => {
     const stored = new SessionStore("omp:session-A", env).load();
     expect(stored.recipient).toBe(recipient);
 
-    const listed = await host.tools.wh_read.execute("call-1", { action: "list_workers" }, undefined, undefined, host.context("session-A"));
+    const listed = await host.tools.wh_read.execute("call-1", { action: "workers" }, undefined, undefined, host.context("session-A"));
     expect(listed.content[0].text).toContain("this machine");
-    await host.tools.wh_dispatch.execute("call-2", { action: "run_job", worker_id: "w-1", name: "n", command: "true" }, undefined, undefined, host.context("session-A"));
+    await host.tools.wh_dispatch.execute("call-2", { action: "run", worker: "w-1", name: "n", command: "true" }, undefined, undefined, host.context("session-A"));
     const submitted = fake.requests.find((r) => r.path === "/jobs");
     expect(submitted?.body).toMatchObject({ recipient });
     await host.handlers.session_shutdown({}, host.context("session-A"));
@@ -117,6 +119,6 @@ describe("OMP extension", () => {
   test("tool calls surface fail-closed configuration errors", async () => {
     const host = new FakeHost();
     registerExtension(host, { localHash: null, env: { HOME: process.env.HOME }, log: () => {} });
-    await expect(host.tools.wh_read.execute("c", { action: "list_workers" }, undefined, undefined, host.context("s"))).rejects.toThrow(/WH_ORCHESTRATOR_URL/);
+    await expect(host.tools.wh_read.execute("c", { action: "workers" }, undefined, undefined, host.context("s"))).rejects.toThrow(/WH_ORCHESTRATOR_URL/);
   });
 });

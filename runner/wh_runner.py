@@ -11,7 +11,8 @@ Stdlib only, Python >= 3.9, Linux. Every command prints exactly one JSON object.
 Only result.json with descendants_exited: true proves completion. The
 supervisor is a child subreaper, so every descendant (including ones that
 called setsid) is reparented to it and the result is written only once it has
-no children left. A crashed supervisor leaves no result: the job is "lost".
+no children left. A crashed supervisor leaves no result: the job is "lost", also
+when it (or the launch command) died before writing runtime.json.
 
 Stop requests are the durable file stop.json (first writer wins), polled by the
 supervisor; checkpoints are SIGUSR1 to the supervisor, which forwards them to
@@ -231,6 +232,30 @@ def supervisor_alive(runtime: dict) -> bool:
     return stat is not None and stat.state != "Z" and stat.start_ticks == runtime["pid_start_ticks"]
 
 
+def _launch_process_exists(jobdir: Path) -> bool:
+    """One pass over /proc for a live ``launch`` process of this job."""
+    for entry in os.listdir("/proc"):
+        if entry.isdigit():
+            try:
+                argv = Path("/proc/{}/cmdline".format(entry)).read_bytes().split(b"\0")
+            except OSError:  # exited, or another user's process under hidepid
+                continue
+            if b"launch" in argv and any(
+                    os.path.basename(argument) == os.fsencode(jobdir.name) for argument in argv):
+                return True
+    return False
+
+def launch_alive(jobdir: Path) -> bool:
+    """Whether a process that can still start the job exists.
+
+    The launch command, its intermediate child and the supervisor are forks without
+    exec, so all of them (also those of older runner versions) keep the command line
+    ``... launch <jobdir>``; a zombie has none. A pass can only miss them when one forks
+    during the pass. There are two forks, so a third empty pass proves that none is left,
+    and launch.json keeps any later launch from starting the job.
+    """
+    return any(_launch_process_exists(jobdir) for _ in range(3))
+
 def inspect(jobdir: Path) -> dict:
     if not jobdir.is_dir():
         return {"state": "absent"}
@@ -248,7 +273,13 @@ def inspect(jobdir: Path) -> dict:
             if result is None:
                 return {"state": "lost", "runtime": runtime}
         elif (jobdir / LAUNCH).exists():
-            return {"state": "starting"}
+            if launch_alive(jobdir):
+                return {"state": "starting"}
+            # Whatever the supervisor wrote before it exited is final now.
+            if ((jobdir / RUNTIME).exists() or (jobdir / LAUNCH_ERROR).exists()
+                    or read_result(jobdir) is not None):
+                return inspect(jobdir)
+            return {"state": "lost"}
         else:
             return {"state": "absent"}
     view = {"state": "finished", "result": result}

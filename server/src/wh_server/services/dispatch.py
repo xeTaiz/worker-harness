@@ -62,7 +62,6 @@ EVENT_FOR_STATE = {
     "finished": "job_finished",
     "failed": "job_failed",
     "stopped": "job_stopped",
-    "lost": "job_lost",
 }
 
 async def _emit(tx: Transaction, job: Row, state: str, *, now: float, details: dict[str, Any]) -> None:
@@ -104,14 +103,22 @@ async def move(
     deps: Deps, job: Row, *, from_states: tuple[str, ...], state: str, fields: dict[str, Any] | None = None,
     details: dict[str, Any] | None = None,
 ) -> bool:
-    """Guarded transition to ``state`` plus its event (if any); False when the job moved on already."""
-    now = deps.clock()
+    """``_move`` in its own transaction."""
     async with deps.db.transaction() as tx:
-        changed = await jobs_repo.transition(
-            tx, job["id"], from_states=from_states, fields={"state": state, **(fields or {})}
+        return await _move(
+            tx, job, from_states=from_states, state=state, fields=fields or {}, details=details or {},
+            now=deps.clock(),
         )
-        if changed and state in EVENT_FOR_STATE:
-            await _emit(tx, job, state, now=now, details=details or {})
+
+
+async def _move(
+    tx: Transaction, job: Row, *, from_states: tuple[str, ...], state: str, fields: dict[str, Any],
+    details: dict[str, Any], now: float,
+) -> bool:
+    """Guarded transition to ``state`` plus its event (if any); False when the job moved on already."""
+    changed = await jobs_repo.transition(tx, job["id"], from_states=from_states, fields={"state": state, **fields})
+    if changed and state in EVENT_FOR_STATE:
+        await _emit(tx, job, state, now=now, details=details)
     return changed
 
 # ── Runner results ────────────────────────────────────────────────────
@@ -196,11 +203,23 @@ async def fail_launch(deps: Deps, job: Row, error: str) -> None:
         fields={"launch_error": error, "finished_at": now}, details={"error": error},
     )
 
-async def mark_lost(deps: Deps, job: Row, reason: str) -> None:
-    await move(
-        deps, job, from_states=jobs_repo.ACTIVE_STATES, state="lost",
-        fields={"finished_at": deps.clock(), "gpu_idle_since": None}, details={"reason": reason},
-    )
+async def fail_job(deps: Deps, job: Row, reason: str) -> None:
+    """``fail_job_in`` in its own transaction."""
+    async with deps.db.transaction() as tx:
+        await fail_job_in(tx, job, reason, now=deps.clock())
+
+
+async def fail_job_in(tx: Transaction, job: Row, reason: str, *, now: float) -> None:
+    """End an active job without a result: ``failed``, or ``stopped`` when a stop was requested.
+
+    ``stop_reason`` is set exactly when a job becomes ``stopping``, so the guards read the
+    current state and a stop requested after ``job`` was loaded still counts.
+    """
+    fields = {"finished_at": now, "gpu_idle_since": None, "failure_reason": reason}
+    details = {"error": reason, "failure_reason": reason}
+    for from_states, state in ((("starting", "running"), "failed"), (("stopping",), "stopped")):
+        if await _move(tx, job, from_states=from_states, state=state, fields=fields, details=details, now=now):
+            return
 
 # ── Launch ────────────────────────────────────────────────────────────
 
@@ -298,7 +317,7 @@ async def apply_launch_reply(deps: Deps, job: Row, reply: runner_staging.RunnerR
         launch_error = view.get("launch_error") or {}
         await fail_launch(deps, job, str(launch_error.get("error") or "launch failed"))
     elif probe_state == "lost":
-        await mark_lost(deps, job, "runner supervisor is gone without a result")
+        await fail_job(deps, job, "runner supervisor is gone without a result")
     # Otherwise (``starting``, a runner error, a dropped connection, no reply) the
     # job may be running: keep the claim; the reconciler probes it by job id.
 

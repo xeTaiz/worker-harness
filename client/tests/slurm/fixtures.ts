@@ -50,7 +50,7 @@ export function personalWorker(storages: { storage_id: string; path: string }[],
   return {
     id: "pw-1", name: "laptop", hostname: "wh-personal-0a1b2c3d", kind: "personal", group: { id: "g", name: "personal-alice", kind: "personal" },
     status: "online", health_reasons: [], machine_id_hash: null, gpus: [], cpu: { cores: 8, load1: 0, used_percent: 0 },
-    ram: { total_gb: 16, used_gb: 1 }, storages: storages.map((storage) => ({ ...storage, name: storage.storage_id, write_verified_at: null })),
+    ram: { total_gb: 16, used_gb: 1 }, storages: storages.map((storage) => ({ ...storage, name: storage.storage_id, write_verified_at: null, path_ok: true, path_error: null })),
     missing_storages: [], lease: null, last_heartbeat: 1,
     ...overrides,
   };

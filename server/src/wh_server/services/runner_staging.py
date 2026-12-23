@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import codecs
 import functools
 import hashlib
 import json
+import re
 import shlex
 import uuid
 import weakref
@@ -30,6 +32,7 @@ from ..ports import TransportResult, WorkerRecord
 RUNNER_ASSET = Path("runner") / "wh_runner.py"
 LOG_FILE = "output.log"
 LOG_CHUNK_BYTES = 65536
+LOG_TAIL_BYTES = 1024 * 1024
 
 # Writes {name: {"content": str, "mode": int}} from stdin JSON into the directory argv[1].
 _WRITE_FILES = (
@@ -160,20 +163,78 @@ async def write_job_dir(
         return f"writing the job directory failed ({result.exit_code}): {result.stderr.strip()}"
     return None
 
-async def log_tail(deps: Deps, worker: WorkerRecord, job_id: str, lines: int) -> tuple[list[str], bool]:
-    """Last ``lines`` lines of the job log and whether earlier lines exist."""
+@dataclass(frozen=True)
+class LogPage:
+    lines: list[str]
+    truncated: bool
+    """The log has more than ``lines``: earlier ones for a tail, later ones for a read from an offset."""
+    next_offset: int
+    """Raw byte offset at which the next read continues."""
+
+
+def collapse(line: str) -> str:
+    """What a terminal shows of a line redrawn with carriage returns: the last non-empty segment."""
+    return line.rstrip("\r").rpartition("\r")[2]
+
+
+def _text_lines(data: bytes) -> list[str]:
+    lines = data.decode(errors="replace").split("\n")
+    if not lines[-1]:
+        lines.pop()
+    return [collapse(line) for line in lines]
+
+
+def _drop_cut_start(body: bytes) -> bytes:
+    """Drop the fragment before the first line (or redraw) boundary; a body without one stays."""
+    boundary = re.search(rb"\r?\n|\r", body)
+    if boundary is not None and boundary.end() < len(body):
+        return body[boundary.end():]
+    return body.lstrip(bytes(range(0x80, 0xC0)))  # rest of a UTF-8 character
+
+
+async def log_tail(deps: Deps, worker: WorkerRecord, job_id: str, lines: int, *, ended: bool) -> LogPage:
+    """Last ``lines`` lines of the job log, from at most its last ``LOG_TAIL_BYTES``.
+
+    An unterminated last line is included; unless the job ``ended``, ``next_offset`` is its
+    start, so the next read returns it whole.
+    """
     path = shlex.quote(f"{job_dir(worker, job_id)}/{LOG_FILE}")
-    command = f"if [ -f {path} ]; then wc -l < {path}; tail -n {int(lines)} {path}; fi"
+    # The size is taken once and bounds the read: the log may grow meanwhile.
+    command = (
+        f"if [ -f {path} ]; then n=$(wc -c < {path}); s=$((n > {LOG_TAIL_BYTES} ? n - {LOG_TAIL_BYTES} : 0));"
+        f" echo $n; tail -c +$((s + 1)) {path} | head -c $((n - s)) | tail -n {int(lines)} | base64 -w0; fi"
+    )
     result = await deps.transport.run(worker, command)
-    if result.exit_code != 0 or not result.stdout:
-        return [], False
-    count, _, body = result.stdout.partition("\n")
-    tail = body.splitlines()
+    if result.exit_code != 0:  # stdout may be cut anywhere
+        return LogPage([], False, 0)
+    size_text, _, encoded = result.stdout.partition("\n")
     try:
-        total = int(count.strip())
-    except ValueError:
-        total = len(tail)
-    return tail, total > len(tail)
+        size = int(size_text)
+        body = base64.b64decode(encoded.strip(), validate=True)
+    except ValueError:  # no log yet
+        return LogPage([], False, 0)
+    truncated = size > len(body)
+    unterminated = len(body) - (body.rfind(b"\n") + 1)
+    if truncated and len(body) == LOG_TAIL_BYTES:
+        body = _drop_cut_start(body)
+    return LogPage(_text_lines(body), truncated, size if ended else size - unterminated)
+
+
+async def log_after(deps: Deps, worker: WorkerRecord, job_id: str, offset: int, *, ended: bool) -> LogPage:
+    """Complete lines of one chunk from ``offset``; the unterminated last line only once the job ``ended``.
+
+    A full chunk without a newline counts as one line, cut between UTF-8 characters.
+    """
+    chunk = await log_chunk(deps, worker, job_id, offset) or b""
+    full = len(chunk) == LOG_CHUNK_BYTES
+    end = chunk.rfind(b"\n") + 1
+    if full and end == 0:
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        decoder.decode(chunk)
+        end = len(chunk) - len(decoder.getstate()[0])
+    elif ended and not full:
+        end = len(chunk)
+    return LogPage(_text_lines(chunk[:end]), full, offset + end)
 
 async def log_chunk(deps: Deps, worker: WorkerRecord, job_id: str, offset: int) -> bytes | None:
     """Up to ``LOG_CHUNK_BYTES`` log bytes from ``offset``; None when unreadable."""

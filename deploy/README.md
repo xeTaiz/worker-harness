@@ -327,7 +327,8 @@ worker installer. The token is single use and valid for one hour.
   `/var/lib/wh/wh.sqlite` in `wh-orch`) is not newer than the highest migration in `<sha>`.
   Rollback: `git checkout --detach "$PREV"` in the checkout, then repeat the build and `up`.
   Running jobs survive the restart: runners are detached on the workers, a worker counts as
-  offline only after 120 s without a heartbeat, and its jobs become lost after 600 s more.
+  offline only after 120 s without a heartbeat, and its jobs keep their state and GPUs until
+  it returns.
 - Backup: volumes `worker-harness_wh-data` (SQLite) and
   `worker-harness_tailscale-state` (node identity).
 - Lost Tailnet identity: create a new orchestrator pre-auth key (step 2),
