@@ -155,7 +155,8 @@ setup_claude() {
   short="${short//[^A-Za-z0-9-]/-}"
   [ -n "$short" ] || short="host"
   claude mcp remove -s user worker-harness </dev/null >/dev/null 2>&1 || true
-  if claude mcp add -s user worker-harness -- "$BUN" "$CLIENT_DIR/src/mcp/main.ts" \
+  # Claude Code may start the server in any project: never load that project's .env or bunfig.toml.
+  if claude mcp add -s user worker-harness -- "$BUN" --no-env-file --config=/dev/null "$CLIENT_DIR/src/mcp/main.ts" \
     --client-key "claude-$short" </dev/null; then
     SUMMARY_CLAUDE="MCP server worker-harness registered (user scope)"
   else

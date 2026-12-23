@@ -234,7 +234,7 @@ describe("manualSetupCommands", () => {
     expect(commands.join("\n")).toContain("AGENT_SECRETS_DIR");
     expect(commands).toContain(`printf '{"orchestrator_url": %s}\\n' '"https://wh.example"' > ~/.config/worker-harness/config.json`);
     expect(commands).toContain("omp plugin install github:xeTaiz/worker-harness");
-    expect(commands.some((command) => command.startsWith("claude mcp add -s user worker-harness -- bun "))).toBe(true);
+    expect(commands.some((command) => command.startsWith("claude mcp add -s user worker-harness -- bun --no-env-file --config=/dev/null "))).toBe(true);
     expect(commands.join("\n")).not.toContain("whk_");
   });
 });

@@ -222,7 +222,7 @@ export function manualSetupCommands(origin) {
     `printf '{"orchestrator_url": %s}\\n' ${shellQuote(JSON.stringify(origin))} > ~/.config/worker-harness/config.json`,
     "omp plugin install github:xeTaiz/worker-harness",
     "git clone --depth 1 https://github.com/xeTaiz/worker-harness ~/.local/share/worker-harness/repo && (cd ~/.local/share/worker-harness/repo/client && bun install --production)",
-    "claude mcp add -s user worker-harness -- bun ~/.local/share/worker-harness/repo/client/src/mcp/main.ts --client-key claude-$(hostname -s)",
+    "claude mcp add -s user worker-harness -- bun --no-env-file --config=/dev/null ~/.local/share/worker-harness/repo/client/src/mcp/main.ts --client-key claude-$(hostname -s)",
   ];
 }
 

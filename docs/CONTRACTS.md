@@ -555,7 +555,8 @@ user on their own machine:
    Another program at that path is kept as `wh.bak-<timestamp>`. Installs tailcat 0.8.0
    (checksum verified, only on Linux x86_64) into `~/.local/bin` if there is none.
 6. Claude Code (`claude` on PATH): `claude mcp remove -s user worker-harness` and
-   `claude mcp add -s user worker-harness -- <bun> <dir>/src/mcp/main.ts --client-key claude-<hostname>`.
+   `claude mcp add -s user worker-harness -- <bun> --no-env-file --config=/dev/null <dir>/src/mcp/main.ts --client-key claude-<hostname>`
+   (the flags keep bun from loading `.env` and `bunfig.toml` of the project Claude Code runs in).
 7. Runs `worker_install_command` if present (the worker installer, §4.3).
 8. Prints a summary and how to verify (`omp`: tools `wh_read`/`wh_dispatch`; `claude mcp list`).
 

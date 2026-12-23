@@ -80,7 +80,8 @@ def test_fresh_machine_with_both_clients(host):
     bun = str(host.fake_bin / "bun")
     assert host.calls("claude") == [
         ["mcp", "remove", "-s", "user", "worker-harness"],
-        ["mcp", "add", "-s", "user", "worker-harness", "--", bun, str(host.client / "src" / "mcp" / "main.ts"),
+        ["mcp", "add", "-s", "user", "worker-harness", "--", bun, "--no-env-file", "--config=/dev/null",
+         str(host.client / "src" / "mcp" / "main.ts"),
          "--client-key", f"claude-{SHORT_HOST}"],
     ]
     text = summary(result)
