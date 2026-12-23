@@ -146,6 +146,8 @@ export class ToolRegistry implements HarnessRegistry {
     "Run and manage Worker Harness jobs, queue order, tunnels, notebooks and ephemeral workers.",
   );
   private readonly commandTable: Record<string, CommandSpec> = {};
+  /** Ends what the actions keep open for the agent session. The registry stays usable for a next session. */
+  close: () => Promise<void> = async () => {};
 
   tool(name: string): GroupedTool | undefined {
     return name === "wh_read" ? this.read : name === "wh_dispatch" ? this.dispatch : undefined;

@@ -34,6 +34,7 @@ export function registerExtension(host: ExtensionHost, options: ExtensionOptions
   let started: EventRelay | null = null;
   /** Null once no events arrive any more; `run` then recommends `wh wait`. */
   let relay: EventRelay | null = null;
+  let sessionId: string | null = null;
 
   const stopRelay = () => {
     started?.stop();
@@ -43,6 +44,7 @@ export function registerExtension(host: ExtensionHost, options: ExtensionOptions
   /** Never throws: a broken event stream must not break the session or the tools. */
   const startRelay = (ctx: HostContext) => {
     stopRelay();
+    sessionId = ctx.sessionManager.getSessionId();
     let current: EventRelay;
     try {
       let sessionId = ctx.sessionManager.getSessionId();
@@ -113,9 +115,17 @@ export function registerExtension(host: ExtensionHost, options: ExtensionOptions
   }
 
   host.on("session_start", (_event, ctx) => startRelay(ctx));
-  host.on("session_switch", (_event, ctx) => startRelay(ctx));
-  host.on("session_branch", (_event, ctx) => startRelay(ctx));
-  host.on("session_shutdown", stopRelay);
+  const onNewSession = async (_event: unknown, ctx: HostContext) => {
+    const previous = sessionId;
+    startRelay(ctx);
+    if (sessionId !== previous) await registry.close();
+  };
+  host.on("session_switch", onNewSession);
+  host.on("session_branch", onNewSession);
+  host.on("session_shutdown", async () => {
+    stopRelay();
+    await registry.close();
+  });
 }
 
 export default function workerHarnessExtension(host: ExtensionHost): void {

@@ -7,6 +7,7 @@
  */
 import { errorLine, installSshConfig, runSsh, sshProxy } from "../ssh.ts";
 import { EACH_USAGE, runEach } from "./each.ts";
+import { runTunnel } from "./tunnel.ts";
 import { runWait } from "./wait.ts";
 
 const USAGE = `Usage:
@@ -15,6 +16,7 @@ const USAGE = `Usage:
   ${EACH_USAGE}
                                Run a command on several workers, show the last 200 lines of each
   wh wait <job>...             Wait for jobs to end, show their last log lines; 0 only if all finished with exit code 0
+  wh tunnel <worker> <port>    Open a port of a worker on 127.0.0.1 of this machine until Ctrl-C, print its URL
   wh install-ssh-config        Make workers reachable as \`ssh wh-<worker>\` for other programs`;
 
 async function main(args: string[]): Promise<number> {
@@ -25,6 +27,9 @@ async function main(args: string[]): Promise<number> {
   if (command === "ssh-proxy" && rest.length === 1) return sshProxy(rest[0]);
   if (command === "each") return runEach(rest, wh);
   if (command === "wait" && rest.length > 0 && !rest[0].startsWith("-")) return runWait(rest);
+  if (command === "tunnel" && rest.length === 2 && !rest[0].startsWith("-") && /^[1-9]\d{0,4}$/.test(rest[1]) && Number(rest[1]) <= 65535) {
+    return runTunnel(rest[0], Number(rest[1]));
+  }
   if (command === "install-ssh-config" && rest.length === 0) {
     console.log(installSshConfig(wh));
     return 0;

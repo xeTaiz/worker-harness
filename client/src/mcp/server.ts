@@ -84,14 +84,17 @@ export async function startMcpServer(transport: Transport, options: McpServerOpt
       log(`event notifications unavailable: ${errorText(error)}`);
     }
   };
-  server.onclose = () => started?.stop();
+  server.onclose = () => {
+    started?.stop();
+    void registry.close();
+  };
 
   await server.connect(transport);
   return {
     server,
     close: async () => {
       started?.stop();
-      await server.close();
+      await Promise.all([registry.close(), server.close()]);
     },
   };
 }

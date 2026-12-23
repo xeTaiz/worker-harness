@@ -1,4 +1,5 @@
 /** Human-readable renderings of API objects for agents (OMP and MCP). */
+import type { ForwardEntry } from "../forward.ts";
 import { isThisMachine } from "../machine.ts";
 import type {
   JobLogs,
@@ -255,8 +256,15 @@ export function formatTunnel(tunnel: TunnelView): string {
   return `${tunnel.name} id=${tunnel.id} worker=${tunnel.worker_id} port ${tunnel.remote_port} → ${tunnel.origin} (agents: send Authorization: Bearer <WH API key>; browsers: tunnel op=open)`;
 }
 
-export function formatTunnels(tunnels: TunnelView[]): string {
-  return tunnels.length === 0 ? "No tunnels." : tunnels.map(formatTunnel).join("\n");
+export function formatForward({ id, name, forward, lost }: ForwardEntry): string {
+  let state = "direct through tailcat, no login";
+  if (lost !== null) state = `CLOSED, the connection was lost: ${stripControl(lost)}; add it again`;
+  else if (forward.downReason !== null) state = `reconnecting, not usable now, last error: ${stripControl(forward.downReason)}`;
+  return `${name} id=${id} worker=${forward.worker.id} port ${forward.remotePort} → ${forward.url} (${state})`;
+}
+
+export function formatTunnels(tunnels: TunnelView[], forwards: ForwardEntry[]): string {
+  return [...forwards.map(formatForward), ...tunnels.map(formatTunnel)].join("\n") || "No tunnels.";
 }
 
 export function formatNotebook(notebook: NotebookView): string {

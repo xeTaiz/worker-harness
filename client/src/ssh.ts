@@ -14,10 +14,14 @@ const MAX_CONTROL_DIR = 107 - 5 - 40 - 17;
 const ERROR_FILE_VARIABLE = "WH_SSH_ERROR_FILE";
 
 /** `code: message` on one line. */
-export function errorLine(error: unknown): string {
+export function errorText(error: unknown): string {
   const timeout = error instanceof DOMException && error.name === "TimeoutError";
   const message = timeout ? "the orchestrator did not answer in time" : error instanceof Error ? error.message : String(error);
-  return `wh: ${error instanceof WhApiError ? `${error.code}: ` : ""}${message}`.replace(/\s*[\r\n]+\s*/g, " | ");
+  return `${error instanceof WhApiError ? `${error.code}: ` : ""}${message}`.replace(/\s*[\r\n]+\s*/g, " | ");
+}
+
+export function errorLine(error: unknown): string {
+  return `wh: ${errorText(error)}`;
 }
 
 /** Creates the private directory of the shared connections. It lives on a tmpfs, so it can be gone after a reboot. */

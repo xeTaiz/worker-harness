@@ -29,10 +29,15 @@ export interface TailcatKey {
   release(): void;
 }
 
+/** This machine or the worker cannot make a direct connection. The ports of the worker may still be reachable through the orchestrator. */
+export class DirectUnavailable extends Error {
+  override name = "DirectUnavailable";
+}
+
 /** The setup script installs into ~/.local/bin, which need not be on PATH. */
 function tailcatBinary(env: Env): string {
   const found = Bun.which("tailcat", { PATH: `${env.PATH ?? ""}:${join(env.HOME || homedir(), ".local", "bin")}` });
-  if (!found) throw new Error("tailcat is not installed; run the Worker Harness setup command again");
+  if (!found) throw new DirectUnavailable("tailcat is not installed; run the Worker Harness setup command again");
   return found;
 }
 
@@ -81,12 +86,25 @@ export interface TailcatOptions {
   api: WhApi;
   workerId: string;
   /** tailcat arguments after the key and relay options, e.g. `[address, "22"]`. */
-  command: (address: string) => string[];
+  command: (address: string, derpmapUrl: string) => string[];
   /** stdin and stdout of tailcat. */
   stdio: "inherit" | "ignore";
   /** Ends tailcat; the call then resolves. */
   signal?: AbortSignal;
+  /** Receives the stderr of tailcat as it arrives. */
+  onStderr?: (text: string) => void;
   env?: Env;
+}
+
+function spawnTailcat(args: string[], stdio: TailcatOptions["stdio"], key: TailcatKey, env: Env) {
+  // A separate session keeps Ctrl-C in the terminal away from a connection that other commands share.
+  // tailcat inherits the lock, so its key stays taken until it has ended. The death signal ends it with a killed parent.
+  const command = ["setpriv", "--pdeathsig", "KILL", tailcatBinary(env), `--key=${key.name}`, ...args];
+  try {
+    return Bun.spawn(command, { env: tailcatEnv(env), stdio: [stdio, stdio, "pipe", key.fd], detached: true });
+  } catch (error) {
+    throw new DirectUnavailable(`tailcat cannot be started: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  }
 }
 
 /** Gets access to the worker and runs tailcat until it ends. Rejects when access or tailcat fails. */
@@ -96,12 +114,7 @@ export async function runTailcat(options: TailcatOptions): Promise<void> {
   try {
     const access = await api.openSshAccess(workerId, key.publicKey, requestSignal(signal));
     signal?.throwIfAborted();
-    // A separate session keeps Ctrl-C in the terminal away from a connection that other commands share.
-    // tailcat inherits the lock, so its key stays taken until it has ended. The death signal ends it with a killed parent.
-    const child = Bun.spawn(
-      ["setpriv", "--pdeathsig", "KILL", tailcatBinary(env), `--key=${key.name}`, `--derpmap-url=${access.derpmap_url}`, ...options.command(access.address)],
-      { env: tailcatEnv(env), stdio: [stdio, stdio, "pipe", key.fd], detached: true },
-    );
+    const child = spawnTailcat([`--derpmap-url=${access.derpmap_url}`, ...options.command(access.address, access.derpmap_url)], stdio, key, env);
     // A failed renewal is retried an hour later, long before the listener expires.
     const renewal = setInterval(() => void api.openSshAccess(workerId, key.publicKey, requestSignal(signal)).catch(() => {}), RENEW_MS);
     let killTimer: Timer | undefined;
@@ -113,9 +126,13 @@ export async function runTailcat(options: TailcatOptions): Promise<void> {
     try {
       let stderr = "";
       const decoder = new TextDecoder();
-      for await (const chunk of child.stderr) stderr = (stderr + decoder.decode(chunk, { stream: true })).slice(-STDERR_TAIL_CHARS);
+      for await (const chunk of child.stderr) {
+        const text = decoder.decode(chunk, { stream: true });
+        stderr = (stderr + text).slice(-STDERR_TAIL_CHARS);
+        options.onStderr?.(text);
+      }
       const code = await child.exited;
-      if (code !== 0 && !signal?.aborted) throw new Error(`tailcat failed: ${stderr.trim() || `exit code ${code}`}`);
+      if (code !== 0 && !signal?.aborted) throw new DirectUnavailable(`tailcat failed: ${stderr.trim() || `exit code ${code}`}`);
     } finally {
       signal?.removeEventListener("abort", stop);
       clearTimeout(killTimer);

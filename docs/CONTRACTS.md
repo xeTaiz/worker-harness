@@ -508,8 +508,8 @@ writes nothing when the policy is up to date. `wh-server sync-policy` runs
 - One API module (`client/src/api.ts`) used by the OMP extension
   (`client/src/extension/`) and the MCP server (`client/src/mcp/`).
 - Tools: `wh_read` (logs, jobs, workers) and `wh_dispatch` (run, stop, move, tunnel,
-  notebook, cluster_submit). `tunnel` takes `op` list, add, open or remove; `notebook`
-  takes `op` list, start or stop. `move` edits a queued job and previews `to_position`;
+  notebook, cluster_submit). `tunnel` takes `op` list, add, open (orchestrator tunnels only)
+  or remove; `notebook` takes `op` list, start or stop. `move` edits a queued job and previews `to_position`;
   `confirm: true` commits the move. `worker` parameters accept ID, name or hostname
   (case-insensitive). Slash commands: `/wh-usage` shows usage, `/wh-pool [on|off|status]`
   toggles or inspects this machine's pool worker, `/cluster-add` adds a Slurm cluster.
@@ -522,6 +522,30 @@ writes nothing when the policy is up to date. `wh-server sync-policy` runs
   `wh install-ssh-config` adds a `Host wh-*` block to `~/.ssh/config` for other programs;
   there a leading `wh-` is removed when the full name matches no worker, and a connection
   ends with its last session. `.env` and `bunfig.toml` in the current directory have no effect.
+- Tunnels: `tunnel` `op: "add"` takes `via`. `auto` (default) opens a direct forward with
+  `tailcat forward` and the same access as `wh ssh` (POST `/workers/{id}/ssh`, repeated
+  hourly), at `http://127.0.0.1:<port>`; the port is the remote port when it is free. For the
+  worker on this machine it is always another one, because its services share the loopback of
+  the machine and need the remote port themselves. A shared worker on the same machine cannot
+  be recognized: there, start the service before the tunnel. The forward listens on loopback only, so the URL is valid only on the machine where the session runs.
+  It is open once the worker answers through tailcat, at most 10 s after tailcat started.
+  Otherwise, and when tailcat is missing or the server answers `RELAY_NOT_CONFIGURED`,
+  `WORKER_IMAGE_OUTDATED` or `LISTENER_FAILED`, an orchestrator tunnel (§4.7) is created and
+  the answer names the reason. Other server errors, and an orchestrator that does not answer,
+  are reported without a fallback.
+  `via: "orchestrator"` always creates an orchestrator tunnel, for browsers on other devices.
+  Notebooks always use one.
+- Forwards have IDs `local-<port>` and belong to the agent session: `list` and `remove`
+  include them, and they end with the session or its process. A second tailcat mapping leads
+  to port 1 of the worker, which refuses connections; when a check there every 15 s gets no
+  answer, tailcat is started again on the same local port. A forward is closed when the server
+  refuses access or the connection stays down for 5 minutes; `list` then shows why. While it is down, `add` and `list`
+  show `reconnecting` with the last error. Within a session a local port is never given to
+  another target, also not after its forward has ended, and parallel `add` calls for the same
+  worker and port share one forward.
+- `wh tunnel <worker> <port>` opens such a forward in the foreground and prints the URL on
+  stdout. Ctrl-C ends it with exit code 0. It never uses the orchestrator path: when the forward
+  cannot be opened or is lost, it says what to do and exits with 1.
 - `wh each --workers a,b [--timeout 60] -- <command>` runs `wh ssh` for each worker in parallel,
   without stdin. When a worker is done, its last 200 lines are printed with the prefix
   `[worker] `, stdout and stderr apart. Of a line over 8192 characters the end is shown after

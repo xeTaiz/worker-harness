@@ -122,9 +122,9 @@ const CASES: Record<string, Case> = {
     text: /^Moved: [^]*bob starts 10m later[^]*revision 4/,
   },
   "tunnel list": { tool: "wh_dispatch", params: { action: "tunnel", op: "list" }, calls: [{ method: "GET", path: "/tunnels", reply: json([tunnel]) }], text: /tb id=t-1/ },
-  "tunnel add": {
+  "tunnel add via orchestrator": {
     tool: "wh_dispatch",
-    params: { action: "tunnel", op: "add", worker: "w-1", remote_port: 8080, name: "tb" },
+    params: { action: "tunnel", op: "add", worker: "w-1", remote_port: 8080, name: "tb", via: "orchestrator" },
     calls: [listWorkers, { method: "POST", path: "/tunnels", body: { worker_id: "w-1", remote_port: 8080, name: "tb" }, reply: json(tunnel, 201) }],
     text: /→ https:\/\/0123456789ab\.t\.example \(agents: send Authorization: Bearer/,
   },
@@ -190,6 +190,10 @@ describe("parameter validation happens before any request", () => {
     ["out of range", { action: "tunnel", op: "add", worker: "w", name: "n", remote_port: 70000 }, /remote_port must be <= 65535/],
     ["unknown op", { action: "tunnel", op: "ping" }, /op must be one of list, add, open, remove, start, stop/],
     ["missing op", { action: "tunnel" }, /missing required parameter op/],
+    ["unknown via", { action: "tunnel", op: "add", worker: "w", name: "n", remote_port: 80, via: "direct" }, /via must be one of auto, orchestrator/],
+    ["via with another op", { action: "tunnel", op: "list", via: "auto" }, /tunnel op=list does not take via/],
+    ["open of a direct connection", { action: "tunnel", op: "open", tunnel_id: "local-8080" }, /open http:\/\/127\.0\.0\.1:8080 on the machine/],
+    ["remove of an unknown direct connection", { action: "tunnel", op: "remove", tunnel_id: "local-8080" }, /This session has no tunnel local-8080/],
     ["tunnel op=start", { action: "tunnel", op: "start" }, /tunnel does not support op=start; expected one of list, add, open, remove/],
     ["tunnel op=stop", { action: "tunnel", op: "stop" }, /tunnel does not support op=stop/],
     ["notebook op=add", { action: "notebook", op: "add" }, /notebook does not support op=add; expected one of list, start, stop/],

@@ -2,9 +2,12 @@
  * Core `wh_read` / `wh_dispatch` actions (CONTRACTS §10), host-independent.
  * `cluster_submit` is contributed by the Slurm slice through the registry hook.
  */
-import type { WhApi } from "../api.ts";
+import { WhApiError, type WhApi } from "../api.ts";
 import { ToolRegistry, type ActionSpec, type DispatchContext, type DispatchResult } from "../extension/registry.ts";
+import { SessionForwards } from "../forward.ts";
 import { isThisMachine } from "../machine.ts";
+import { errorText } from "../ssh.ts";
+import { DirectUnavailable } from "../tailcat.ts";
 import { followJobLogs } from "../sse.ts";
 import { JOB_STATES, TERMINAL_JOB_STATES, type JobLogs, type JobState, type JobView } from "../types.ts";
 import { resolveWorker } from "../workers.ts";
@@ -40,14 +43,18 @@ const p = {
   to_position: { type: "integer", minimum: 1, description: "Target one-based queue position" },
   confirm: { type: "boolean", description: "true commits the move to to_position; otherwise it is only previewed" },
   remote_port: { type: "integer", minimum: 1, maximum: 65535, description: "Service port on the worker" },
+  via: { type: "string", enum: ["auto", "orchestrator"], description: "Path of a new tunnel: auto (default) connects directly to this machine and falls back to the orchestrator; orchestrator gives a URL for browsers on other devices" },
   tunnel_id: { type: "string", minLength: 1, description: "Tunnel ID" },
   notebook_id: { type: "string", minLength: 1, description: "Notebook ID" },
   notebook_path: { type: "string", description: "Notebook file relative to cwd", "x-omp-path": false },
 } satisfies Record<string, JsonSchemaProperty>;
 
 const TUNNEL_ACCESS =
-  "Each tunnel is served at its own origin (https://<label>.<tunnel domain>/). Agents call <origin>/<path> directly with `Authorization: Bearer <WH API key>`; humans use the one-time browser login URL of tunnel op=open.";
+  "Each orchestrator tunnel is served at its own origin (https://<label>.<tunnel domain>/). Agents call <origin>/<path> directly with `Authorization: Bearer <WH API key>`; humans use the one-time browser login URL of tunnel op=open.";
 const NOTEBOOK_ACCESS = `${TUNNEL_ACCESS} marimo additionally asks for its own password, marimo_token (without a header: append ?access_token=<marimo_token> to the URL).`;
+
+/** The worker cannot give direct access, but the orchestrator can still reach its ports. */
+const ONLY_DIRECT_FAILS = ["RELAY_NOT_CONFIGURED", "WORKER_IMAGE_OUTDATED", "LISTENER_FAILED"];
 
 type Params = Record<string, unknown>;
 
@@ -81,12 +88,12 @@ function action(
 interface Op {
   required: string[];
   optional?: string[];
-  run: (params: Params) => Promise<DispatchResult>;
+  run: (params: Params, context: DispatchContext) => Promise<DispatchResult>;
 }
 
 /** An action whose `op` selects the operation; `op` is one shared property, so each action checks its own values. */
 function opAction(name: string, description: string, properties: Record<string, JsonSchemaProperty>, ops: Record<string, Op>): ActionSpec {
-  return action(description, { op: p.op, ...properties }, ["op"], async (params) => {
+  return action(description, { op: p.op, ...properties }, ["op"], async (params, context) => {
     const op = need(str(params, "op"), "op");
     if (!Object.hasOwn(ops, op)) throw new Error(`${name} does not support op=${op}; expected one of ${Object.keys(ops).join(", ")}`);
     const { required, optional = [], run } = ops[op];
@@ -94,8 +101,39 @@ function opAction(name: string, description: string, properties: Record<string, 
     if (missing.length) throw new Error(`${name} op=${op}: missing required parameter ${missing.join(", ")}`);
     const extra = Object.keys(params).filter((key) => key !== "op" && params[key] !== undefined && !required.includes(key) && !optional.includes(key));
     if (extra.length) throw new Error(`${name} op=${op} does not take ${extra.join(", ")}`);
-    return run(params);
+    return run(params, context);
   });
+}
+
+async function addTunnel(api: WhApi, forwards: SessionForwards, params: Params, signal?: AbortSignal): Promise<DispatchResult> {
+  const session = forwards.current;
+  const worker = await resolveWorker(api, need(str(params, "worker"), "worker"));
+  const remotePort = need(num(params, "remote_port"), "remote_port");
+  const name = need(str(params, "name"), "name");
+  let reason: string | null = null;
+  if (str(params, "via") !== "orchestrator") {
+    try {
+      const entry = await session.add(worker, remotePort, name, signal);
+      const { url, localPort } = entry.forward;
+      const state = entry.forward.downReason === null ? "Tunnel open" : "This tunnel exists already and is reconnecting";
+      return {
+        text: `${state}: ${format.formatForward(entry)}\nThe URL is valid only on the machine where this session runs, until the session ends; use via=orchestrator for a browser elsewhere.`,
+        details: { id: entry.id, name: entry.name, worker_id: worker.id, remote_port: remotePort, local_port: localPort, url, reconnecting: entry.forward.downReason },
+      };
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (!(error instanceof DirectUnavailable) && !(error instanceof WhApiError && ONLY_DIRECT_FAILS.includes(error.code))) throw error;
+      reason = format.stripControl(errorText(error));
+    }
+  }
+  try {
+    const tunnel = await api.createTunnel({ worker_id: worker.id, remote_port: remotePort, name });
+    const note = reason === null ? "" : `\nNo direct connection, so this goes through the orchestrator. Reason: ${reason}`;
+    return { text: `Tunnel created through the orchestrator: ${format.formatTunnel(tunnel)}${note}`, details: reason === null ? tunnel : { ...tunnel, fallback_reason: reason } };
+  } catch (error) {
+    if (reason === null) throw error;
+    throw new Error(`No direct connection (${reason}), and the orchestrator tunnel failed: ${errorText(error)}`, { cause: error });
+  }
 }
 
 /** Follows the log, keeping only the last `tail` lines. */
@@ -176,8 +214,9 @@ async function moveJob(api: WhApi, params: Params): Promise<DispatchResult> {
 }
 
 /** Registers every core action; `localHash` labels this machine's personal worker. */
-export function createToolRegistry(api: WhApi, localHash: string | null): ToolRegistry {
+export function createToolRegistry(api: WhApi, localHash: string | null, forwards = new SessionForwards(api, { localHash })): ToolRegistry {
   const registry = new ToolRegistry();
+  registry.close = () => forwards.close();
   const read = (name: string, spec: ActionSpec) => registry.read.add(name, spec);
   const dispatch = (name: string, spec: ActionSpec) => registry.dispatch.add(name, spec);
   const workerId = async (params: Params) => (await resolveWorker(api, need(str(params, "worker"), "worker"))).id;
@@ -300,31 +339,29 @@ export function createToolRegistry(api: WhApi, localHash: string | null): ToolRe
     "tunnel",
     opAction(
       "tunnel",
-      `Expose an HTTP/WebSocket service port of a worker. op=list; op=add (worker, remote_port, name); op=open (tunnel_id): one-time browser login URL, expires in 60 s, for a human to open, do not fetch it yourself; op=remove (tunnel_id). ${TUNNEL_ACCESS}`,
-      { worker: p.worker, remote_port: p.remote_port, name: p.name, tunnel_id: p.tunnel_id },
+      `Reach a service port of a worker. op=list; op=add (worker, remote_port, name, optional via): by default a direct connection at http://127.0.0.1:<port> on the machine where this session runs, without login, for any TCP protocol, ending with the session (ID local-<port>). When that is not possible, the answer names the reason and gives an orchestrator tunnel (HTTP/WebSocket only), which stays until removed; via=orchestrator asks for one, for browsers on other devices. op=open (tunnel_id, orchestrator tunnels only): one-time browser login URL, expires in 60 s, for a human to open, do not fetch it yourself; op=remove (tunnel_id). In a shell, \`wh tunnel <worker> <port>\` opens a direct connection until Ctrl-C. ${TUNNEL_ACCESS}`,
+      { worker: p.worker, remote_port: p.remote_port, name: p.name, via: p.via, tunnel_id: p.tunnel_id },
       {
         list: {
           required: [],
           run: async () => {
             const tunnels = await api.listTunnels();
-            return { text: format.formatTunnels(tunnels), details: tunnels };
+            const local = forwards.current.list();
+            const details = local.map(({ id, name, forward, lost }) => ({ id, name, worker_id: forward.worker.id, remote_port: forward.remotePort, local_port: forward.localPort, url: forward.url, reconnecting: lost === null ? forward.downReason : null, lost }));
+            return { text: format.formatTunnels(tunnels, local), details: [...details, ...tunnels] };
           },
         },
         add: {
           required: ["worker", "remote_port", "name"],
-          run: async (params) => {
-            const tunnel = await api.createTunnel({
-              worker_id: await workerId(params),
-              remote_port: need(num(params, "remote_port"), "remote_port"),
-              name: need(str(params, "name"), "name"),
-            });
-            return { text: `Tunnel created: ${format.formatTunnel(tunnel)}`, details: tunnel };
-          },
+          optional: ["via"],
+          run: (params, context) => addTunnel(api, forwards, params, context.signal),
         },
         open: {
           required: ["tunnel_id"],
           run: async (params) => {
-            const ticket = await api.createTunnelTicket(need(str(params, "tunnel_id"), "tunnel_id"));
+            const id = need(str(params, "tunnel_id"), "tunnel_id");
+            if (id.startsWith("local-")) throw new Error(`${id} is a direct connection without login: open http://127.0.0.1:${id.slice("local-".length)} on the machine where this session runs`);
+            const ticket = await api.createTunnelTicket(id);
             return { text: `Open in a browser within 60 s (one-time): ${ticket.url}`, details: ticket };
           },
         },
@@ -332,7 +369,8 @@ export function createToolRegistry(api: WhApi, localHash: string | null): ToolRe
           required: ["tunnel_id"],
           run: async (params) => {
             const id = need(str(params, "tunnel_id"), "tunnel_id");
-            await api.deleteTunnel(id);
+            if (!id.startsWith("local-")) await api.deleteTunnel(id);
+            else if (!(await forwards.current.remove(id))) throw new Error(`This session has no tunnel ${id}`);
             return { text: `Tunnel ${id} removed.`, details: { id } };
           },
         },
