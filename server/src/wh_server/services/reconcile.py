@@ -38,12 +38,17 @@ GPU_IDLE_SECONDS = 600.0
 GPU_IDLE_REASON = "gpu_idle_timeout"
 PROBE_TIMEOUT = 30.0
 
-def worker_lost(worker: Row, now: float) -> bool:
-    """Offline for ``LOST_AFTER_OFFLINE_SECONDS`` after the offline threshold passed."""
+def worker_lost(worker: Row, now: float, started_at: float) -> bool:
+    """Offline for ``LOST_AFTER_OFFLINE_SECONDS`` after the offline threshold passed.
+
+    Silence counts from ``started_at`` at the earliest: heartbeats could not
+    arrive while the server was down.
+    """
     if worker["status"] != "offline":
         return False
     last = worker["last_heartbeat"]
-    return last is None or now - last >= workers_service.OFFLINE_AFTER_SECONDS + LOST_AFTER_OFFLINE_SECONDS
+    since = started_at if last is None else max(last, started_at)
+    return now - since >= workers_service.OFFLINE_AFTER_SECONDS + LOST_AFTER_OFFLINE_SECONDS
 
 async def probe_job(deps: Deps, job: Row) -> None:
     worker = await workers_service.get_worker_record(deps.db, job["worker_id"])
@@ -119,7 +124,7 @@ async def idle_handoff(deps: Deps, worker: Row, active: list[Row], queued: list[
 async def reconcile_worker(deps: Deps, worker: Row) -> None:
     now = deps.clock()
     active = await jobs_repo.list_worker_jobs(deps.db, worker["id"], jobs_repo.ACTIVE_STATES)
-    if worker_lost(worker, now):
+    if worker_lost(worker, now, deps.started_at):
         for job in active:
             await dispatch.mark_lost(deps, job, "worker offline")
         return

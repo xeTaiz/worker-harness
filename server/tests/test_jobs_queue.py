@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from dataclasses import replace
 from typing import Any
 
 import httpx
@@ -341,6 +342,19 @@ async def test_offline_worker_jobs_lost_after_grace(deps: Deps, clock: FakeClock
     await reconcile.reconcile_once(deps)
     assert (await jobs_repo.get_job(deps.db, job["id"]))["state"] == "lost"
     assert (await events_of(deps, setup["alice"]))[-1]["type"] == "job_lost"
+
+async def test_silence_before_server_start_does_not_count(deps: Deps, clock: FakeClock, setup: dict[str, Any]) -> None:
+    worker = await add_worker(deps, group_id=setup["shared"])
+    script_runner(deps, "launch", RUNNING)
+    job = await submit(deps, setup["alice"], worker)
+    clock.advance(3600)  # server outage: no heartbeats could arrive
+    restarted = replace(deps)
+    await deps.db.execute("UPDATE workers SET status='offline' WHERE id=?", (worker,))
+    await reconcile.reconcile_once(restarted)
+    assert (await jobs_repo.get_job(deps.db, job["id"]))["state"] == "running"
+    clock.advance(120 + 600)
+    await reconcile.reconcile_once(restarted)
+    assert (await jobs_repo.get_job(deps.db, job["id"]))["state"] == "lost"
 
 # ── Leases' waiting jobs ──────────────────────────────────────────────
 

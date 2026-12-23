@@ -222,6 +222,27 @@ test("get_job_logs with follow_seconds streams until the job's stream ends", asy
   expect(result.text).toBe("epoch 1\nepoch 2");
 });
 
+test("get_job_logs with follow_seconds returns only the last tail lines", async () => {
+  fake = startFakeApi({
+    "GET /jobs/j-1/logs/stream": () => {
+      const stream = sseResponse();
+      for (let n = 1; n <= 7; n++) stream.send(`id: ${n * 8}\nevent: log\ndata: epoch ${n}\n\n`);
+      stream.send("event: end\ndata: finished\n\n");
+      stream.close();
+      return stream.response;
+    },
+  });
+  const result = await registryFor(fake.api).read.execute({ action: "get_job_logs", job_id: "j-1", follow_seconds: 30, tail: 2 }, {});
+  expect(result.text).toBe("(earlier lines truncated)\nepoch 6\nepoch 7");
+  expect(result.details).toEqual({ lines: ["epoch 6", "epoch 7"], streamed: true });
+});
+
+test("remote path parameters opt out of omp's local path handling", () => {
+  const { properties } = registryFor(offlineApi).dispatch.schema();
+  expect(properties.cwd["x-omp-path"]).toBe(false);
+  expect(properties.notebook_path["x-omp-path"]).toBe(false);
+});
+
 describe("registry hook for other client slices", () => {
   test("a slice action is exposed in the schema and receives only its validated parameters", async () => {
     const registry = registryFor(offlineApi);

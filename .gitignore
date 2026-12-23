@@ -8,3 +8,7 @@ node_modules/
 *.sqlite-*
 .apptainer-*/
 dist/
+.env
+chaos-key
+chaos-key.pub
+worker_rclone.conf

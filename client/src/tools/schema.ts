@@ -15,6 +15,8 @@ export interface JsonSchemaProperty {
   properties?: Record<string, JsonSchemaProperty>;
   required?: readonly string[];
   items?: JsonSchemaProperty;
+  /** `false` stops omp from treating a `cwd` / `*_path` parameter as a local path. */
+  "x-omp-path"?: boolean;
 }
 
 export interface ObjectSchema {

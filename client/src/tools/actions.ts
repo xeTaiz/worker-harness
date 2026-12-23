@@ -15,21 +15,21 @@ const p = {
   name: { type: "string", minLength: 1, description: "Job, tunnel or lease name" },
   command: { type: "string", minLength: 1, description: "Shell command run by the job supervisor on the worker" },
   gpu_count: { type: "integer", minimum: 0, description: "GPUs requested; 0 starts immediately, >0 enters the worker's GPU FIFO" },
-  cwd: { type: "string", description: "Working directory on the worker" },
+  cwd: { type: "string", description: "Working directory on the worker", "x-omp-path": false },
   expected_seconds: { type: "integer", minimum: 1, description: "Expected runtime in seconds (scheduling estimate only)" },
   priority: { type: "string", description: 'Priority metadata (default "normal"); never reorders the queue' },
   submission_key: { type: "string", minLength: 1, description: "Idempotency key: same key + same request replays the existing job" },
   state: { type: "string", enum: JOB_STATES, description: "Job state filter" },
   limit: { type: "integer", minimum: 1, maximum: 1000, description: "Maximum number of jobs" },
   tail: { type: "integer", minimum: 1, maximum: 10000, description: "Last N log lines (default 200)" },
-  follow_seconds: { type: "integer", minimum: 1, maximum: 600, description: "Stream new log lines for up to N seconds (or until the job ends)" },
+  follow_seconds: { type: "integer", minimum: 1, maximum: 600, description: "Follow the log for up to N seconds (or until the job ends), then return its last `tail` lines" },
   reason: { type: "string", maxLength: 1000, description: "Reason recorded with the stop" },
   to_position: { type: "integer", minimum: 1, description: "Target one-based queue position" },
   preview_id: { type: "string", description: "Preview from preview_queue_move (expires after 60 s; on conflict re-preview, never blind-retry)" },
   remote_port: { type: "integer", minimum: 1, maximum: 65535, description: "Service port on the worker" },
   tunnel_id: { type: "string", description: "Tunnel ID" },
   notebook_id: { type: "string", description: "Notebook ID" },
-  notebook_path: { type: "string", description: "Notebook file relative to cwd" },
+  notebook_path: { type: "string", description: "Notebook file relative to cwd", "x-omp-path": false },
   kind: { type: "string", enum: ["persistent", "ephemeral"], description: "persistent personal worker, or one local ephemeral (lease) worker" },
   ttl_seconds: { type: "integer", minimum: 60, description: "Installer token validity in seconds" },
   walltime_seconds: { type: "integer", minimum: 60, description: "Ephemeral worker lifetime in seconds" },
@@ -66,12 +66,27 @@ function action(
   return { description, properties, required, run };
 }
 
-async function collectLogs(api: WhApi, jobId: string, seconds: number, outer?: AbortSignal): Promise<string[]> {
+/** Follows the log, keeping only the last `tail` lines. */
+async function collectLogs(api: WhApi, jobId: string, seconds: number, tail: number, outer?: AbortSignal): Promise<{ lines: string[]; truncated: boolean }> {
   const lines: string[] = [];
+  let truncated = false;
+  // Trim in batches so memory stays below 2 * tail without shifting on every line.
+  const trim = () => {
+    if (lines.length <= tail) return;
+    lines.splice(0, lines.length - tail);
+    truncated = true;
+  };
   const timeout = AbortSignal.timeout(seconds * 1000);
   const signal = outer ? AbortSignal.any([outer, timeout]) : timeout;
-  await followJobLogs(api, jobId, { signal, onLine: (line) => void lines.push(line) });
-  return lines;
+  await followJobLogs(api, jobId, {
+    signal,
+    onLine: (line) => {
+      lines.push(line);
+      if (lines.length >= 2 * tail) trim();
+    },
+  });
+  trim();
+  return { lines, truncated };
 }
 
 /** Registers every core action; `localHash` labels this machine's personal worker. */
@@ -111,8 +126,9 @@ export function createToolRegistry(api: WhApi, localHash: string | null): ToolRe
       const jobId = need(str(params, "job_id"), "job_id");
       const follow = num(params, "follow_seconds");
       if (follow !== undefined) {
-        const lines = await collectLogs(api, jobId, follow, context.signal);
-        return { text: lines.length ? lines.join("\n") : "(no log lines)", details: { lines, streamed: true } };
+        const { lines, truncated } = await collectLogs(api, jobId, follow, num(params, "tail") ?? 200, context.signal);
+        const text = `${truncated ? "(earlier lines truncated)\n" : ""}${lines.join("\n") || "(no log lines)"}`;
+        return { text, details: { lines, streamed: true } };
       }
       const logs = await api.getJobLogs(jobId, num(params, "tail"));
       const text = `${logs.truncated ? "(earlier lines truncated)\n" : ""}${logs.lines.join("\n") || "(no log lines)"}`;
