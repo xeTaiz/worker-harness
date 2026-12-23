@@ -30,7 +30,8 @@ class WorkerRecord(BaseModel):
 
     id: str
     name: str
-    kind: Literal["personal", "shared", "ephemeral"]
+    kind: Literal["personal", "shared", "ephemeral", "pool"]
+
     dns_name: str
     ssh_user: str
     harness_dir: str

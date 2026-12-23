@@ -3,7 +3,7 @@
  * Timestamps are Unix seconds (float); IDs are UUID strings.
  */
 
-export type WorkerKind = "personal" | "shared" | "ephemeral";
+export type WorkerKind = "personal" | "shared" | "ephemeral" | "pool";
 export type WorkerStatus = "online" | "offline" | "degraded";
 export type GroupKind = "shared" | "personal" | "named";
 
@@ -96,6 +96,10 @@ export interface WorkerView {
   /** `$HOME` folders mounted into a personal worker's home; only to the owner. */
   home_mounts?: string[] | null;
   overlay?: WorkerOverlay | null;
+  pool_enabled?: boolean | null;
+  owner_active?: boolean | null;
+  owner_active_reason?: string | null;
+  memory_limit_mb?: number | null;
   last_heartbeat: number | null;
 }
 
@@ -130,6 +134,7 @@ export interface JobCreate {
   cwd?: string;
   expected_seconds?: number;
   priority?: string;
+  storages?: string[];
   submission_key?: string;
   recipient?: string;
 }
@@ -159,6 +164,9 @@ export interface JobView {
   finished_at: number | null;
   exit_code: number | null;
   stop_reason: string | null;
+  preemptible?: boolean;
+  storages?: string[];
+  failure_reason?: string | null;
   lease_id: string | null;
 }
 
@@ -333,11 +341,13 @@ export type EventType =
   | "job_failed"
   | "job_stopped"
   | "job_lost"
+  | "job_preempting"
   | "worker_ready"
   | "worker_degraded"
   | "lease_failed"
   | "lease_ended"
   | "checkpoint_requested";
+
 
 export interface WhEvent {
   sequence: number;

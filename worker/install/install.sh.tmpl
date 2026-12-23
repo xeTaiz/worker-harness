@@ -30,6 +30,7 @@ systemctl --user show-environment >/dev/null 2>&1 \
 
 share_dir="$HOME/.local/share/wh-worker"
 config_dir="$HOME/.config/wh-worker"
+pool_config_dir="$HOME/.config/wh-worker-pool"
 unit_dir="$HOME/.config/systemd/user"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -54,7 +55,7 @@ if [ "$status" != 200 ] && [ "$status" != 201 ]; then
 fi
 
 # Write every file from the bundle and print shell-safe facts for the steps below.
-plan="$(python3 - "$work/bundle.json" "$share_dir" "$config_dir" "$unit_dir" "${CUDA_VISIBLE_DEVICES-}" <<'PY'
+plan="$(python3 - "$work/bundle.json" "$share_dir" "$config_dir" "$pool_config_dir" "$unit_dir" "${CUDA_VISIBLE_DEVICES-}" "${WH_POOL_MEMORY_MAX:-}" <<'PY'
 import json
 import os
 import re
@@ -63,8 +64,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-bundle_path, share_dir, config_dir, unit_dir, env_cuda = sys.argv[1:]
-share, config, units = Path(share_dir), Path(config_dir), Path(unit_dir)
+bundle_path, share_dir, config_dir, pool_config_dir, unit_dir, env_cuda, env_pool_mem = sys.argv[1:]
+share, config, pool_config, units = Path(share_dir), Path(config_dir), Path(pool_config_dir), Path(unit_dir)
 bundle = json.loads(Path(bundle_path).read_text())
 
 
@@ -134,6 +135,24 @@ if lease:
     emit("WALLTIME", settings["walltime_seconds"])
     emit("SETTINGS", run_dir / "settings.json")
 else:
+    old_worker_hostname = ""
+    try:
+        old_data = json.loads((config / "worker.json").read_text())
+        if isinstance(old_data, dict) and isinstance(old_data.get("worker_name"), str):
+            old_worker_hostname = old_data["worker_name"]
+    except (OSError, ValueError):
+        pass
+    emit("OLD_WORKER_HOSTNAME", old_worker_hostname)
+
+    old_pool_hostname = ""
+    try:
+        old_pool_data = json.loads((pool_config / "worker.json").read_text())
+        if isinstance(old_pool_data, dict) and isinstance(old_pool_data.get("worker_name"), str):
+            old_pool_hostname = old_pool_data["worker_name"]
+    except (OSError, ValueError):
+        pass
+    emit("OLD_POOL_HOSTNAME", old_pool_hostname)
+
     write(config / "authkey", bundle["authkey"] + "\n", 0o600)
     worker = {
         "worker_id": bundle["worker_id"],
@@ -150,6 +169,51 @@ else:
     write(config / "worker.json", json.dumps(worker, indent=2) + "\n", 0o600)
     write(units / "wh-worker.service", bundle["files"]["wh-worker.service"], 0o644)
     emit("MODE", "persistent")
+    pool = bundle.get("pool")
+    if isinstance(pool, dict) and pool.get("authkey") and pool.get("worker_id") and pool.get("hostname"):
+        pool_hostname = pool["hostname"]
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,62}", pool_hostname):
+            raise SystemExit(f"[wh-install] ERROR: invalid pool hostname {pool_hostname!r}")
+        write(pool_config / "authkey", pool["authkey"] + "\n", 0o600)
+        pool_worker = {
+            "worker_id": pool["worker_id"],
+            "worker_name": pool_hostname,
+            "display_name": pool.get("worker_name") or f"{bundle['worker_name']}-pool",
+            "registration_url": bundle["orchestrator_registration_url"],
+            "login_server": bundle["login_server"],
+            "authkey_file": str(pool_config / "authkey"),
+            "runtime": os.environ["WH_INSTALL_RUNTIME"],
+            "overlay_size_mb": 20480,
+            "pool": True,
+        }
+        write(pool_config / "worker.json", json.dumps(pool_worker, indent=2) + "\n", 0o600)
+        storages_link = pool_config / "storages.json"
+        if storages_link.is_symlink() or storages_link.exists():
+            storages_link.unlink()
+        os.symlink(str(config / "storages.json"), str(storages_link))
+        if "wh-pool-watch.py" in bundle["files"]:
+            write(share / "wh-pool-watch.py", bundle["files"]["wh-pool-watch.py"], 0o755)
+        memory_max = env_pool_mem.strip()
+        if not memory_max:
+            mem_mb = 8192
+            try:
+                for line in Path("/proc/meminfo").read_text().splitlines():
+                    if line.startswith("MemTotal:"):
+                        mem_mb = max(1024, int(line.split()[1]) // 2048)
+                        break
+            except (OSError, ValueError):
+                pass
+            memory_max = f"{mem_mb}M"
+        if "wh-worker-pool.service" in bundle["files"]:
+            pool_unit = bundle["files"]["wh-worker-pool.service"].replace("{{MEMORY_MAX}}", memory_max)
+            write(units / "wh-worker-pool.service", pool_unit, 0o644)
+        emit("POOL_INSTALL", "1")
+        emit("POOL_HOSTNAME", pool_hostname)
+        emit("POOL_WORKER_NAME", pool_worker["display_name"])
+    else:
+        emit("POOL_INSTALL", "0")
+        emit("POOL_HOSTNAME", "")
+        emit("POOL_WORKER_NAME", "")
 PY
 )" || die "cannot apply install bundle"
 eval "$plan"
@@ -376,15 +440,42 @@ esac
   || { rm -f "$image_path.tmp"; die "image $IMAGE has no startscript running wh-entrypoint; WH_WORKER_IMAGE must be the worker SIF built from worker/image/Singularity.def"; }
 mv -f "$image_path.tmp" "$image_path"
 
+bwrap_smoke_test() {
+  "$runtime" exec --contain --no-mount=cwd,hostfs,bind-paths "$image_path" \
+    bwrap --unshare-net --unshare-ipc --unshare-pid --die-with-parent \
+    --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /var/tmp \
+    -- /bin/true >/dev/null 2>&1
+}
+
 if [ "$MODE" = persistent ]; then
-  # A fresh install is a fresh worker: drop the previous Tailnet identity
-  # and worker state, which belonged to the old token's group.
+  # A fresh install is a fresh worker: drop only this worker's previous state
+  # directory so sibling workers (e.g. pool vs personal) are never wiped.
   systemctl --user stop wh-worker.service >/dev/null 2>&1 || true
-  rm -rf "$share_dir/state"
+  if [ -n "${OLD_WORKER_HOSTNAME:-}" ]; then
+    rm -rf "$share_dir/state/$OLD_WORKER_HOSTNAME"
+  fi
+  rm -rf "$share_dir/state/$WORKER_HOSTNAME"
   systemctl --user daemon-reload
   systemctl --user enable wh-worker.service
   systemctl --user restart wh-worker.service
   log "persistent worker $WORKER_NAME ($WORKER_KIND, Tailnet host $WORKER_HOSTNAME) started: systemctl --user status wh-worker.service"
+  if [ "${POOL_INSTALL:-0}" = 1 ]; then
+    if bwrap_smoke_test; then
+      systemctl --user stop wh-worker-pool.service >/dev/null 2>&1 || true
+      if [ -n "${OLD_POOL_HOSTNAME:-}" ]; then
+        rm -rf "$share_dir/state/$OLD_POOL_HOSTNAME"
+      fi
+      rm -rf "$share_dir/state/$POOL_HOSTNAME"
+      systemctl --user daemon-reload
+      systemctl --user enable wh-worker-pool.service
+      systemctl --user restart wh-worker-pool.service
+      log "pool worker $POOL_WORKER_NAME (pool, Tailnet host $POOL_HOSTNAME) started: systemctl --user status wh-worker-pool.service"
+    else
+      log "WARNING: bubblewrap smoke test failed in container; skipping pool worker setup (personal worker is running)"
+      rm -f "$unit_dir/wh-worker-pool.service"
+      systemctl --user daemon-reload >/dev/null 2>&1 || true
+    fi
+  fi
   log "to keep it running after logout: loginctl enable-linger $(id -un)"
 else
   systemd-run --user --collect --unit "wh-ephemeral-$LEASE_ID" \

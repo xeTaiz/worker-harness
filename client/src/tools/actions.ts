@@ -4,6 +4,7 @@
  */
 import type { WhApi } from "../api.ts";
 import { ToolRegistry, type ActionSpec, type DispatchContext, type DispatchResult } from "../extension/registry.ts";
+import { isThisMachine } from "../machine.ts";
 import { followJobLogs } from "../sse.ts";
 import { JOB_STATES, type InstallTokenRequest, type JobState } from "../types.ts";
 import * as format from "./format.ts";
@@ -18,6 +19,12 @@ const p = {
   cwd: { type: "string", description: "Working directory on the worker", "x-omp-path": false },
   expected_seconds: { type: "integer", minimum: 1, description: "Expected runtime in seconds (scheduling estimate only)" },
   priority: { type: "string", description: 'Priority metadata (default "normal"); never reorders the queue' },
+  storages: {
+    type: "array",
+    items: { type: "string", minLength: 1 },
+    description: "Required storage names for pool workers (only those /data/<name> mounts are bound into the job sandbox)",
+  },
+  enabled: { type: "boolean", description: "Whether the pool worker accepts and runs guest jobs (false drains running jobs)" },
   submission_key: { type: "string", minLength: 1, description: "Idempotency key: same key + same request replays the existing job" },
   state: { type: "string", enum: JOB_STATES, description: "Job state filter" },
   limit: { type: "integer", minimum: 1, maximum: 1000, description: "Maximum number of jobs" },
@@ -51,6 +58,14 @@ function str(params: Params, key: string): string | undefined {
 function num(params: Params, key: string): number | undefined {
   const value = params[key];
   return typeof value === "number" ? value : undefined;
+}
+function bool(params: Params, key: string): boolean | undefined {
+  const value = params[key];
+  return typeof value === "boolean" ? value : undefined;
+}
+function strList(params: Params, key: string): string[] | undefined {
+  const value = params[key];
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : undefined;
 }
 function need<T>(value: T | undefined, key: string): T {
   if (value === undefined) throw new Error(`missing required parameter ${key}`);
@@ -159,7 +174,7 @@ export function createToolRegistry(api: WhApi, localHash: string | null): ToolRe
   dispatch(
     "run_job",
     action(
-      "Start a job on a worker. gpu_count 0 starts immediately; >0 queues FIFO for GPUs. Its events are delivered to this session.",
+      "Start a job on a worker. gpu_count 0 starts immediately; >0 queues FIFO for GPUs. Pool workers require `storages` and run preemptible sandboxed jobs with no network access (must checkpoint to /data/<storage> on SIGTERM within 60 s). Events are delivered to this session.",
       {
         worker_id: p.worker_id,
         name: p.name,
@@ -168,6 +183,7 @@ export function createToolRegistry(api: WhApi, localHash: string | null): ToolRe
         cwd: p.cwd,
         expected_seconds: p.expected_seconds,
         priority: p.priority,
+        storages: p.storages,
         submission_key: p.submission_key,
       },
       ["worker_id", "name", "command"],
@@ -180,10 +196,36 @@ export function createToolRegistry(api: WhApi, localHash: string | null): ToolRe
           cwd: str(params, "cwd"),
           expected_seconds: num(params, "expected_seconds"),
           priority: str(params, "priority"),
+          storages: strList(params, "storages"),
           submission_key: str(params, "submission_key"),
           recipient: context.recipient,
         });
         return { text: `Submitted: ${format.formatJob(job)}`, details: job };
+      },
+    ),
+  );
+  dispatch(
+    "set_pool",
+    action(
+      "Enable or disable a pool worker (disabling preempts running/queued pool jobs with 60 s grace). Defaults to this machine's pool worker when worker_id is omitted.",
+      {
+        worker_id: p.worker_id,
+        enabled: p.enabled,
+      },
+      ["enabled"],
+      async (params) => {
+        const enabled = need(bool(params, "enabled"), "enabled");
+        let workerId = str(params, "worker_id");
+        if (!workerId) {
+          const workers = await api.listWorkers();
+          const localPool = workers.find((w) => w.kind === "pool" && isThisMachine(w, localHash));
+          if (!localPool) {
+            throw new Error("no local pool worker found on this machine; pass worker_id explicitly");
+          }
+          workerId = localPool.id;
+        }
+        const updated = await api.setWorkerPool(workerId, enabled);
+        return { text: `Pool ${enabled ? "enabled" : "disabled"}: ${format.formatWorkerLine(updated, localHash)}`, details: updated };
       },
     ),
   );
@@ -288,5 +330,28 @@ export function createToolRegistry(api: WhApi, localHash: string | null): ToolRe
       },
     ),
   );
+
+  registry.addCommand(
+    "wh-pool",
+    async (args) => {
+      const mode = args.trim().toLowerCase();
+      const workers = await api.listWorkers();
+      const localPool = workers.find((w) => w.kind === "pool" && isThisMachine(w, localHash));
+      if (!localPool) {
+        return "No local pool worker found on this machine.";
+      }
+      if (!mode || mode === "status") {
+        return format.formatWorkerLine(localPool, localHash);
+      }
+      if (mode === "on" || mode === "off") {
+        const updated = await api.setWorkerPool(localPool.id, mode === "on");
+        return `Pool ${mode}: ${format.formatWorkerLine(updated, localHash)}`;
+      }
+      return "Usage: /wh-pool [on|off|status]";
+    },
+    "Toggle or inspect this machine's preemptible pool worker (/wh-pool [on|off|status])",
+  );
+
   return registry;
 }
+

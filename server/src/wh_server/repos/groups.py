@@ -83,3 +83,17 @@ async def list_member_ids(conn: Conn, group_id: str) -> list[str]:
         "SELECT user_id FROM group_members WHERE group_id=? ORDER BY user_id", (group_id,)
     )
     return [row["user_id"] for row in rows]
+
+
+async def share_named_group(conn: Conn, user_a: str, user_b: str) -> bool:
+    """Whether ``user_a`` and ``user_b`` share at least one ``named`` group (``shared`` excluded)."""
+    row = await conn.fetchone(
+        """SELECT 1 FROM group_members AS ma
+           JOIN group_members AS mb ON mb.group_id = ma.group_id
+           JOIN worker_groups AS g ON g.id = ma.group_id
+           WHERE g.kind = 'named' AND ma.user_id = ? AND mb.user_id = ?
+           LIMIT 1""",
+        (user_a, user_b),
+    )
+    return row is not None
+

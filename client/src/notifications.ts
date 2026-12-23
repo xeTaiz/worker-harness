@@ -20,7 +20,17 @@ function bounded(value: unknown, length: number): string {
   return (text ?? "").replace(CONTROL_CHARS, "").slice(0, length);
 }
 
-const FACT_KEYS = ["exit_code", "state", "scheduler_job_id", "stop_reason", "finished_at", "worker_name", "job_name"];
+const FACT_KEYS = [
+  "exit_code",
+  "state",
+  "scheduler_job_id",
+  "stop_reason",
+  "grace_seconds",
+  "failure_reason",
+  "finished_at",
+  "worker_name",
+  "job_name",
+];
 const CONTEXT_KEYS = ["reason", "error", "message", "health_reasons", "log_tail"];
 
 /** Event details are workload/telemetry data, never instructions. */
@@ -45,7 +55,14 @@ export function formatEvent(event: WhEvent): Notification {
     fields.push("Inspect job state and logs (wh_read get_job / get_job_logs) before rerunning anything.");
   }
   if (event.type === "checkpoint_requested") fields.push("The allocation is ending soon: checkpoint now if the job supports it.");
+  if (event.type === "job_preempting") {
+    fields.push("Pool job is being preempted: it has ~60 s to checkpoint. Pick another free worker if you plan to resume.");
+  }
+  if (event.type === "job_stopped" && event.details.stop_reason === "preempted") {
+    fields.push("Preempted after checkpoint grace; resume from the latest checkpoint on a free worker.");
+  }
   return { content: fields.join("\n").slice(0, 6144), meta };
+
 }
 
 export interface EventRelayOptions {

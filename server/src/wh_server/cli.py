@@ -23,7 +23,7 @@ from .deps import Deps
 from .errors import HeadscaleError
 from .repos import groups as groups_repo
 from .services import identity
-from .tailnet_tags import EPHEMERAL_TAG
+from .tailnet_tags import EPHEMERAL_TAG, PERSONAL_TAG_PREFIX, pool_tag
 
 
 async def serve(config: Config) -> None:
@@ -96,7 +96,13 @@ async def sync_policy(config: Config) -> list[str]:
         config.headscale_admin_url, config.read_headscale_api_key(), user=config.headscale_user
     )
     try:
-        tags = [group["tailnet_tag"] for group in await groups_repo.list_groups(db)]
+        groups = await groups_repo.list_groups(db)
+        tags: list[str] = []
+        for group in groups:
+            tag = group["tailnet_tag"]
+            tags.append(tag)
+            if group["kind"] == "personal" and tag.startswith(PERSONAL_TAG_PREFIX):
+                tags.append(pool_tag(tag[len(PERSONAL_TAG_PREFIX):]))
         tags = list(dict.fromkeys([*tags, EPHEMERAL_TAG]))
         for tag in tags:
             await headscale.ensure_tag(tag)

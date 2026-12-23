@@ -21,7 +21,14 @@ from ..repos import leases as leases_repo
 from ..repos import storages as storages_repo
 from ..repos import users as users_repo
 from ..repos import workers as workers_repo
-from ..tailnet_tags import EPHEMERAL_TAG, PERSONAL_TAG_PREFIX, WORKER_TAG_PREFIX
+from ..tailnet_tags import (
+    EPHEMERAL_TAG,
+    PERSONAL_TAG_PREFIX,
+    POOL_TAG_PREFIX,
+    WORKER_TAG_PREFIX,
+    personal_tag,
+    pool_username_from_tag,
+)
 from ..views import storage_path_error, storage_path_ok
 from . import jobs as jobs_service
 from . import leases as leases_service
@@ -70,7 +77,14 @@ class ReportOverlay(_Report):
     size_mb: int | None = Field(default=None, ge=0)
     free_mb: int | None = Field(default=None, ge=0)
 
-ENVIRONMENT_FIELDS = ("local_volumes", "cache_path", "home_mounts", "overlay")
+class ReportPoolHost(_Report):
+    owner_active: bool = False
+    owner_active_reason: str | None = Field(default=None, max_length=200)
+    memory_limit_mb: int | None = Field(default=None, ge=0)
+    oom_kill_count: int | None = Field(default=None, ge=0)
+    pool_gpu_uuids: list[str] = Field(default_factory=list, max_length=64)
+
+ENVIRONMENT_FIELDS = ("local_volumes", "cache_path", "home_mounts", "overlay", "pool_host")
 
 class WorkerReport(_Report):
     worker_id: str = Field(min_length=1, max_length=100)
@@ -93,6 +107,7 @@ class WorkerReport(_Report):
     cache_path: str | None = Field(default=None, max_length=4096)
     home_mounts: list[str] | None = Field(default=None, max_length=256)
     overlay: ReportOverlay | None = None
+    pool_host: ReportPoolHost | None = None
 
 class RegisterResponse(BaseModel):
     worker_id: str
@@ -136,6 +151,18 @@ async def _placement(
             assert group is not None, "every user has a personal group"
             return Placement("ephemeral", group["id"], lease["owner_user_id"], lease)
     for tag in identity.tags:
+        if tag.startswith(POOL_TAG_PREFIX):
+            username = pool_username_from_tag(tag)
+            if username is None:
+                continue
+            group = await groups_repo.get_group_by_tag(tx, personal_tag(username))
+            if group is None or group["kind"] != "personal":
+                continue
+            owner = await users_repo.get_user(tx, group["owner_user_id"])
+            if owner is None or owner["disabled"]:
+                raise unknown_node("the pool worker's owner is disabled")
+            return Placement("pool", group["id"], group["owner_user_id"])
+    for tag in identity.tags:
         if tag.startswith(WORKER_TAG_PREFIX) or tag.startswith(PERSONAL_TAG_PREFIX):
             group = await groups_repo.get_group_by_tag(tx, tag)
             if group is None:
@@ -149,17 +176,21 @@ async def _placement(
     raise unknown_node()
 
 async def _health(
-    tx: Transaction, group_id: str, report: WorkerReport
+    tx: Transaction, group_id: str, report: WorkerReport, *, kind: str = "shared"
 ) -> tuple[str, list[str], dict[str, str]]:
     """(status, health_reasons, known observed {storage_id: path}).
 
     Jobs rely on ``/data/<storage name>``: a required storage reported at another path degrades the
     worker. An optional storage at a wrong path stays storage-scoped (WorkerView ``path_ok`` false)
-    and never degrades the worker. Either way the storage counts as observed (CONTRACTS §5, §7).
+    and never degrades the worker. Pool workers skip group-required storage checks because pool
+    jobs declare their required storages per submission. Either way the storage counts as observed
+    (CONTRACTS §5, §7).
     """
     reported = {storage.storage_id: storage.path for storage in report.storages}
     known = await storages_repo.names_by_id(tx, list(reported))
     reasons = [f"unknown storage marker {storage_id} at {path}" for storage_id, path in reported.items() if storage_id not in known]
+    if kind == "pool":
+        return "online", reasons, {storage_id: path for storage_id, path in reported.items() if storage_id in known}
     required = await storages_repo.list_group_storages(tx, group_id)
     missing = [storage for storage in required if storage["id"] not in known]
     misplaced = [
@@ -238,7 +269,7 @@ async def _register(
                 owner_user_id=placement.owner_user_id,
                 now=now,
             )
-        status, reasons, observed = await _health(tx, placement.group_id, report)
+        status, reasons, observed = await _health(tx, placement.group_id, report, kind=placement.kind)
         if report.startup_error:
             status = "degraded"
             reasons = [f"startup failed: {report.startup_error}", *reasons]
@@ -286,10 +317,26 @@ async def _register(
             worker_id=worker["id"], kind=worker["kind"], group_id=worker["group_id"],
             status=worker["status"], stop_requested=True,
         )
-    try:
-        await jobs_service.on_worker_online(deps, report.worker_id)
-    except Exception:
-        log.exception("dispatch after registration of worker %s failed", report.worker_id)
+    if worker["kind"] == "pool" and (
+        not worker["pool_enabled"]
+        or (report.pool_host is not None and report.pool_host.owner_active)
+    ):
+        try:
+            from . import reconcile
+            reason = (
+                "pool_disabled"
+                if not worker["pool_enabled"]
+                else (report.pool_host.owner_active_reason or "owner_active")
+            )
+            await reconcile.preempt_pool_worker(deps, worker, reason=reason, wait=False)
+
+        except Exception:
+            log.exception("preemption after registration of pool worker %s failed", report.worker_id)
+    else:
+        try:
+            await jobs_service.on_worker_online(deps, report.worker_id)
+        except Exception:
+            log.exception("dispatch after registration of worker %s failed", report.worker_id)
     return RegisterResponse(
         worker_id=worker["id"],
         kind=worker["kind"],

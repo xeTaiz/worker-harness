@@ -8,6 +8,7 @@ from typing import Any
 from ..auth.principal import Principal
 from ..database import Conn, Row
 from ..deps import Deps
+from ..errors import ApiError, not_found
 from ..ports import WorkerRecord
 from ..repos import groups as groups_repo
 from ..repos import jobs as jobs_repo
@@ -39,11 +40,24 @@ async def get_worker_record(conn: Conn, worker_id: str) -> WorkerRecord | None:
     row = await workers_repo.get_worker(conn, worker_id)
     return record_of(row) if row else None
 
+async def is_visible(conn: Conn, principal: Principal, row: Row) -> bool:
+    if principal.is_admin:
+        return True
+    if await groups_repo.is_member(conn, row["group_id"], principal.user_id):
+        return True
+    if row["kind"] == "pool":
+        owner_id = row["owner_user_id"]
+        if owner_id == principal.user_id:
+            return True
+        if owner_id and await groups_repo.share_named_group(conn, principal.user_id, owner_id):
+            return True
+    return False
+
 async def _visible_row(conn: Conn, principal: Principal, worker_id: str) -> Row | None:
     row = await workers_repo.get_worker(conn, worker_id)
     if row is None:
         return None
-    if principal.is_admin or await groups_repo.is_member(conn, row["group_id"], principal.user_id):
+    if await is_visible(conn, principal, row):
         return row
     return None
 
@@ -87,18 +101,25 @@ async def _worker_view(conn: Conn, principal: Principal, row: Row) -> dict[str, 
     observed = await workers_repo.list_worker_storages(conn, row["id"])
     seen = {storage["storage_id"] for storage in observed}
     required = await storages_repo.list_group_storages(conn, row["group_id"])
+    from . import dispatch
     allocated = await jobs_repo.allocated_gpus(conn, row["id"])
+    paired_uuids = await dispatch.paired_claimed_gpu_uuids(conn, row)
     gpus = [
         {
             **{field: gpu.get(field) for field in GPU_VIEW_FIELDS},
             "allocated_job_id": allocated.get(gpu.get("index")),
-            "usable": gpu_eligibility.gpu_usable(gpu, allocated),
+            "usable": gpu_eligibility.gpu_usable(gpu, allocated, preemptible_uuids=paired_uuids),
         }
         for gpu in row["gpus"]
     ]
-    show_machine = row["kind"] == "personal" and row["owner_user_id"] == principal.user_id
+
+    is_owner = row["owner_user_id"] == principal.user_id
+    show_machine = row["kind"] in ("personal", "pool") and is_owner
+    show_home_mounts = row["kind"] == "personal" and is_owner
     lease = await leases_service.lease_view_for_worker(conn, row["id"]) if row["kind"] == "ephemeral" else None
     environment = row["environment"]
+    is_pool = row["kind"] == "pool"
+    pool_host = environment.get("pool_host") if is_pool else None
     return {
         "id": row["id"],
         "name": row["name"],
@@ -113,7 +134,7 @@ async def _worker_view(conn: Conn, principal: Principal, row: Row) -> dict[str, 
         "cpu": {key: row["cpu"].get(key) for key in ("cores", "load1", "used_percent")} if row["cpu"] else None,
         "ram": {key: row["ram"].get(key) for key in ("total_gb", "used_gb")} if row["ram"] else None,
         "storages": [_storage_entry(storage) for storage in observed],
-        "missing_storages": [
+        "missing_storages": [] if is_pool else [
             StorageView.of(storage).model_dump() for storage in required if storage["id"] not in seen
         ],
         "lease": lease,
@@ -121,8 +142,12 @@ async def _worker_view(conn: Conn, principal: Principal, row: Row) -> dict[str, 
         "local_volumes": environment.get("local_volumes"),
         "cache_path": environment.get("cache_path"),
         # The owner's home folder names are private to the owner.
-        "home_mounts": environment.get("home_mounts") if show_machine else None,
+        "home_mounts": environment.get("home_mounts") if show_home_mounts else None,
         "overlay": environment.get("overlay"),
+        "pool_enabled": bool(row.get("pool_enabled", True)) if is_pool else None,
+        "owner_active": bool(pool_host["owner_active"]) if isinstance(pool_host, dict) and "owner_active" in pool_host else None,
+        "owner_active_reason": pool_host.get("owner_active_reason") if isinstance(pool_host, dict) else None,
+        "memory_limit_mb": pool_host.get("memory_limit_mb") if isinstance(pool_host, dict) else None,
         "last_heartbeat": row["last_heartbeat"],
     }
 
@@ -130,9 +155,33 @@ async def list_worker_views(conn: Conn, principal: Principal) -> list[dict[str, 
     rows = (
         await workers_repo.list_workers(conn)
         if principal.is_admin
-        else await workers_repo.list_workers_in_user_groups(conn, principal.user_id)
+        else await workers_repo.list_workers_visible_to_user(conn, principal.user_id)
     )
     return [await _worker_view(conn, principal, row) for row in rows]
+
+async def set_pool_enabled(
+    deps: Deps, principal: Principal, worker_id: str, enabled: bool
+) -> dict[str, Any]:
+    row = await _visible_row(deps.db, principal, worker_id)
+    if row is None:
+        raise not_found("worker")
+    if row["kind"] != "pool":
+        raise ApiError(409, "NOT_POOL_WORKER", "only pool workers can be toggled")
+    if not (principal.is_admin or row["owner_user_id"] == principal.user_id):
+        raise ApiError(403, "FORBIDDEN", "only the pool worker's owner or an administrator can toggle it")
+    async with deps.db.transaction() as tx:
+        await workers_repo.set_pool_enabled(tx, worker_id, enabled)
+    fresh = await workers_repo.get_worker(deps.db, worker_id)
+    assert fresh is not None
+    if not enabled:
+        from . import reconcile
+        await reconcile.preempt_pool_worker(deps, fresh, reason="pool_disabled", wait=False)
+
+    else:
+        from . import dispatch
+        await dispatch.dispatch_worker(deps, worker_id)
+    return await _worker_view(deps.db, principal, fresh)
+
 
 async def get_worker_view(conn: Conn, principal: Principal, worker_id: str) -> dict[str, Any] | None:
     row = await _visible_row(conn, principal, worker_id)

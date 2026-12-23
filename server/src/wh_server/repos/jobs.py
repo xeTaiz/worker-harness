@@ -14,8 +14,14 @@ TERMINAL_STATES = ("finished", "failed", "stopped", "lost")
 _SELECT = """SELECT j.*, u.username AS owner_username FROM jobs AS j
              JOIN users AS u ON u.id = j.owner_user_id"""
 
+_JSON_JOB_COLUMNS = ("gpu_indices", "storages")
+
 def _decode(row: Row) -> Row:
     row["gpu_indices"] = json.loads(row["gpu_indices"])
+    if "storages" in row and isinstance(row["storages"], str):
+        row["storages"] = json.loads(row["storages"])
+    if "preemptible" in row:
+        row["preemptible"] = bool(row["preemptible"])
     return row
 
 def _marks(values: Iterable[Any]) -> str:
@@ -23,7 +29,7 @@ def _marks(values: Iterable[Any]) -> str:
 
 async def insert_job(tx: Transaction, fields: dict[str, Any]) -> None:
     values = {
-        key: json.dumps(value) if key == "gpu_indices" else value for key, value in fields.items()
+        key: json.dumps(value) if key in _JSON_JOB_COLUMNS else value for key, value in fields.items()
     }
     columns = ", ".join(values)
     await tx.execute(
@@ -106,7 +112,7 @@ async def transition(
     """Update ``fields`` only while the job is in one of ``from_states``; True if it was."""
     from_states = tuple(from_states)
     values = {
-        key: json.dumps(value) if key == "gpu_indices" else value for key, value in fields.items()
+        key: json.dumps(value) if key in _JSON_JOB_COLUMNS else value for key, value in fields.items()
     }
     assignments = ", ".join(f"{column}=?" for column in values)
     changed = await conn.execute(

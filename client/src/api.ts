@@ -148,6 +148,10 @@ export class WhApi {
   getWorker(id: string): Promise<WorkerView> {
     return this.request("GET", `/workers/${encodeURIComponent(id)}`);
   }
+  setWorkerPool(workerId: string, enabled: boolean): Promise<WorkerView> {
+    return this.request("PATCH", `/workers/${encodeURIComponent(workerId)}/pool`, { body: { enabled } });
+  }
+
   listStorages(): Promise<StorageView[]> {
     return this.request("GET", "/storages");
   }

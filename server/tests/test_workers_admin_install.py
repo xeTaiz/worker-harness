@@ -264,6 +264,10 @@ def assets(deps: Deps) -> Path:
     (root / "install").mkdir(parents=True)
     (root / "install" / "install.sh.tmpl").write_text("#!/bin/bash\nURL='{{PUBLIC_URL}}'\nTOKEN='{{TOKEN}}'\n")
     (root / "install" / "wh-worker.service.tmpl").write_text("[Service]\nExecStart=%h/start-wh.sh\n")
+    (root / "install" / "wh-worker-pool.service.tmpl").write_text(
+        "[Service]\nMemoryMax={{MEMORY_MAX}}\nExecStart=%h/start-wh.sh --pool\n"
+    )
+    (root / "wh-pool-watch.py").write_text("#!/usr/bin/env python3\nprint('watch')\n")
     (root / "start-wh.sh").write_text("#!/bin/bash\necho start\n")
     return root
 
@@ -338,8 +342,17 @@ async def test_personal_persistent_install(
     bundle = (await control.post(f"/api/v1/install/{view['token']}/redeem", json={"hostname": "laptop"})).json()
     assert bundle["tags"] == ["tag:wh-personal-alice"]
     assert bundle["worker_kind"] == "personal" and bundle["worker_name"] == "laptop"
-    assert deps.headscale.preauth_keys[-1] == PreauthKeyCall(("tag:wh-personal-alice",), False, False, 3600)
-    assert deps.headscale.tags == ["tag:wh-personal-alice"]  # ensured lazily at redeem
+    assert deps.headscale.preauth_keys == [
+        PreauthKeyCall(("tag:wh-personal-alice",), False, False, 3600),
+        PreauthKeyCall(("tag:wh-pool-alice",), False, False, 3600),
+    ]
+    assert deps.headscale.tags == ["tag:wh-personal-alice", "tag:wh-pool-alice"]  # ensured lazily at redeem
+    assert bundle["pool"]["tags"] == ["tag:wh-pool-alice"]
+    assert bundle["pool"]["worker_kind"] == "pool"
+    assert bundle["pool"]["worker_name"] == "laptop-pool"
+    assert bundle["pool"]["hostname"] == "wh-pool-" + bundle["pool"]["worker_id"].replace("-", "")[:8]
+    assert "wh-worker-pool.service" in bundle["files"]
+    assert "wh-pool-watch.py" in bundle["files"]
     # The server assigns the worker id; the display name stays separate from the hostname.
     assert str(uuid.UUID(bundle["worker_id"])) == bundle["worker_id"]
     assert bundle["hostname"] == "wh-personal-" + bundle["worker_id"].replace("-", "")[:8]

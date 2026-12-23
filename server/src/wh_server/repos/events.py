@@ -9,9 +9,11 @@ from ..database import Conn, Row
 
 EVENT_TYPES = frozenset({
     "job_started", "job_finished", "job_failed", "job_stopped", "job_lost",
+    "job_preempting",
     "worker_ready", "worker_degraded", "lease_failed", "lease_ended",
     "checkpoint_requested",
 })
+
 
 
 async def append_event(

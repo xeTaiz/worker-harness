@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends
+from pydantic import BaseModel, ConfigDict
 
 from ..auth.principal import Principal, require_user
 from ..deps import Deps, get_deps
@@ -30,6 +31,11 @@ async def create_personal_install_token(
 ) -> install.InstallTokenView:
     return await install.create_personal_token(deps, principal, payload)
 
+class PoolToggleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool
+
+
 @router.get("/workers/{worker_id}")
 async def get_worker(
     worker_id: str, principal: Principal = Depends(require_user), deps: Deps = Depends(get_deps)
@@ -38,6 +44,17 @@ async def get_worker(
     if view is None:
         raise not_found("worker")
     return view
+
+
+@router.patch("/workers/{worker_id}/pool")
+async def patch_worker_pool(
+    worker_id: str,
+    payload: PoolToggleRequest,
+    principal: Principal = Depends(require_user),
+    deps: Deps = Depends(get_deps),
+) -> dict[str, Any]:
+    return await workers_service.set_pool_enabled(deps, principal, worker_id, payload.enabled)
+
 
 @router.get("/storages", response_model=list[StorageView])
 async def list_storages(

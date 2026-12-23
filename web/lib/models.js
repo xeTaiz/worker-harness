@@ -3,7 +3,7 @@ import { formatDuration, relativeTime } from "./format.js";
 
 const STOPPABLE_JOB_STATES = new Set(["queued", "starting", "running", "waiting_for_worker"]);
 const TERMINAL_JOB_STATES = new Set(["finished", "failed", "stopped", "lost"]);
-const KIND_LABELS = { personal: "Personal", shared: "Shared", ephemeral: "Ephemeral" };
+const KIND_LABELS = { personal: "Personal", shared: "Shared", ephemeral: "Ephemeral", pool: "Pool" };
 const STATUS_TONES = { online: "ok", degraded: "warn", offline: "bad" };
 const JOB_TONES = {
   queued: "wait", waiting_for_worker: "wait", starting: "run", running: "run", stopping: "warn",
@@ -110,8 +110,16 @@ export function workerCard(worker, now) {
     overlay: overlayText(worker.overlay),
     overlayTemporary: worker.overlay?.kind === "tmpfs" || worker.overlay?.kind === "none",
     homeMounts: (worker.home_mounts ?? []).map((name) => `~/${name}`),
+    isPool: worker.kind === "pool",
+    isOwnedPool: worker.kind === "pool" && worker.machine_id_hash != null,
+    poolEnabled: worker.kind === "pool" ? worker.pool_enabled !== false : false,
+    ownerActive: worker.kind === "pool" ? Boolean(worker.owner_active) : false,
+    ownerActiveReason: worker.owner_active_reason ?? "",
+    memoryLimitMb: typeof worker.memory_limit_mb === "number" ? worker.memory_limit_mb : 0,
+
   };
 }
+
 
 /** Runtime so far (running) or total (finished). */
 export function jobRuntime(job, now) {

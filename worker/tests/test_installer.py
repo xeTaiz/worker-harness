@@ -79,6 +79,7 @@ def host(tmp_path, fake_bin):
         + 'case "$1" in\n'
         + '  pull) echo sif >"$3" ;;\n'
         + '  inspect) [ "${FAKE_NO_STARTSCRIPT:-0}" = 1 ] || echo \'exec /usr/local/bin/wh-entrypoint "$@"\' ;;\n'
+        + '  exec) [ "${FAKE_BWRAP_FAIL:-0}" = 1 ] && exit 1; exit 0 ;;\n'
         + "esac\n",
     )
     write_executable(fake_bin / "nvidia-smi", "#!/bin/sh\nprintf 'GPU 0: A\\nGPU 1: B\\nGPU 2: C\\n'\n")
@@ -115,6 +116,61 @@ def test_rendered_installer_is_valid_bash(tmp_path):
     script = tmp_path / "install.sh"
     script.write_text(render("https://wh.example", "tok"))
     subprocess.run(["bash", "-n", str(script)], check=True)
+
+
+def test_pool_install_preserves_sibling_state_and_handles_bwrap_failure(host):
+    pool_unit = (WORKER_DIR / "install" / "wh-worker-pool.service.tmpl").read_text()
+    watch_src = (WORKER_DIR / "wh-pool-watch.py").read_text()
+    payload = bundle(
+        worker_kind="personal",
+        hostname="wh-personal-11111111",
+        files={
+            "start-wh.sh": "#!/bin/bash\necho start\n",
+            "wh-worker.service": SERVICE.read_text(),
+            "wh-worker-pool.service": pool_unit,
+            "wh-pool-watch.py": watch_src,
+        },
+        pool={
+            "authkey": "tskey-pool-1",
+            "tags": ["tag:wh-pool-alice"],
+            "worker_kind": "pool",
+            "worker_id": "22222222-0000-4000-8000-000000000001",
+            "worker_name": "box-1-pool",
+            "hostname": "wh-pool-22222222",
+        },
+    )
+    # Seed old personal and pool worker configs + state dirs plus an unrelated sibling dir.
+    old_personal_cfg = host["home"] / ".config/wh-worker"
+    old_pool_cfg = host["home"] / ".config/wh-worker-pool"
+    old_personal_cfg.mkdir(parents=True, exist_ok=True)
+    old_pool_cfg.mkdir(parents=True, exist_ok=True)
+    (old_personal_cfg / "worker.json").write_text(json.dumps({"worker_name": "wh-personal-old00000"}))
+    (old_pool_cfg / "worker.json").write_text(json.dumps({"worker_name": "wh-pool-old00000"}))
+    old_personal_state = host["home"] / ".local/share/wh-worker/state/wh-personal-old00000"
+    old_pool_state = host["home"] / ".local/share/wh-worker/state/wh-pool-old00000"
+    sibling = host["home"] / ".local/share/wh-worker/state/other-worker"
+    for d in (old_personal_state, old_pool_state, sibling):
+        d.mkdir(parents=True)
+    (sibling / "keep").write_text("alive")
+
+    _, res = install(host, 200, payload, WH_POOL_MEMORY_MAX="12G")
+    assert res.returncode == 0, res.stderr
+    assert not old_personal_state.exists()
+    assert not old_pool_state.exists()
+    assert (sibling / "keep").read_text() == "alive"
+
+    pool_cfg = host["home"] / ".config/wh-worker-pool"
+    assert (pool_cfg / "authkey").read_text().strip() == "tskey-pool-1"
+    assert (pool_cfg / "storages.json").is_symlink()
+    unit_text = (host["home"] / ".config/systemd/user/wh-worker-pool.service").read_text()
+    assert "MemoryMax=12G" in unit_text
+    assert any("wh-worker-pool.service" in c for c in calls(host, "systemctl"))
+
+    # When bwrap fails, personal installs cleanly and pool unit is skipped/removed.
+    _, res2 = install(host, 200, payload, FAKE_BWRAP_FAIL="1")
+    assert res2.returncode == 0, res2.stderr
+    assert "skipping pool worker setup" in res2.stderr
+    assert not (host["home"] / ".config/systemd/user/wh-worker-pool.service").exists()
 
 
 def test_persistent_install_redeems_writes_files_and_starts_unit(host):

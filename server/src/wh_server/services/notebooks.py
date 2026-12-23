@@ -113,8 +113,11 @@ async def _sync(deps: Deps, row: Row) -> Row:
 
 
 async def create_notebook(deps: Deps, principal: Principal, req: NotebookCreate) -> dict[str, Any]:
-    if await workers_service.visible_worker(deps.db, principal, req.worker_id) is None:
+    worker = await workers_service.visible_worker(deps.db, principal, req.worker_id)
+    if worker is None:
         raise not_found("worker")
+    if worker.kind == "pool":
+        raise ApiError(409, "POOL_UNSUPPORTED", "notebooks are not supported on pool workers")
     notebook_id = str(uuid.uuid4())
     async with deps.db.transaction() as tx:  # pick and reserve the port atomically
         port = free_port(await tunnels_repo.active_ports_on_worker(tx, req.worker_id))

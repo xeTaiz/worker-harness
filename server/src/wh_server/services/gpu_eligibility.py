@@ -16,17 +16,41 @@ from typing import Any
 from ..database import Row
 
 
-def gpu_usable(gpu: dict[str, Any], allocated: Container[int]) -> bool:
+def gpu_usable(
+    gpu: dict[str, Any],
+    allocated: Container[int],
+    *,
+    preemptible_uuids: Container[str] = (),
+) -> bool:
     index = gpu.get("index")
     uuid = gpu.get("uuid")
     return (
         isinstance(index, int)
         and isinstance(uuid, str)
         and bool(uuid)
+        and uuid not in preemptible_uuids
         and gpu.get("activity_valid") is True
         and gpu.get("busy") is False
         and index not in allocated
     )
+
+
+def gpu_free_after_preempt(
+    gpu: dict[str, Any],
+    allocated: Container[int],
+    preemptible_uuids: Container[str],
+) -> bool:
+    """Whether this GPU is either already usable or will become free once paired pool jobs stop."""
+    index = gpu.get("index")
+    uuid = gpu.get("uuid")
+    if not (isinstance(index, int) and isinstance(uuid, str) and bool(uuid)):
+        return False
+    if index in allocated:
+        return False
+    if uuid in preemptible_uuids:
+        return True
+    return gpu.get("activity_valid") is True and gpu.get("busy") is False
+
 
 
 def reported_indices(worker_row: Row) -> list[int]:

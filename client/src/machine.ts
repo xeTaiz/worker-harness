@@ -20,5 +20,10 @@ export function localMachineIdHash(path = MACHINE_ID_PATH): string | null {
 }
 
 export function isThisMachine(worker: WorkerView, localHash: string | null): boolean {
-  return localHash !== null && worker.kind === "personal" && worker.machine_id_hash?.toLowerCase() === localHash;
+  return (
+    localHash !== null &&
+    (worker.kind === "personal" || worker.kind === "pool") &&
+    worker.machine_id_hash?.toLowerCase() === localHash
+  );
 }
+

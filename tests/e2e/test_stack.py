@@ -656,6 +656,7 @@ def installer_host(world: World, name: str) -> tuple[dict[str, str], Path]:
     executable(fake_bin / "apptainer", RECORD_ARGV + 'case "$1" in\n'
                '  pull) echo sif >"$3" ;;\n'
                '  inspect) echo \'exec /usr/local/bin/wh-entrypoint "$@"\' ;;\n'
+               '  exec) exit 0 ;;\n'
                "esac\n")
     executable(fake_bin / "nvidia-smi", "#!/bin/sh\nexit 9\n")
     home = root / "home"
@@ -710,15 +711,30 @@ def test_persistent_installer_consumes_the_real_bundle(world: World, stack: Stac
     assert "tags" not in worker  # the tag is bound to the pre-auth key (Headscale >= 0.28)
     # Tailnet hostname is the server-generated label; the host name is only displayed.
     assert worker["worker_name"] == f"wh-personal-{worker['worker_id'].replace('-', '')[:8]}"
-    assert (config / "authkey").read_text().strip() == f"hskey-{len(stack.headscale.preauth_keys)}"
-    assert stack.headscale.preauth_keys[-1].tags == ("tag:wh-personal-alice",)
-    assert "tag:wh-personal-alice" in stack.headscale.tags  # ensured at redeem
+    # Personal persistent install defaults to also setting up the paired pool worker.
+    assert stack.headscale.preauth_keys[-2].tags == ("tag:wh-personal-alice",)
+    assert stack.headscale.preauth_keys[-1].tags == ("tag:wh-pool-alice",)
+    assert not stack.headscale.preauth_keys[-2].ephemeral
     assert not stack.headscale.preauth_keys[-1].ephemeral
+    assert "tag:wh-personal-alice" in stack.headscale.tags  # ensured at redeem
+    assert "tag:wh-pool-alice" in stack.headscale.tags  # ensured at redeem
+    assert (config / "authkey").read_text().strip() == f"hskey-{len(stack.headscale.preauth_keys) - 1}"
+    pool_config = home / ".config" / "wh-worker-pool"
+    pool_worker = json.loads((pool_config / "worker.json").read_text())
+    assert pool_worker["pool"] is True
+    assert pool_worker["worker_name"] == f"wh-pool-{pool_worker['worker_id'].replace('-', '')[:8]}"
+    assert (pool_config / "authkey").read_text().strip() == f"hskey-{len(stack.headscale.preauth_keys)}"
+    assert (pool_config / "storages.json").is_symlink()
+    pool_unit = home / ".config" / "systemd" / "user" / "wh-worker-pool.service"
+    assert pool_unit.exists() and "MemoryMax=" in pool_unit.read_text()
+    assert (share / "wh-pool-watch.py").exists()
     assert "datasets" in result.stderr  # required storage listed
     calls = read_calls(root / "calls.jsonl")
     assert ["apptainer", "pull", "--force", str(share / "images" / "wh-worker.sif.tmp"), IMAGE] in calls
     assert ["apptainer", "inspect", "--startscript", str(share / "images" / "wh-worker.sif.tmp")] in calls
-    assert calls[-1] == ["systemctl", "--user", "restart", "wh-worker.service"]
+    assert ["systemctl", "--user", "restart", "wh-worker.service"] in calls
+    assert calls[-1] == ["systemctl", "--user", "restart", "wh-worker-pool.service"]
+
 
     start = run_start_wh(env, root)
     container_env = env_file(Path(start[start.index("--env-file") + 1]))

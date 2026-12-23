@@ -35,6 +35,7 @@ class _Strict(BaseModel):
 class SetupTokenCreate(_Strict):
     label: str | None = None
     worker: Literal["none", "persistent"] = "none"
+    pool: bool = True
 
     @field_validator("label")
     @classmethod
@@ -77,6 +78,7 @@ async def create_token(deps: Deps, principal: Principal, req: SetupTokenCreate) 
             user_id=principal.user_id,
             label=req.label,
             worker=req.worker,
+            pool=req.pool and req.worker == "persistent",
             now=now,
             expires_at=now + TTL_SECONDS,
         )
@@ -131,6 +133,7 @@ async def redeem(deps: Deps, token: str, req: SetupRedeemRequest) -> SetupBundle
                 group_id=group["id"],
                 created_by=row["user_id"],
                 lease_spec=None,
+                pool=bool(row.get("pool", 0)),
                 now=now,
                 expires_at=now + install.DEFAULT_TTL_SECONDS,
             )

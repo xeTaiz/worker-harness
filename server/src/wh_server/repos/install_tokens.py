@@ -7,10 +7,11 @@ from typing import Any
 
 from ..database import Conn, Row, Transaction
 
-TOKEN_COLUMNS = "id, kind, group_id, created_by, lease_spec, worker_id, created_at, expires_at, redeemed_at"
+TOKEN_COLUMNS = "id, kind, group_id, created_by, lease_spec, worker_id, pool, created_at, expires_at, redeemed_at"
 
 def _token(row: Row) -> Row:
     row["lease_spec"] = None if row["lease_spec"] is None else json.loads(row["lease_spec"])
+    row["pool"] = bool(row.get("pool", 0))
     return row
 
 async def insert_token(
@@ -24,10 +25,11 @@ async def insert_token(
     lease_spec: dict[str, Any] | None,
     now: float,
     expires_at: float,
+    pool: bool = False,
 ) -> None:
     await tx.execute(
         """INSERT INTO install_tokens (id, token_hash, kind, group_id, created_by, lease_spec,
-               created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+               pool, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             token_id,
             token_hash,
@@ -35,10 +37,12 @@ async def insert_token(
             group_id,
             created_by,
             None if lease_spec is None else json.dumps(lease_spec),
+            1 if pool else 0,
             now,
             expires_at,
         ),
     )
+
 
 async def get_redeemable(conn: Conn, token_hash: str, *, now: float) -> Row | None:
     """An unused, unexpired token (read only; does not consume)."""

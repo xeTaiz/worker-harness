@@ -63,17 +63,18 @@ def test_sync_policy_upgrades_every_group_tag_and_ephemeral(
 
     assert cli.main(["sync-policy"]) == 0
     out = capsys.readouterr().out
-    for tag in ("tag:wh-worker-shared", "tag:wh-personal-dome", "tag:wh-ephemeral"):
+    for tag in ("tag:wh-worker-shared", "tag:wh-personal-dome", "tag:wh-pool-dome", "tag:wh-ephemeral"):
         assert tag in out
     policy = json.loads(state["policy"])
     rules = {rule["dst"][0]: rule["users"] for rule in policy["ssh"]}
     assert rules == {
         tag: ["autogroup:nonroot", "root"]
-        for tag in ("tag:wh-personal-dome", "tag:wh-worker-shared", "tag:wh-ephemeral")
+        for tag in ("tag:wh-personal-dome", "tag:wh-pool-dome", "tag:wh-worker-shared", "tag:wh-ephemeral")
     }
     assert set(policy["tagOwners"]) == {
-        "tag:wh-orchestrator", "tag:wh-worker-shared", "tag:wh-personal-dome", "tag:wh-ephemeral"
+        "tag:wh-orchestrator", "tag:wh-worker-shared", "tag:wh-personal-dome", "tag:wh-pool-dome", "tag:wh-ephemeral"
     }
+
 
     puts = state["puts"]
     assert cli.main(["sync-policy"]) == 0

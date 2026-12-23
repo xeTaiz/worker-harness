@@ -1,0 +1,22 @@
+[Unit]
+Description=Worker Harness pool worker (preemptible)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=WH_CONFIG_DIR=%h/.config/wh-worker-pool
+ExecStart=%h/.local/share/wh-worker/start-wh.sh %h/.local/share/wh-worker/images/wh-worker.sif --pool
+# start-wh.sh exits 0 only when the orchestrator asked the worker to stop.
+Restart=on-failure
+RestartSec=15
+KillMode=mixed
+TimeoutStopSec=90
+Nice=19
+CPUWeight=idle
+IOWeight=1
+MemoryMax={{MEMORY_MAX}}
+MemorySwapMax=0
+
+[Install]
+WantedBy=default.target

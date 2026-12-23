@@ -87,9 +87,17 @@ function overlaySummary(overlay: WorkerOverlay): string {
 
 export function formatWorkerLine(worker: WorkerView, localHash: string | null): string {
   const health = worker.health_reasons.length ? ` — ${worker.health_reasons.join("; ")}` : "";
+  const extras: string[] = [];
+  if (worker.kind === "pool") {
+    extras.push(`pool=${worker.pool_enabled === false ? "off" : "on"}`);
+    if (worker.owner_active) extras.push("owner_active");
+    if (known(worker.memory_limit_mb)) extras.push(`ram_limit=${Math.round(worker.memory_limit_mb / 1024)}GB`);
+    if (worker.storages.length > 0) extras.push(`storages=${worker.storages.map((s) => s.name).join(",")}`);
+  }
+  const suffix = extras.length ? `, ${extras.join(", ")}` : "";
   return (
     `${workerLabel(worker, localHash)} ${worker.status} id=${worker.id} host=${worker.hostname}: ${gpuSummary(worker)}, ` +
-    `${cpuSummary(worker.cpu)}, ${ramSummary(worker.ram)}${health}`
+    `${cpuSummary(worker.cpu)}, ${ramSummary(worker.ram)}${suffix}${health}`
   );
 }
 
@@ -130,8 +138,11 @@ export function formatJob(job: JobView): string {
   const position = job.queue_position === null ? "" : ` queue#${job.queue_position}`;
   const exit = job.exit_code === null ? "" : ` exit=${job.exit_code}`;
   const stop = job.stop_reason ? ` stop_reason=${job.stop_reason}` : "";
-  return `${job.name} id=${job.id} ${job.state}${position}${gpus} worker=${job.worker_id}${exit}${stop}`;
+  const preempt = job.preemptible ? " [preemptible]" : "";
+  const failure = job.failure_reason ? ` failure_reason=${job.failure_reason}` : "";
+  return `${job.name} id=${job.id} ${job.state}${preempt}${position}${gpus} worker=${job.worker_id}${exit}${stop}${failure}`;
 }
+
 
 export function formatJobDetail(job: JobView): string {
   return [

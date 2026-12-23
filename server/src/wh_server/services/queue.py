@@ -52,9 +52,14 @@ async def snapshot(conn: Conn, worker: Row) -> Snapshot:
     queued = [job for job in jobs if job["state"] == "queued"]
     indices = gpu_eligibility.reported_indices(worker)
     allocated = {index for job in active for index in job["gpu_indices"]}
-    usable = set(gpu_eligibility.usable_indices(worker, allocated))
+    paired_uuids = await dispatch.paired_claimed_gpu_uuids(conn, worker)
+    usable = {
+        gpu["index"]
+        for gpu in worker["gpus"]
+        if gpu_eligibility.gpu_usable(gpu, allocated, preemptible_uuids=paired_uuids)
+    }
     # A GPU neither claimed by a harness job nor usable (busy outside the harness,
-    # unknown activity, no UUID) cannot be dispatched to: it frees at an assumed time.
+    # held by a paired worker, unknown activity, no UUID) cannot be dispatched to: it frees at an assumed time.
     external = frozenset(index for index in indices if index not in allocated and index not in usable)
     running = [
         projection.RunningClaim(
@@ -103,9 +108,7 @@ def board_of(snap: Snapshot, *, now: float, viewer_id: str | None) -> dict[str, 
 
 async def _visible_worker_row(conn: Conn, principal: Principal, worker_id: str) -> Row:
     row = await workers_repo.get_worker(conn, worker_id)
-    if row is None or not (
-        principal.is_admin or await groups_repo.is_member(conn, row["group_id"], principal.user_id)
-    ):
+    if row is None or not await workers_service.is_visible(conn, principal, row):
         raise not_found("worker")
     return row
 
@@ -123,6 +126,7 @@ def _new_job(now: float, snap: Snapshot, pending: list[projection.PendingRequest
 def _gpu_entry(now: float, gpu: dict[str, Any], snap: Snapshot,
                pending: list[projection.PendingRequest]) -> dict[str, Any]:
     allocated = {index for claim in snap.running for index in claim.gpu_indices}
+    external_busy = gpu["index"] in snap.resources.external_busy
     return {
         "index": gpu["index"],
         "uuid": gpu.get("uuid"),
@@ -130,8 +134,8 @@ def _gpu_entry(now: float, gpu: dict[str, Any], snap: Snapshot,
         "memory_total_mb": gpu.get("memory_total_mb"),
         "memory_nominal_gb": projection.nominal_gb(gpu.get("memory_total_mb")),
         "vram_class": projection.vram_class(gpu.get("memory_total_mb")),
-        "usable": gpu_eligibility.gpu_usable(gpu, allocated),
-        "external_busy": gpu["index"] in snap.resources.external_busy,
+        "usable": (not external_busy) and gpu_eligibility.gpu_usable(gpu, allocated),
+        "external_busy": external_busy,
         "new_job": _new_job(now, snap, pending, (gpu["index"],)),
     }
 
@@ -324,7 +328,7 @@ async def list_changes(
     elif principal.is_admin:
         worker_ids = [row["id"] for row in await workers_repo.list_workers(deps.db)]
     else:
-        worker_ids = [row["id"] for row in await workers_repo.list_workers_in_user_groups(deps.db, principal.user_id)]
+        worker_ids = [row["id"] for row in await workers_repo.list_workers_visible_to_user(deps.db, principal.user_id)]
     changes = await queue_repo.list_changes(deps.db, worker_ids=worker_ids, limit=limit)
     impacts: dict[str, list[dict[str, Any]]] = {}
     for impact in await queue_repo.list_impacts(deps.db, [change["id"] for change in changes]):

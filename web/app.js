@@ -78,12 +78,26 @@ function mountJob({ api, view, arg, isCurrent }) {
   return refresh;
 }
 
-function workerArticle(card) {
+function workerArticle(card, { api, refresh } = {}) {
+  const poolInfo = [];
+  if (card.isPool) {
+    poolInfo.push(card.poolEnabled ? "Pool: enabled" : "Pool: disabled");
+    if (card.ownerActive) poolInfo.push("Owner active (paused)");
+    if (card.memoryLimitMb > 0) poolInfo.push(`RAM limit: ${Math.round(card.memoryLimitMb / 1024)} GB`);
+  }
+  const poolToggle = card.isOwnedPool && api && refresh
+    ? button(card.poolEnabled ? "Disable pool" : "Enable pool", async () => {
+        await api(`/workers/${enc(card.id)}/pool`, { method: "PATCH", body: { enabled: !card.poolEnabled } });
+        await refresh();
+      }, { kind: card.poolEnabled ? "danger" : "primary" })
+    : null;
   return h("article", { class: "card" },
     h("header", { class: "card-head" },
       h("h3", { text: card.name }), badge(card.kind.label, card.kind.tone),
-      badge(card.status, card.statusTone), h("span", { class: "muted", text: card.group })),
+      badge(card.status, card.statusTone), h("span", { class: "muted", text: card.group }),
+      poolToggle),
     h("p", { class: "muted", text: `${card.gpus} · ${card.cpu} · RAM ${card.ram} · heartbeat ${card.heartbeat}` }),
+    poolInfo.length ? h("p", { class: "muted", text: poolInfo.join(" · ") }) : null,
     card.healthReasons.length ? h("ul", { class: "warning" }, card.healthReasons.map((reason) => h("li", { text: reason }))) : null,
     card.missingStorages.length ? h("p", { class: "warning", text: `Missing storages: ${card.missingStorages.join(", ")}` }) : null,
     card.storages.length ? table(["Storage", "Path", "Write"], card.storages.map((storage) => [
@@ -102,22 +116,27 @@ function workerArticle(card) {
 function mountWorkers({ api, view, isCurrent }) {
   const list = h("div", { class: "cards" }, muted("Loading workers…"));
   view.append(section("Workers I can use", list));
-  return async () => {
+  const refresh = async () => {
     const workers = await api("/workers");
     if (!isCurrent()) return;
     const now = nowSeconds();
-    const cards = workers.map((worker) => workerArticle(workerCard(worker, now)));
+    const cards = workers.map((worker) => workerArticle(workerCard(worker, now), { api, refresh }));
     list.replaceChildren(...(cards.length ? cards : [muted("No visible workers.")]));
   };
+  return refresh;
 }
 
 function mountGetStarted({ api, view }) {
   const result = h("div");
   view.append(section("Get started",
     muted("One command sets up this computer: it stores a new API key in ~/.config/agent-secrets/worker-harness.api-key, installs the OMP extension (tools wh_read and wh_dispatch) if omp is installed, registers the MCP server with Claude Code if claude is installed and, if you tick the box, installs this machine as your personal worker. Rerunning it updates instead of duplicating."),
-    form([field("Also set up this machine as my personal worker", "worker", { type: "checkbox" })],
+
+    form([
+      field("Also set up this machine as my personal worker", "worker", { type: "checkbox" }),
+      field("Share idle GPU with my groups (preemptible pool)", "pool", { type: "checkbox", value: true }),
+    ],
       "Create setup command", async (values) => {
-        const body = { worker: values.worker ? "persistent" : "none" };
+        const body = { worker: values.worker ? "persistent" : "none", pool: Boolean(values.pool) };
         const token = setupTokenView(await api("/setup-tokens", { method: "POST", body }), nowSeconds());
         result.replaceChildren(
           h("p", { text: `Sets up: ${token.includes}. Single use, ${token.expires}.` }),
@@ -137,17 +156,22 @@ function mountGetStarted({ api, view }) {
 function personalWorkerInstall(api) {
   const result = h("div");
   const kind = field("Kind", "kind", { choices: [["persistent", "Persistent (systemd user service)"], ["ephemeral", "Ephemeral (one lease on this host)"]] });
+  const poolField = field("Share idle GPU with my groups (preemptible pool)", "pool", { type: "checkbox", value: true });
   const leaseFields = h("div", { class: "form-grid nested" },
     field("Lease name", "lease_name", { value: "local" }),
     field("GPUs", "gpu_count", { type: "number", value: 0, min: 0 }),
     field("Walltime (hours)", "walltime_hours", { type: "number", value: 8, min: 0.25, step: 0.25 }));
-  const syncKind = () => { leaseFields.hidden = kind.querySelector("select").value !== "ephemeral"; };
+  const syncKind = () => {
+    const isEphemeral = kind.querySelector("select").value === "ephemeral";
+    leaseFields.hidden = !isEphemeral;
+    poolField.hidden = isEphemeral;
+  };
   kind.querySelector("select").addEventListener("change", syncKind);
   syncKind();
   return h("div", {},
     h("h3", { text: "Install a personal worker" }),
     muted("Run the command as the user that should own the worker. Only you (and admins) see personal and ephemeral workers."),
-    form([kind, field("Token valid for (minutes)", "ttl_minutes", { type: "number", value: 60, min: 5 }), leaseFields],
+    form([kind, field("Token valid for (minutes)", "ttl_minutes", { type: "number", value: 60, min: 5 }), poolField, leaseFields],
       "Create install command", async (values) => {
         const body = { kind: values.kind, ttl_seconds: Math.round(Number(values.ttl_minutes) * 60) };
         if (values.kind === "ephemeral") {
@@ -155,6 +179,8 @@ function personalWorkerInstall(api) {
             name: values.lease_name, launcher: "local", gpu_count: Number(values.gpu_count),
             walltime_seconds: Math.round(Number(values.walltime_hours) * HOUR),
           };
+        } else {
+          body.pool = Boolean(values.pool);
         }
         const token = installTokenView(await api("/workers/personal/install-tokens", { method: "POST", body }), nowSeconds());
         result.replaceChildren(h("p", { text: `${token.kind} installer, ${token.expires}` }),

@@ -20,8 +20,19 @@ async def list_board_workers(conn: Conn, *, user_id: str | None, all_workers: bo
     elif user_id is None:
         where, params = public, ()
     else:
-        where = f"{public} OR w.group_id IN (SELECT group_id FROM group_members WHERE user_id=?)"
-        params = (user_id,)
+        where = (
+            f"{public} OR w.group_id IN (SELECT group_id FROM group_members WHERE user_id=?)"
+            " OR (w.kind = 'pool' AND ("
+            " w.owner_user_id = ?"
+            " OR EXISTS ("
+            "  SELECT 1 FROM group_members AS ma"
+            "  JOIN group_members AS mb ON mb.group_id = ma.group_id"
+            "  JOIN worker_groups AS ng ON ng.id = ma.group_id"
+            "  WHERE ng.kind = 'named' AND ma.user_id = ? AND mb.user_id = w.owner_user_id"
+            " )))"
+        )
+        params = (user_id, user_id, user_id)
+
     rows = await conn.fetchall(
         f"""SELECT w.*, g.name AS group_name, g.kind AS group_kind
             FROM workers AS w JOIN worker_groups AS g ON g.id = w.group_id

@@ -18,6 +18,8 @@ def decode(row: Row) -> Row:
     for column in JSON_COLUMNS:
         row[column] = json.loads(row[column])
     row["stop_requested"] = bool(row["stop_requested"])
+    if "pool_enabled" in row:
+        row["pool_enabled"] = bool(row["pool_enabled"])
     return row
 
 def worker_hostname(kind: str, worker_id: str) -> str:
@@ -59,6 +61,58 @@ async def list_workers_in_user_groups(conn: Conn, user_id: str) -> list[Row]:
         (user_id,),
     )
     return [decode(row) for row in rows]
+
+async def list_workers_visible_to_user(conn: Conn, user_id: str) -> list[Row]:
+    """Workers in the user's groups plus ``pool`` workers whose owner shares a ``named`` group."""
+    rows = await conn.fetchall(
+        """SELECT DISTINCT w.* FROM workers AS w
+           LEFT JOIN group_members AS m ON m.group_id = w.group_id AND m.user_id = ?
+           WHERE m.user_id IS NOT NULL
+              OR (w.kind = 'pool' AND (
+                  w.owner_user_id = ?
+                  OR EXISTS (
+                      SELECT 1 FROM group_members AS ma
+                      JOIN group_members AS mb ON mb.group_id = ma.group_id
+                      JOIN worker_groups AS g ON g.id = ma.group_id
+                      WHERE g.kind = 'named' AND ma.user_id = ? AND mb.user_id = w.owner_user_id
+                  )
+              ))
+           ORDER BY w.name, w.id""",
+        (user_id, user_id, user_id),
+    )
+    return [decode(row) for row in rows]
+
+async def find_paired_pool_workers(
+    conn: Conn, owner_user_id: str, machine_id_hash: str
+) -> list[Row]:
+    rows = await conn.fetchall(
+        """SELECT * FROM workers
+           WHERE kind = 'pool' AND owner_user_id = ? AND machine_id_hash = ?
+             AND status IN ('online', 'degraded')
+           ORDER BY id""",
+        (owner_user_id, machine_id_hash),
+    )
+    return [decode(row) for row in rows]
+
+async def find_paired_personal_workers(
+    conn: Conn, owner_user_id: str, machine_id_hash: str
+) -> list[Row]:
+    rows = await conn.fetchall(
+        """SELECT * FROM workers
+           WHERE kind = 'personal' AND owner_user_id = ? AND machine_id_hash = ?
+             AND status IN ('online', 'degraded')
+           ORDER BY id""",
+        (owner_user_id, machine_id_hash),
+    )
+    return [decode(row) for row in rows]
+
+async def set_pool_enabled(conn: Conn, worker_id: str, enabled: bool) -> bool:
+    changed = await conn.execute(
+        "UPDATE workers SET pool_enabled=? WHERE id=? AND kind='pool'",
+        (1 if enabled else 0, worker_id),
+    )
+    return bool(changed)
+
 
 async def insert_worker(
     tx: Transaction,

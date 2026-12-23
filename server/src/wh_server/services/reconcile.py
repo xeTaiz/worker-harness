@@ -26,7 +26,7 @@ from ..deps import Deps
 from ..repos import jobs as jobs_repo
 from ..repos import queue as queue_repo
 from ..repos import workers as workers_repo
-from . import dispatch, runner_staging
+from . import dispatch, gpu_eligibility, runner_staging
 from . import jobs as jobs_service
 from . import workers as workers_service
 
@@ -65,7 +65,13 @@ async def probe_job(deps: Deps, job: Row) -> None:
         await dispatch.mark_running(deps, job, reply.view.get("runtime") or {})
         if job["state"] == "stopping" and _stop_overdue(deps, job):
             await jobs_repo.update_job(deps.db, job["id"], {"stop_requested_at": deps.clock()})
-            await dispatch.request_stop(deps, job, job["stop_reason"] or "user_requested")
+            reason = job["stop_reason"] or "user_requested"
+            grace = (
+                dispatch.PREEMPT_GRACE_SECONDS
+                if reason == "preempted"
+                else dispatch.STOP_GRACE_SECONDS
+            )
+            await dispatch.request_stop(deps, job, reason, grace=grace)
     elif state == "finished":
         if not await dispatch.apply_result(deps, job, reply.view):
             await dispatch.mark_lost(deps, job, "result without proof that descendants exited")
@@ -82,7 +88,139 @@ async def probe_job(deps: Deps, job: Row) -> None:
 
 def _stop_overdue(deps: Deps, job: Row) -> bool:
     requested = job["stop_requested_at"]
-    return requested is None or deps.clock() - requested > dispatch.STOP_TRANSPORT_TIMEOUT
+    timeout = (
+        dispatch.PREEMPT_TRANSPORT_TIMEOUT
+        if job["stop_reason"] == "preempted"
+        else dispatch.STOP_TRANSPORT_TIMEOUT
+    )
+    return requested is None or deps.clock() - requested > timeout
+
+
+_background_stop_tasks: set[asyncio.Task[Any]] = set()
+
+
+async def _run_preempt_stops(
+    deps: Deps, jobs: list[Row], *, grace: int, wait: bool = True
+) -> None:
+    if not jobs:
+        return
+
+    async def _run() -> None:
+        results = await asyncio.gather(
+            *(dispatch.execute_runner_stop(deps, job, "preempted", grace=grace) for job in jobs),
+            return_exceptions=True,
+        )
+        for job, outcome in zip(jobs, results):
+            if isinstance(outcome, Exception):
+                log.warning("preemption runner stop failed for job %s: %s", job["id"], outcome)
+
+    if wait:
+        await _run()
+    else:
+        task = asyncio.create_task(_run())
+        _background_stop_tasks.add(task)
+        task.add_done_callback(_background_stop_tasks.discard)
+
+
+async def preempt_pool_worker(
+    deps: Deps,
+    pool_worker: Row,
+    reason: str,
+    *,
+    gpu_uuids: set[str] | None = None,
+    wait: bool = True,
+) -> int:
+    """Stop active pool jobs (filtered by ``gpu_uuids`` when provided) with 60 s grace.
+
+    Transitions every targeted job to ``stopping`` and emits ``job_preempting`` up front,
+    then sends all runner ``stop`` calls concurrently via ``asyncio.gather`` so multiple
+    jobs receive SIGTERM simultaneously rather than waiting serially.
+
+    When ``pool_enabled`` is False and ``gpu_uuids`` is None, queued jobs are also stopped.
+    """
+    active = await jobs_repo.list_worker_jobs(deps.db, pool_worker["id"], jobs_repo.ACTIVE_STATES)
+    uuids_by_idx = gpu_eligibility.uuid_by_index(pool_worker)
+    to_stop: list[Row] = []
+    stopped = 0
+    for job in active:
+        if gpu_uuids is not None:
+            job_uuids = {uuids_by_idx[i] for i in job["gpu_indices"] if i in uuids_by_idx}
+            if not (job_uuids & gpu_uuids):
+                continue
+        if job["state"] == "stopping":
+            continue
+        if await dispatch.mark_stopping(
+            deps, job, "preempted", grace=dispatch.PREEMPT_GRACE_SECONDS, preempt_reason=reason
+        ):
+            to_stop.append(job)
+        stopped += 1
+    if gpu_uuids is None and not pool_worker.get("pool_enabled", True):
+        queued = await jobs_repo.list_worker_jobs(deps.db, pool_worker["id"], ("queued", "waiting_for_worker"))
+        for job in queued:
+            await dispatch.mark_stopping(
+                deps, job, "preempted", grace=dispatch.PREEMPT_GRACE_SECONDS, preempt_reason=reason
+            )
+            stopped += 1
+    await _run_preempt_stops(deps, to_stop, grace=dispatch.PREEMPT_GRACE_SECONDS, wait=wait)
+    return stopped
+
+
+async def preempt_for_personal_worker(
+    deps: Deps, personal_worker: Row, queued: list[Row], *, wait: bool = True
+) -> int:
+    """If a personal worker's head GPU job needs GPUs currently held by a paired pool worker,
+    preempt just enough pool jobs concurrently to free them."""
+    if personal_worker["kind"] != "personal" or personal_worker["status"] == "offline":
+        return 0
+    owner_id = personal_worker.get("owner_user_id")
+    machine_hash = personal_worker.get("machine_id_hash")
+    if not owner_id or not machine_hash or not queued:
+        return 0
+    head = queued[0]
+    if head["gpu_count"] <= 0:
+        return 0
+    free = await dispatch.usable_gpu_indices(deps.db, personal_worker)
+    needed = head["gpu_count"] - len(free)
+    if needed <= 0:
+        return 0
+    paired_pools = await workers_repo.find_paired_pool_workers(deps.db, owner_id, machine_hash)
+    if not paired_pools:
+        return 0
+    personal_allocated = await jobs_repo.allocated_gpus(deps.db, personal_worker["id"])
+    personal_uuids = set(gpu_eligibility.uuid_by_index(personal_worker).values())
+    personal_busy_uuids = {
+        gpu["uuid"]
+        for gpu in personal_worker["gpus"]
+        if gpu.get("index") in personal_allocated and gpu.get("uuid")
+    }
+    candidate_uuids = personal_uuids - personal_busy_uuids
+    to_stop: list[Row] = []
+    freed = 0
+    for pool_worker in paired_pools:
+        pool_uuids_by_idx = gpu_eligibility.uuid_by_index(pool_worker)
+        active = await jobs_repo.list_worker_jobs(deps.db, pool_worker["id"], jobs_repo.ACTIVE_STATES)
+        for job in active:
+            if freed >= needed:
+                break
+            job_uuids = {pool_uuids_by_idx[i] for i in job["gpu_indices"] if i in pool_uuids_by_idx}
+            overlap = job_uuids & candidate_uuids
+            if not overlap:
+                continue
+            if job["state"] == "stopping":
+                # Already stopping (probe_job handles overdue re-issue); still counts as freeing GPUs.
+                freed += len(overlap)
+                continue
+            if await dispatch.mark_stopping(
+                deps, job, "preempted",
+                grace=dispatch.PREEMPT_GRACE_SECONDS,
+                preempt_reason="owner_job_queued",
+            ):
+                to_stop.append(job)
+            freed += len(overlap)
+    await _run_preempt_stops(deps, to_stop, grace=dispatch.PREEMPT_GRACE_SECONDS, wait=wait)
+    return len(to_stop)
+
+
 
 def gpus_idle(worker: Row, indices: list[int]) -> bool:
     """All given GPUs report valid telemetry, no workload process and 0 % utilization."""
@@ -134,11 +272,23 @@ async def reconcile_worker(deps: Deps, worker: Row) -> None:
         await probe_job(deps, job)
     active = await jobs_repo.list_worker_jobs(deps.db, worker["id"], jobs_repo.ACTIVE_STATES)
     queued = await jobs_repo.list_worker_jobs(deps.db, worker["id"], ("queued",))
+    if worker["kind"] == "personal":
+        await preempt_for_personal_worker(deps, worker, queued, wait=False)
+    elif worker["kind"] == "pool":
+        pool_host = worker["environment"].get("pool_host")
+        owner_active = isinstance(pool_host, dict) and bool(pool_host.get("owner_active"))
+        if not worker.get("pool_enabled", True):
+            await preempt_pool_worker(deps, worker, reason="pool_disabled", wait=False)
+        elif owner_active:
+            reason = (pool_host.get("owner_active_reason") if isinstance(pool_host, dict) else None) or "owner_active"
+            await preempt_pool_worker(deps, worker, reason=reason, wait=False)
+
     await idle_handoff(deps, worker, active, queued)
     if await jobs_repo.list_worker_jobs(deps.db, worker["id"], ("waiting_for_worker",)):
         await jobs_service.on_worker_online(deps, worker["id"])
     else:
         await dispatch.dispatch_worker(deps, worker["id"])
+
 
 async def reconcile_once(deps: Deps) -> None:
     """One full pass over every worker with unfinished jobs; one worker's failure never stops the rest."""

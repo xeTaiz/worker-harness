@@ -163,8 +163,9 @@ test("every contract action except the slice-provided cluster_submit is register
     ["list_workers", "get_worker", "list_storages", "list_jobs", "get_job", "get_job_logs", "get_queue", "list_leases", "list_tunnels", "list_notebooks", "get_usage"].sort(),
   );
   expect(registry.dispatch.actionNames().sort()).toEqual(
-    ["run_job", "stop_job", "update_job", "preview_queue_move", "commit_queue_move", "add_tunnel", "remove_tunnel", "open_tunnel", "start_notebook", "stop_notebook", "create_lease_install"].sort(),
+    ["run_job", "set_pool", "stop_job", "update_job", "preview_queue_move", "commit_queue_move", "add_tunnel", "remove_tunnel", "open_tunnel", "start_notebook", "stop_notebook", "create_lease_install"].sort(),
   );
+
 });
 
 describe("action dispatch against the fake API", () => {

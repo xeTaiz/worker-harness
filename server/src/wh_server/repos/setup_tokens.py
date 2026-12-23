@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from ..database import Conn, Row, Transaction
 
-TOKEN_COLUMNS = "id, user_id, label, worker, created_at, expires_at, redeemed_at"
+TOKEN_COLUMNS = "id, user_id, label, worker, pool, created_at, expires_at, redeemed_at"
 
 async def insert_token(
     tx: Transaction,
@@ -16,12 +16,14 @@ async def insert_token(
     worker: str,
     now: float,
     expires_at: float,
+    pool: bool = False,
 ) -> None:
     await tx.execute(
-        """INSERT INTO setup_tokens (id, token_hash, user_id, label, worker, created_at, expires_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)""",
-        (token_id, token_hash, user_id, label, worker, now, expires_at),
+        """INSERT INTO setup_tokens (id, token_hash, user_id, label, worker, pool, created_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (token_id, token_hash, user_id, label, worker, 1 if pool else 0, now, expires_at),
     )
+
 
 async def get_redeemable(conn: Conn, token_hash: str, *, now: float) -> Row | None:
     """An unused, unexpired token (read only; does not consume)."""

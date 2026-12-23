@@ -20,11 +20,12 @@ from . import (
     m0003_tunnel_origins,
     m0004_worker_environment,
     m0005_setup_tokens,
+    m0006_pool_workers,
 )
 
 STEPS: tuple[ModuleType, ...] = (
     m0001_schema_v1, m0002_unique_worker_node, m0003_tunnel_origins, m0004_worker_environment,
-    m0005_setup_tokens,
+    m0005_setup_tokens, m0006_pool_workers,
 )
 LATEST_VERSION = STEPS[-1].VERSION
 
@@ -65,13 +66,28 @@ async def apply_migrations(connection: aiosqlite.Connection) -> int:
             f"database schema version {current} is newer than this server ({LATEST_VERSION})"
         )
     for step in STEPS[current:]:
-        await connection.execute("BEGIN IMMEDIATE")
+        fk_off = bool(getattr(step, "FOREIGN_KEYS_OFF", False))
+        if fk_off:
+            await connection.execute("PRAGMA foreign_keys = OFF")
         try:
-            for statement in split_statements(step.SQL):
-                await connection.execute(statement)
-            await connection.execute(f"PRAGMA user_version = {int(step.VERSION)}")
-        except BaseException:
-            await connection.execute("ROLLBACK")
-            raise
-        await connection.execute("COMMIT")
+            await connection.execute("BEGIN IMMEDIATE")
+            try:
+                for statement in split_statements(step.SQL):
+                    await connection.execute(statement)
+                if fk_off:
+                    async with connection.execute("PRAGMA foreign_key_check") as cursor:
+                        violations = await cursor.fetchall()
+                    if violations:
+                        raise MigrationError(
+                            f"migration v{step.VERSION} failed foreign_key_check: {violations[:5]}"
+                        )
+                await connection.execute(f"PRAGMA user_version = {int(step.VERSION)}")
+            except BaseException:
+                await connection.execute("ROLLBACK")
+                raise
+            await connection.execute("COMMIT")
+        finally:
+            if fk_off:
+                await connection.execute("PRAGMA foreign_keys = ON")
+
     return await _current_version(connection)

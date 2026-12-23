@@ -22,7 +22,7 @@ from ..auth.credentials import hash_token, new_secret
 from ..auth.principal import Principal
 from ..database import Conn, Row, Transaction
 from ..deps import Deps
-from ..errors import not_found
+from ..errors import ApiError, not_found
 from ..repos import tunnels as tunnels_repo
 from ..services import workers as workers_service
 
@@ -75,8 +75,12 @@ async def insert_tunnel(
 async def create_tunnel(
     deps: Deps, principal: Principal, *, worker_id: str, remote_port: int, name: str
 ) -> dict[str, Any]:
-    if await workers_service.visible_worker(deps.db, principal, worker_id) is None:
+    worker = await workers_service.visible_worker(deps.db, principal, worker_id)
+    if worker is None:
         raise not_found("worker")
+    if worker.kind == "pool":
+        raise ApiError(409, "POOL_UNSUPPORTED", "tunnels are not supported on pool workers")
+
     async with deps.db.transaction() as tx:
         row = await insert_tunnel(
             tx,

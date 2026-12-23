@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import errno
+import glob
 import json
 import os
 import signal
@@ -36,6 +37,7 @@ RUNNER_VERSION = "1"
 
 SCRIPT = "script.sh"
 ENV = "env.json"
+SANDBOX = "sandbox.json"
 LAUNCH = "launch.json"
 RUNTIME = "runtime.json"
 OUTPUT = "output.log"
@@ -293,7 +295,115 @@ def stop_request(jobdir: Path) -> Optional[Tuple[str, float]]:
     return str(request.get("reason")), float(grace)
 
 
-def write_result(jobdir: Path, boot_id: str, status: Optional[int], stop_reason: Optional[str]) -> None:
+def load_sandbox(jobdir: Path) -> Optional[dict]:
+    spec = read_json(jobdir / SANDBOX)
+    if spec is None:
+        return None
+    storages = spec.get("storages", [])
+    if not isinstance(storages, list) or any(not isinstance(p, str) or not os.path.isabs(p) for p in storages):
+        raise RuntimeError("sandbox.json storages must be a list of absolute paths")
+    return spec
+
+
+OOM_WAIT_TIMEOUT_SECONDS = 15.0
+OOM_WAIT_POLL_SECONDS = 0.2
+
+
+def read_pool_host_oom(pool_host_file: Optional[str]) -> Optional[Tuple[int, Optional[float]]]:
+    """Return ``(oom_kill_count, updated_at)`` from ``pool-host.json`` or None."""
+    if not pool_host_file:
+        return None
+    try:
+        data = json.loads(Path(pool_host_file).read_text())
+        value = data.get("oom_kill_count")
+        if isinstance(value, int) and not isinstance(value, bool):
+            updated = data.get("updated_at")
+            ts = float(updated) if isinstance(updated, (int, float)) and not isinstance(updated, bool) else None
+            return value, ts
+    except (OSError, ValueError, TypeError):
+        pass
+    return None
+
+
+def wait_for_oom_sample(
+    pool_host_file: Optional[str],
+    *,
+    after_time: float,
+    baseline: Optional[int] = None,
+    timeout: float = OOM_WAIT_TIMEOUT_SECONDS,
+) -> Optional[int]:
+    """Wait (bounded) for ``pool-host.json`` to have ``updated_at >= after_time`` (or already
+    show an incremented count) so watcher cadence (~5 s) does not cause missed OOMs."""
+    if not pool_host_file:
+        return None
+    deadline = time.monotonic() + timeout
+    latest: Optional[int] = None
+    while True:
+        sample = read_pool_host_oom(pool_host_file)
+        if sample is not None:
+            count, updated_at = sample
+            latest = count
+            if baseline is not None and count > baseline:
+                return count
+            if updated_at is None or updated_at >= after_time:
+                return count
+        if time.monotonic() >= deadline:
+            return latest
+        time.sleep(OOM_WAIT_POLL_SECONDS)
+
+
+def build_bwrap_argv(jobdir: Path, script: Path, sandbox: dict, env: Dict[str, str]) -> List[str]:
+    argv = [
+        "bwrap",
+        "--unshare-ipc",
+        "--unshare-pid",
+        "--die-with-parent",
+    ]
+    if sandbox.get("network", False) is False:
+        argv.append("--unshare-net")
+    argv.extend([
+        "--ro-bind", "/", "/",
+        "--dev", "/dev",
+        "--proc", "/proc",
+        "--tmpfs", "/tmp",
+        "--tmpfs", "/var/tmp",
+    ])
+    for hidden_dir in ("/var/lib/wh", "/data", "/local"):
+        if os.path.isdir(hidden_dir):
+            argv.extend(["--tmpfs", hidden_dir])
+    for extra_mask in sandbox.get("mask_dirs", ()):
+        if isinstance(extra_mask, str) and os.path.isabs(extra_mask) and os.path.isdir(extra_mask):
+            argv.extend(["--tmpfs", extra_mask])
+    home = env.get("HOME")
+    if home and os.path.isabs(home) and home != "/" and os.path.isdir(home):
+        argv.extend(["--tmpfs", home])
+    # Mount the job directory read-write (on top of the /var/lib/wh tmpfs if under it).
+    jobdir_str = str(jobdir)
+    argv.extend(["--bind", jobdir_str, jobdir_str])
+    # Bind NVIDIA devices when present on the host/container.
+    for dev in sorted(glob.glob("/dev/nvidia*")):
+        argv.extend(["--dev-bind", dev, dev])
+    for storage_path in sandbox.get("storages", []):
+        argv.extend(["--bind", storage_path, storage_path])
+    argv.extend(["--", "/bin/bash", str(script)])
+    return argv
+
+
+def _set_oom_score_adj(score: int) -> None:
+    try:
+        Path("/proc/self/oom_score_adj").write_text(str(score))
+    except OSError:
+        pass
+
+
+def write_result(
+    jobdir: Path,
+    boot_id: str,
+    status: Optional[int],
+    stop_reason: Optional[str],
+    *,
+    oom: bool = False,
+) -> None:
     exit_code = None
     signal_name = None
     if status is not None and os.WIFEXITED(status):
@@ -311,6 +421,7 @@ def write_result(jobdir: Path, boot_id: str, status: Optional[int], stop_reason:
         "boot_id": boot_id,
         "descendants_exited": True,
         "stop_reason": stop_reason,
+        "oom": oom,
     })
 
 
@@ -328,6 +439,9 @@ class Supervisor:
         self.terminated: Set[Tuple[int, int]] = set()
         self.external_stop = False
         self.checkpoint_pending = False
+        self.sandboxed = False
+        self.pool_host_file: Optional[str] = None
+        self.oom_kills_before: Optional[int] = None
 
     def _on_terminate(self, signum, frame) -> None:
         self.external_stop = True
@@ -361,7 +475,28 @@ class Supervisor:
             self._kill_tree_and_reap()
             raise
         stop_reason = None if self.stop is None else self.stop[0]
-        write_result(self.jobdir, self.boot_id, self.root_status, stop_reason)
+        oom = False
+        if stop_reason is None and self.oom_kills_before is not None:
+            sigkilled = (
+                self.root_status is not None
+                and os.WIFSIGNALED(self.root_status)
+                and os.WTERMSIG(self.root_status) == signal.SIGKILL
+            )
+            # Also handle SIGKILL inside bwrap where bwrap may exit 137 (128+9).
+            exit_137 = (
+                self.root_status is not None
+                and os.WIFEXITED(self.root_status)
+                and os.WEXITSTATUS(self.root_status) == 137
+            )
+            if sigkilled or exit_137:
+                after = wait_for_oom_sample(
+                    self.pool_host_file,
+                    after_time=time.time(),
+                    baseline=self.oom_kills_before,
+                )
+                if after is not None and after > self.oom_kills_before:
+                    oom = True
+        write_result(self.jobdir, self.boot_id, self.root_status, stop_reason, oom=oom)
 
     def _spawn(self) -> "subprocess.Popen[bytes]":
         become_subreaper()
@@ -369,6 +504,19 @@ class Supervisor:
         script = self.jobdir / SCRIPT
         if not script.is_file():
             raise RuntimeError("missing {}".format(script))
+        sandbox = load_sandbox(self.jobdir)
+        preexec = None
+        if sandbox is not None:
+            self.sandboxed = True
+            self.pool_host_file = sandbox.get("pool_host_file")
+            sample = read_pool_host_oom(self.pool_host_file)
+            self.oom_kills_before = sample[0] if sample is not None else None
+            argv = build_bwrap_argv(self.jobdir, script, sandbox, environment)
+            oom_adj = sandbox.get("oom_score_adj")
+            if isinstance(oom_adj, int) and not isinstance(oom_adj, bool):
+                preexec = lambda adj=oom_adj: _set_oom_score_adj(adj)
+        else:
+            argv = ["/bin/bash", str(script)]
         signal.signal(signal.SIGTERM, self._on_terminate)
         signal.signal(signal.SIGINT, self._on_terminate)
         signal.signal(signal.SIGUSR1, self._on_checkpoint)
@@ -377,9 +525,10 @@ class Supervisor:
             # restore_signals (default) gives the job default SIGPIPE/SIGXFSZ;
             # caught signals revert to default across exec.
             return subprocess.Popen(
-                ["/bin/bash", str(script)], cwd=str(self.jobdir), env=environment,
+                argv, cwd=str(self.jobdir), env=environment,
                 stdin=subprocess.DEVNULL, stdout=log_fd, stderr=log_fd,
                 start_new_session=True,
+                preexec_fn=preexec,
             )
         finally:
             os.close(log_fd)
@@ -436,9 +585,34 @@ class Supervisor:
         if request is not None:
             self.stop = (request[0], request[1], time.monotonic())
 
+    def _bwrap_wrapper_pids(self, tree: Dict[int, ProcStat]) -> Set[int]:
+        """Return the outer bwrap monitor PID and its bwrap PID-1 child inside the namespace.
+
+        With ``--unshare-pid --die-with-parent``, bwrap forks a second bwrap process
+        (child of ``root_pid``) that serves as PID 1 inside the namespace and spawns
+        the actual job shell beneath it. Signaling either bwrap process with SIGTERM
+        tears down the namespace immediately via SIGKILL instead of giving the job
+        its checkpoint grace period.
+        """
+        wrappers: Set[int] = {self.root_pid}
+        for pid, stat in tree.items():
+            if stat.ppid == self.root_pid:
+                try:
+                    comm = Path("/proc/{}/comm".format(pid)).read_text().strip()
+                except OSError:
+                    comm = ""
+                if comm == "bwrap":
+                    wrappers.add(pid)
+        return wrappers
+
     def _enforce_stop(self, grace: float, since: float) -> None:
         force = time.monotonic() - since >= grace
-        for pid, stat in descendants(self.pid).items():
+        tree = descendants(self.pid)
+        wrappers = self._bwrap_wrapper_pids(tree) if self.sandboxed else set()
+        has_inner = self.sandboxed and any(pid not in wrappers for pid in tree)
+        for pid, stat in tree.items():
+            if not force and has_inner and pid in wrappers:
+                continue
             identity = (pid, stat.start_ticks)
             if force:
                 send_signal(pid, stat.start_ticks, signal.SIGKILL)

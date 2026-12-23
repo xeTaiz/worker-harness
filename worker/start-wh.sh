@@ -22,16 +22,18 @@ umask 077
 
 log() { echo "[start-wh] $*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
-usage() { echo "usage: start-wh.sh <sif> [--instance NAME] [--lease SETTINGS_JSON]" >&2; exit 2; }
+usage() { echo "usage: start-wh.sh <sif> [--instance NAME] [--lease SETTINGS_JSON] [--pool]" >&2; exit 2; }
 
 [ $# -ge 1 ] || usage
 image="$1"; shift
 instance=""
 lease_settings=""
+pool_flag=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --instance) [ $# -ge 2 ] || usage; instance="$2"; shift 2 ;;
     --lease) [ $# -ge 2 ] || usage; lease_settings="$2"; shift 2 ;;
+    --pool) pool_flag=1; shift ;;
     *) usage ;;
   esac
 done
@@ -48,14 +50,14 @@ fi
 
 # Validate the JSON inputs once and emit tab-separated `KEY<TAB>VALUE` lines;
 # values never contain tabs, newlines or bind delimiters.
-plan="$(python3 - "$config_dir" "$lease_settings" "$host_has_gpus" "${CUDA_VISIBLE_DEVICES-}" "${CUDA_VISIBLE_DEVICES+set}" <<'PY'
+plan="$(python3 - "$config_dir" "$lease_settings" "$host_has_gpus" "${CUDA_VISIBLE_DEVICES-}" "${CUDA_VISIBLE_DEVICES+set}" "$pool_flag" <<'PY'
 import json
 import os
 import re
 import sys
 from pathlib import Path
 
-config_dir, lease_settings, host_has_gpus, env_cuda, env_cuda_set = sys.argv[1:]
+config_dir, lease_settings, host_has_gpus, env_cuda, env_cuda_set, pool_flag = sys.argv[1:]
 URL = r"https?://[^\s]+"
 HOSTNAME = r"[A-Za-z0-9][A-Za-z0-9-]{0,62}"
 LEASE_ID = r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}"
@@ -98,10 +100,11 @@ def runtime(data, source):
 STORAGE_NAME = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"
 
 
-def storages(value, source):
+def storages(value, source, *, pool=False):
     """Shares → /data/<name>, local disks (`local: true`) → /local/<name>, and at most
     one `{"cache": "<path>"}` entry: a directory inside one of those mounts that the
-    worker home's ~/.cache links to (the entrypoint creates it)."""
+    worker home's ~/.cache links to (the entrypoint creates it).
+    In pool mode, local disks and cache entries are skipped so only network storages mount."""
     if not isinstance(value, list):
         fail(f"{source}: storages must be a list of {{name, host_path}}")
     seen = set()
@@ -110,6 +113,8 @@ def storages(value, source):
         if not isinstance(entry, dict):
             fail(f"{source}: storages must be a list of {{name, host_path}}")
         if "cache" in entry:
+            if pool:
+                continue
             if cache is not None or set(entry) != {"cache"}:
                 fail(f'{source}: at most one cache entry, exactly {{"cache": "/data/<name>/<dir>"}}')
             cache = text(entry, "cache", source)
@@ -119,6 +124,8 @@ def storages(value, source):
         local = entry.get("local", False)
         if not isinstance(local, bool):
             fail(f"{source}: storage {name}: local must be true or false")
+        if pool and local:
+            continue
         root = "/local" if local else "/data"
         if (root, name) in seen:
             fail(f"{source}: duplicate {'local disk' if local else 'storage'} name {name}")
@@ -131,7 +138,7 @@ def storages(value, source):
         print(f"BIND\t{resolved}:{root}/{name}")
         if local:
             print(f"LOCAL\t{name}")
-    if cache is not None:
+    if cache is not None and not pool:
         parts = cache.split("/")
         mounted = len(parts) >= 3 and parts[0] == "" and (f"/{parts[1]}", parts[2]) in seen
         if not mounted or os.path.normpath(cache) != cache or any(c in cache for c in ":,"):
@@ -228,8 +235,10 @@ else:
     print(f"AUTHKEY_FILE\t{host_file(c, 'authkey_file', source)}")
     if c.get("runtime") is not None:
         print(f"RUNTIME\t{runtime(c, source)}")
+    is_pool = pool_flag == "1" or c.get("pool") is True
+    print(f"POOL\t{1 if is_pool else 0}")
     print(f"NV\t{host_has_gpus}")
-    if c.get("home_mounts") is not None:
+    if not is_pool and c.get("home_mounts") is not None:
         home_mounts(c["home_mounts"], source, os.environ["HOME"])
     print(f"OVERLAY_SIZE_MB\t{overlay_size(c, source)}")
     overlay = c.get("overlay", "auto")
@@ -237,7 +246,7 @@ else:
         fail(f"{source}: overlay must be auto, dir, image or tmpfs")
     print(f"OVERLAY\t{overlay}")
     if storages_file.exists():
-        storages(load(storages_file, str(storages_file)), str(storages_file))
+        storages(load(storages_file, str(storages_file)), str(storages_file), pool=is_pool)
 PY
 )"
 
@@ -449,6 +458,9 @@ env_file="$wh_dir/container.env"
   printf 'WH_HOME_MOUNTS=%q\n' "$(join_names ${home_names[@]+"${home_names[@]}"})"
   printf 'WH_CACHE_TARGET=%q\n' "${cfg[CACHE]:-}"
   printf 'WH_OVERLAY_KIND=%q\nWH_OVERLAY_SIZE_MB=%q\n' "$overlay_kind" "$overlay_size_mb"
+  if [ "${cfg[POOL]:-0}" = 1 ]; then
+    printf 'WH_POOL_HOST_FILE=%q\n' "$container_wh_dir/pool-host.json"
+  fi
   if [ -n "$lease_settings" ]; then
     printf 'WH_LEASE_ID=%q\n' "${cfg[LEASE_ID]}"
     printf 'WH_LEASE_TOKEN_FILE=%q\n' /etc/wh/lease.token
@@ -510,10 +522,20 @@ if instance_running; then
   stop_instance
 fi
 
+watcher_pid=""
+stop_watcher() {
+  if [ -n "$watcher_pid" ] && kill -0 "$watcher_pid" 2>/dev/null; then
+    kill "$watcher_pid" 2>/dev/null || true
+    wait "$watcher_pid" 2>/dev/null || true
+  fi
+  watcher_pid=""
+}
+
 on_signal() {
   trap - TERM INT HUP
   log "stopping instance $instance"
   stop_instance
+  stop_watcher
   exit 143
 }
 trap on_signal TERM INT HUP
@@ -521,12 +543,40 @@ trap on_signal TERM INT HUP
 log "starting instance $instance ($runtime, WH_DIR=$wh_dir)"
 "$runtime" instance start "${args[@]}" "$image" "$instance"
 
+if [ "${cfg[POOL]:-0}" = 1 ]; then
+  inst_pid="$("$runtime" instance list "$instance" 2>/dev/null | awk -v name="$instance" '$1 == name && $2 ~ /^[0-9]+$/ { print $2; exit }')"
+  if [ -n "$inst_pid" ] && [ -r "/proc/self/cgroup" ] && [ -r "/proc/$inst_pid/cgroup" ]; then
+    unit_cg="$(awk -F: '$1 == "0" { print $3; exit }' /proc/self/cgroup)"
+    inst_cg="$(awk -F: '$1 == "0" { print $3; exit }' "/proc/$inst_pid/cgroup")"
+    unit_norm="${unit_cg%/}"
+    inst_norm="${inst_cg%/}"
+    if [ -n "$unit_norm" ] && [ "$inst_norm" != "$unit_norm" ] && [[ "$inst_norm" != "$unit_norm"/* ]]; then
+      stop_instance
+      die "pool instance $instance (pid $inst_pid) started in cgroup '$inst_cg' outside unit cgroup '$unit_cg'; MemoryMax and activity isolation require Apptainer >= 1.4 or --fakeroot"
+    fi
+  fi
+  watch_script="${WH_POOL_WATCH_SCRIPT:-$(dirname "$0")/wh-pool-watch.py}"
+  if [ -f "$watch_script" ]; then
+    if [ -n "$inst_pid" ]; then
+      python3 "$watch_script" "$wh_dir/pool-host.json" --instance-pid "$inst_pid" &
+    else
+      python3 "$watch_script" "$wh_dir/pool-host.json" &
+    fi
+    watcher_pid=$!
+    log "started pool activity watcher (pid $watcher_pid)"
+  else
+    log "WARNING: pool watcher script not found at $watch_script"
+  fi
+fi
+
 while instance_running; do
   sleep "$supervise_interval" &
   wait $! || true
 done
+stop_watcher
 if [ -e "$wh_dir/stop-requested" ]; then
   log "instance $instance stopped at the orchestrator's request"
   exit 0
 fi
 die "instance $instance exited"
+

@@ -442,6 +442,7 @@ class Config:
     overlay_kind: str | None = None
     overlay_size_mb: str | None = None
     home: Path = Path("/root")
+    pool_host_file: Path | None = None
 
     @property
     def harness_dir(self) -> Path:
@@ -489,7 +490,46 @@ class Config:
             overlay_kind=optional("WH_OVERLAY_KIND"),
             overlay_size_mb=optional("WH_OVERLAY_SIZE_MB"),
             home=Path(optional("HOME") or "/root"),
+            pool_host_file=Path(p) if (p := optional("WH_POOL_HOST_FILE")) else None,
         )
+
+
+POOL_HOST_STALE_SECONDS = 60.0
+
+
+def read_pool_host(path: Path | None, *, now: float | None = None) -> dict[str, Any] | None:
+    """Read host pool watcher state; fail-safe to ``owner_active=True`` if missing or stale."""
+    if path is None:
+        return None
+    now = time.time() if now is None else now
+    try:
+        data = json.loads(path.read_text())
+        if not isinstance(data, dict):
+            raise ValueError("not a JSON object")
+        updated_at = data.get("updated_at")
+        if not isinstance(updated_at, (int, float)) or (now - float(updated_at)) > POOL_HOST_STALE_SECONDS:
+            return {
+                "owner_active": True,
+                "owner_active_reason": "watcher_stale",
+                "memory_limit_mb": data.get("memory_limit_mb"),
+                "oom_kill_count": data.get("oom_kill_count"),
+                "pool_gpu_uuids": list(data.get("pool_gpu_uuids") or []),
+            }
+        return {
+            "owner_active": bool(data.get("owner_active", False)),
+            "owner_active_reason": data.get("owner_active_reason"),
+            "memory_limit_mb": data.get("memory_limit_mb"),
+            "oom_kill_count": data.get("oom_kill_count"),
+            "pool_gpu_uuids": list(data.get("pool_gpu_uuids") or []),
+        }
+    except (OSError, ValueError):
+        return {
+            "owner_active": True,
+            "owner_active_reason": "watcher_stale",
+            "memory_limit_mb": None,
+            "oom_kill_count": None,
+            "pool_gpu_uuids": [],
+        }
 
 
 def build_report(
@@ -506,6 +546,7 @@ def build_report(
     local_volumes: Sequence[dict[str, Any]] = (),
     cache_path: str | None = None,
     overlay: dict[str, Any] | None = None,
+    pool_host: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     report: dict[str, Any] = {
         "worker_id": worker_id,
@@ -527,6 +568,8 @@ def build_report(
     }
     if config.lease_id:
         report["lease_id"] = config.lease_id
+    if pool_host is not None:
+        report["pool_host"] = dict(pool_host)
     return report
 
 
@@ -618,7 +661,9 @@ class TelemetrySampler:
             local_volumes=local_volumes(self.config.local_volumes),
             cache_path=cache_path(self.config.home),
             overlay=overlay_status(self.config.overlay_kind, self.config.overlay_size_mb),
+            pool_host=read_pool_host(self.config.pool_host_file),
         )
+
         if startup_error is not None:
             report["startup_error"] = startup_error
         return report

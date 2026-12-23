@@ -38,6 +38,7 @@ class JobCreate(BaseModel):
     cwd: str | None = Field(default=None, max_length=4096)
     expected_seconds: float | None = Field(default=None, gt=0)
     priority: Literal["low", "normal", "high"] = "normal"
+    storages: list[str] = Field(default_factory=list, max_length=32)
     submission_key: str | None = Field(default=None, min_length=1, max_length=200)
     recipient: str | None = Field(default=None, min_length=1, max_length=200)
 
@@ -73,6 +74,9 @@ def job_view(row: Row) -> dict[str, Any]:
         "finished_at": row["finished_at"],
         "exit_code": row["exit_code"],
         "stop_reason": row["stop_reason"],
+        "preemptible": bool(row.get("preemptible", False)),
+        "storages": list(row.get("storages") or []),
+        "failure_reason": row.get("failure_reason"),
         "lease_id": row["lease_id"],
     }
 
@@ -85,7 +89,7 @@ async def _visible_worker_row(conn: Conn, principal: Principal, worker_id: str) 
     row = await workers_repo.get_worker(conn, worker_id)
     if row is None:
         return None
-    if principal.is_admin or await groups_repo.is_member(conn, row["group_id"], principal.user_id):
+    if await workers_service.is_visible(conn, principal, row):
         return row
     return None
 
@@ -109,8 +113,34 @@ async def submit_job(deps: Deps, principal: Principal, req: JobCreate) -> tuple[
     worker_row = await _visible_worker_row(deps.db, principal, req.worker_id)
     if worker_row is None:
         raise not_found("worker")
+    is_pool = worker_row["kind"] == "pool"
+    clean_storages = list(dict.fromkeys(s.strip() for s in req.storages if s.strip()))
+    if is_pool:
+        if not worker_row.get("pool_enabled", True):
+            raise ApiError(409, "POOL_DISABLED", "this pool worker is currently disabled by its owner")
+        if not clean_storages:
+            raise ApiError(422, "MISSING_STORAGE", "pool jobs must declare at least one required storage")
+        observed = await workers_repo.list_worker_storages(deps.db, worker_row["id"])
+        observed_names = {s["name"] for s in observed}
+        missing = [name for name in clean_storages if name not in observed_names]
+        if missing:
+            raise ApiError(
+                422,
+                "MISSING_STORAGE",
+                f"pool worker does not mount required storage(s): {', '.join(missing)}",
+            )
+    else:
+        if clean_storages:
+            raise ApiError(
+                422,
+                "STORAGES_POOL_ONLY",
+                "storages restriction is only supported on pool workers",
+            )
     record = workers_service.record_of(worker_row)
-    if req.gpu_count == 0 and (record is None or worker_row["status"] == "offline"):
+    pool_paused = is_pool and bool(worker_row["environment"].get("pool_host", {}).get("owner_active"))
+    if req.gpu_count == 0 and not is_pool and (record is None or worker_row["status"] == "offline"):
+        raise ApiError(409, "WORKER_UNAVAILABLE", "CPU jobs start immediately; the worker is offline")
+    if req.gpu_count == 0 and is_pool and not pool_paused and (record is None or worker_row["status"] == "offline"):
         raise ApiError(409, "WORKER_UNAVAILABLE", "CPU jobs start immediately; the worker is offline")
     job_id = str(uuid.uuid4())
     now = deps.clock()
@@ -127,14 +157,17 @@ async def submit_job(deps: Deps, principal: Principal, req: JobCreate) -> tuple[
         "gpu_indices": [],
         "priority": req.priority,
         "expected_seconds": req.expected_seconds,
+        "preemptible": 1 if is_pool else 0,
+        "storages": clean_storages,
         "submission_key": req.submission_key,
         "submission_digest": req.digest() if req.submission_key else None,
         "recipient": req.recipient,
         "created_at": now,
     }
+    queue_job = req.gpu_count > 0 or pool_paused
     try:
         async with deps.db.transaction() as tx:
-            if req.gpu_count == 0:
+            if not queue_job:
                 fields["state"] = "starting"
             else:
                 fields["state"] = "queued"
@@ -146,14 +179,19 @@ async def submit_job(deps: Deps, principal: Principal, req: JobCreate) -> tuple[
         if replay is not None:
             return replay, False
         raise
-    if req.gpu_count == 0:
+    if not queue_job:
         assert record is not None
         row = await jobs_repo.get_job(deps.db, job_id)
         assert row is not None
         await dispatch.launch(deps, record, row)
     else:
+        if worker_row["kind"] == "personal" and req.gpu_count > 0:
+            from . import reconcile
+            queued = await jobs_repo.list_worker_jobs(deps.db, worker_row["id"], ("queued",))
+            await reconcile.preempt_for_personal_worker(deps, worker_row, queued, wait=False)
         await dispatch.dispatch_worker(deps, worker_row["id"])
     return await _view(deps.db, job_id), True
+
 
 async def create_waiting_job(
     tx: Transaction,

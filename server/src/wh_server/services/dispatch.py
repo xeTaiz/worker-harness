@@ -29,11 +29,14 @@ from ..ports import WorkerRecord
 from ..repos import events as events_repo
 from ..repos import jobs as jobs_repo
 from ..repos import queue as queue_repo
+from ..repos import workers as workers_repo
 from . import gpu_eligibility, runner_staging
 from . import workers as workers_service
 
 STOP_GRACE_SECONDS = 30
 STOP_TRANSPORT_TIMEOUT = STOP_GRACE_SECONDS + 30
+PREEMPT_GRACE_SECONDS = 60
+PREEMPT_TRANSPORT_TIMEOUT = PREEMPT_GRACE_SECONDS + 30
 LAUNCH_TRANSPORT_TIMEOUT = 60
 
 @dataclass
@@ -72,7 +75,29 @@ async def _emit(tx: Transaction, job: Row, state: str, *, now: float, details: d
         job_id=job["id"],
         lease_id=job["lease_id"],
         recipient=job["recipient"],
-        details={"name": job["name"], "state": state, **details},
+        details={"name": job["name"], "job_name": job["name"], "state": state, **details},
+    )
+
+
+async def emit_preempting(
+    tx: Transaction, job: Row, *, now: float, reason: str, grace: int = PREEMPT_GRACE_SECONDS
+) -> None:
+    await events_repo.append_event(
+        tx,
+        user_id=job["owner_user_id"],
+        type="job_preempting",
+        now=now,
+        worker_id=job["worker_id"],
+        job_id=job["id"],
+        lease_id=job["lease_id"],
+        recipient=job["recipient"],
+        details={
+            "name": job["name"],
+            "job_name": job["name"],
+            "state": "stopping",
+            "reason": reason,
+            "grace_seconds": grace,
+        },
     )
 
 async def move(
@@ -120,20 +145,40 @@ async def apply_result(deps: Deps, job: Row, view: dict[str, Any]) -> bool:
     runtime = view.get("runtime") or {}
     state = terminal_state(job, result)
     now = deps.clock()
+    stop_reason = job["stop_reason"] or result.get("stop_reason")
+    failure_reason: str | None = None
+    if result.get("oom") is True and not stop_reason:
+        limit_mb: int | None = None
+        if job["worker_id"]:
+            worker_row = await workers_repo.get_worker(deps.db, job["worker_id"])
+            if worker_row is not None:
+                pool_host = worker_row["environment"].get("pool_host")
+                if isinstance(pool_host, dict):
+                    limit_mb = pool_host.get("memory_limit_mb")
+        if limit_mb:
+            failure_reason = f"oom: guest memory limit {limit_mb} MiB exceeded"
+        else:
+            failure_reason = "oom: guest memory limit exceeded"
+        state = "failed"
     fields: dict[str, Any] = {
         "exit_code": result.get("exit_code"),
         "exit_signal": _signal_number(result.get("signal")),
         "descendants_exited": 1,
         "finished_at": result.get("finished_at") or now,
         "started_at": job["started_at"] or runtime.get("started_at") or now,
-        "stop_reason": job["stop_reason"] or result.get("stop_reason"),
+        "stop_reason": stop_reason,
+        "failure_reason": failure_reason,
         "last_probe_at": now,
         "gpu_idle_since": None,
         **{key: value for key, value in runtime_fields(runtime).items() if value is not None},
     }
+    details: dict[str, Any] = {"exit_code": fields["exit_code"], "stop_reason": fields["stop_reason"]}
+    if failure_reason:
+        details["error"] = failure_reason
+        details["failure_reason"] = failure_reason
     return await move(
         deps, job, from_states=jobs_repo.ACTIVE_STATES, state=state, fields=fields,
-        details={"exit_code": fields["exit_code"], "stop_reason": fields["stop_reason"]},
+        details=details,
     )
 
 async def mark_running(deps: Deps, job: Row, runtime: dict[str, Any]) -> None:
@@ -171,11 +216,27 @@ def job_script(cwd: str | None, command: str) -> str:
 def job_env(job: Row, gpu_uuids: list[str]) -> dict[str, str]:
     """``CUDA_VISIBLE_DEVICES`` lists the claimed GPUs' UUIDs (never ordinals: inside a
     constrained allocation an ordinal does not name the same device as the reported index)."""
-    return {
+    env = {
         "CUDA_VISIBLE_DEVICES": ",".join(gpu_uuids),
         "WH_JOB_ID": job["id"],
         "WH_JOB_NAME": job["name"],
         "WH_WORKER_ID": job["worker_id"],
+    }
+    if job.get("preemptible"):
+        env["WH_PREEMPTIBLE"] = "1"
+        env["WH_PREEMPT_GRACE"] = str(PREEMPT_GRACE_SECONDS)
+    return env
+
+
+def sandbox_spec(job: Row, worker_storages: list[Row]) -> dict[str, Any]:
+    """Build ``sandbox.json`` for a pool job; binds only the job's declared storages."""
+    by_name = {s["name"]: s["path"] for s in worker_storages}
+    paths = [by_name[name] for name in (job.get("storages") or []) if name in by_name]
+    return {
+        "network": False,
+        "storages": paths,
+        "oom_score_adj": 1000,
+        "pool_host_file": "/var/lib/wh/pool-host.json",
     }
 
 async def _claimed_gpu_uuids(deps: Deps, job: Row) -> list[str] | str:
@@ -200,10 +261,14 @@ async def launch(deps: Deps, worker: WorkerRecord, job: Row) -> None:
         if isinstance(gpu_uuids, str):
             await fail_launch(deps, job, gpu_uuids)
             return
-        error = await runner_staging.write_job_dir(deps, worker, job["id"], {
+        files: dict[str, tuple[str, int]] = {
             "script.sh": (job_script(job["cwd"], job["command"]), 0o700),
             "env.json": (json.dumps(job_env(job, gpu_uuids)), 0o600),
-        })
+        }
+        if job.get("preemptible"):
+            worker_storages = await workers_repo.list_worker_storages(deps.db, worker.id)
+            files["sandbox.json"] = (json.dumps(sandbox_spec(job, worker_storages)), 0o600)
+        error = await runner_staging.write_job_dir(deps, worker, job["id"], files)
         if error is not None:
             await fail_launch(deps, job, error)  # nothing was launched
             return
@@ -239,9 +304,50 @@ async def apply_launch_reply(deps: Deps, job: Row, reply: runner_staging.RunnerR
 
 # ── Dispatch ──────────────────────────────────────────────────────────
 
+async def paired_claimed_gpu_uuids(conn: Conn, worker_row: Row) -> set[str]:
+    """Device UUIDs held by active jobs on any paired worker (personal <-> pool) sharing the host."""
+    owner_id = worker_row.get("owner_user_id")
+    machine_hash = worker_row.get("machine_id_hash")
+    if not owner_id or not machine_hash:
+        return set()
+    if worker_row["kind"] == "personal":
+        paired = await workers_repo.find_paired_pool_workers(conn, owner_id, machine_hash)
+    elif worker_row["kind"] == "pool":
+        paired = await workers_repo.find_paired_personal_workers(conn, owner_id, machine_hash)
+    else:
+        return set()
+    claimed: set[str] = set()
+    for sibling in paired:
+        uuids_by_idx = gpu_eligibility.uuid_by_index(sibling)
+        allocated = await jobs_repo.allocated_gpus(conn, sibling["id"])
+        for idx in allocated:
+            if idx in uuids_by_idx:
+                claimed.add(uuids_by_idx[idx])
+    return claimed
+
+
 async def usable_gpu_indices(conn: Conn, worker_row: Row) -> list[int]:
     allocated = await jobs_repo.allocated_gpus(conn, worker_row["id"])
-    return gpu_eligibility.usable_indices(worker_row, allocated)
+    paired_uuids = await paired_claimed_gpu_uuids(conn, worker_row)
+    return sorted({
+        gpu["index"]
+        for gpu in worker_row["gpus"]
+        if gpu_eligibility.gpu_usable(gpu, allocated, preemptible_uuids=paired_uuids)
+    })
+
+async def _paired_personal_has_queued_gpu_job(conn: Conn, pool_worker: Row) -> bool:
+    """True if any paired personal worker on the same host has a queued GPU job waiting."""
+    owner_id = pool_worker.get("owner_user_id")
+    machine_hash = pool_worker.get("machine_id_hash")
+    if not owner_id or not machine_hash:
+        return False
+    paired = await workers_repo.find_paired_personal_workers(conn, owner_id, machine_hash)
+    for personal in paired:
+        queued = await jobs_repo.list_worker_jobs(conn, personal["id"], ("queued",))
+        if any(job["gpu_count"] > 0 for job in queued):
+            return True
+    return False
+
 
 async def _claim_heads(deps: Deps, worker_id: str) -> list[Row]:
     """Move FIFO heads that fit into ``starting`` with their GPU indices, in one transaction."""
@@ -250,6 +356,14 @@ async def _claim_heads(deps: Deps, worker_id: str) -> list[Row]:
         worker_row = await queue_repo.get_worker_row(tx, worker_id)
         if worker_row is None or worker_row["status"] == "offline":
             return []
+        if worker_row["kind"] == "pool":
+            if not worker_row.get("pool_enabled", True):
+                return []
+            pool_host = worker_row["environment"].get("pool_host")
+            if isinstance(pool_host, dict) and pool_host.get("owner_active"):
+                return []
+            if await _paired_personal_has_queued_gpu_job(tx, worker_row):
+                return []
         free = await usable_gpu_indices(tx, worker_row)
         queued = await jobs_repo.list_worker_jobs(tx, worker_id, ("queued",))
         for job in queued:
@@ -282,8 +396,11 @@ async def dispatch_worker(deps: Deps, worker_id: str) -> list[str]:
 
 # ── Stop ──────────────────────────────────────────────────────────────
 
-async def request_stop(deps: Deps, job: Row, reason: str) -> None:
-    """Stop one job: queued/waiting ones end at once; active ones get a sticky runner stop."""
+async def mark_stopping(
+    deps: Deps, job: Row, reason: str, *, grace: int = STOP_GRACE_SECONDS, preempt_reason: str | None = None
+) -> bool:
+    """Phase 1 of stopping: mark queued jobs stopped immediately or transition active jobs to
+    ``stopping`` and emit ``job_preempting``. Returns True when a runner stop call is needed."""
     now = deps.clock()
     if job["state"] in ("queued", "waiting_for_worker"):
         async with deps.db.transaction() as tx:
@@ -301,21 +418,31 @@ async def request_stop(deps: Deps, job: Row, reason: str) -> None:
         if not changed:
             fresh = await jobs_repo.get_job(deps.db, job["id"])
             if fresh is not None and fresh["state"] in jobs_repo.ACTIVE_STATES:
-                await request_stop(deps, fresh, reason)
-        return
+                return await mark_stopping(deps, fresh, reason, grace=grace, preempt_reason=preempt_reason)
+        return False
     if job["state"] not in jobs_repo.ACTIVE_STATES:
-        return
-    await jobs_repo.transition(
-        deps.db, job["id"], from_states=("starting", "running"),
-        fields={"state": "stopping", "stop_reason": reason, "stop_requested_at": now},
-    )
+        return False
+    async with deps.db.transaction() as tx:
+        changed = await jobs_repo.transition(
+            tx, job["id"], from_states=("starting", "running"),
+            fields={"state": "stopping", "stop_reason": reason, "stop_requested_at": now},
+        )
+        if changed and reason == "preempted":
+            await emit_preempting(tx, job, now=now, reason=preempt_reason or reason, grace=grace)
+    return True
+
+
+async def execute_runner_stop(
+    deps: Deps, job: Row, reason: str, *, grace: int = STOP_GRACE_SECONDS
+) -> None:
+    """Phase 2 of stopping: send the runner ``stop`` command and apply any finished result."""
     worker = await workers_service.get_worker_record(deps.db, job["worker_id"]) if job["worker_id"] else None
     if worker is None:
         return
     reply = await runner_staging.run_runner(
         deps, worker,
-        ["stop", runner_staging.job_dir(worker, job["id"]), "--reason", reason, "--grace", str(STOP_GRACE_SECONDS)],
-        timeout=STOP_TRANSPORT_TIMEOUT,
+        ["stop", runner_staging.job_dir(worker, job["id"]), "--reason", reason, "--grace", str(grace)],
+        timeout=grace + 30,
     )
     view = reply.view or {}
     if view.get("state") == "finished":
@@ -323,4 +450,24 @@ async def request_stop(deps: Deps, job: Row, reason: str) -> None:
         if fresh is not None:
             await apply_result(deps, fresh, view)
     if job["worker_id"]:
+        if reason == "preempted":
+            pool_row = await workers_repo.get_worker(deps.db, job["worker_id"])
+            if pool_row is not None and pool_row["kind"] == "pool":
+                owner_id = pool_row.get("owner_user_id")
+                machine_hash = pool_row.get("machine_id_hash")
+                if owner_id and machine_hash:
+                    paired = await workers_repo.find_paired_personal_workers(deps.db, owner_id, machine_hash)
+                    for personal in paired:
+                        await dispatch_worker(deps, personal["id"])
         await dispatch_worker(deps, job["worker_id"])
+
+
+
+async def request_stop(
+    deps: Deps, job: Row, reason: str, *, grace: int = STOP_GRACE_SECONDS, preempt_reason: str | None = None
+) -> None:
+    """Stop one job: queued/waiting ones end at once; active ones get a sticky runner stop."""
+    if await mark_stopping(deps, job, reason, grace=grace, preempt_reason=preempt_reason):
+        await execute_runner_stop(deps, job, reason, grace=grace)
+
+

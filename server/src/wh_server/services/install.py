@@ -24,7 +24,7 @@ from ..repos import install_tokens as tokens_repo
 from ..repos import storages as storages_repo
 from ..repos import users as users_repo
 from ..repos import workers as workers_repo
-from ..tailnet_tags import EPHEMERAL_TAG
+from ..tailnet_tags import EPHEMERAL_TAG, pool_tag
 from ..views import StorageView
 from . import leases as leases_service
 
@@ -34,6 +34,8 @@ PERSISTENT_KEY_SECONDS = 3600
 INSTALL_TEMPLATE = Path("worker/install/install.sh.tmpl")
 START_SCRIPT = Path("worker/start-wh.sh")
 SERVICE_TEMPLATE = Path("worker/install/wh-worker.service.tmpl")
+POOL_SERVICE_TEMPLATE = Path("worker/install/wh-worker-pool.service.tmpl")
+POOL_WATCH_SCRIPT = Path("worker/wh-pool-watch.py")
 
 class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -45,12 +47,14 @@ class PersonalInstallTokenCreate(_Strict):
     kind: Literal["persistent", "ephemeral"]
     ttl_seconds: int = Field(default=DEFAULT_TTL_SECONDS, ge=60, le=MAX_TTL_SECONDS)
     lease: leases_service.LeaseSpec | None = None
+    pool: bool = True
 
     @model_validator(mode="after")
     def _lease_matches_kind(self) -> PersonalInstallTokenCreate:
         if self.kind == "ephemeral":
             if self.lease is None or self.lease.launcher != "local":
                 raise ValueError("ephemeral installs need a lease with launcher 'local'")
+            self.pool = False
         elif self.lease is not None:
             raise ValueError("persistent installs take no lease")
         return self
@@ -70,7 +74,14 @@ def install_command(public_url: str, token: str) -> str:
     return f"curl -fsSL {public_url}/install/{token} | bash"
 
 async def _issue(
-    deps: Deps, *, group_id: str, kind: str, created_by: str, ttl_seconds: int, lease_spec: dict[str, Any] | None
+    deps: Deps,
+    *,
+    group_id: str,
+    kind: str,
+    created_by: str,
+    ttl_seconds: int,
+    lease_spec: dict[str, Any] | None,
+    pool: bool = False,
 ) -> InstallTokenView:
     token = new_secret()
     now = deps.clock()
@@ -85,6 +96,7 @@ async def _issue(
             lease_spec=lease_spec,
             now=now,
             expires_at=now + ttl_seconds,
+            pool=pool,
         )
     return InstallTokenView(
         token=token,
@@ -121,6 +133,7 @@ async def create_personal_token(
         created_by=principal.user_id,
         ttl_seconds=req.ttl_seconds,
         lease_spec=None if req.lease is None else req.lease.model_dump(),
+        pool=req.pool and req.kind == "persistent",
     )
 
 def asset(deps: Deps, relative: Path) -> str:
@@ -165,6 +178,17 @@ async def redeem(deps: Deps, token: str, req: RedeemRequest) -> dict[str, Any]:
 
     # Mint the key before consuming so a Headscale failure (502) does not burn the token; a
     # losing concurrent redeem leaves only an unused single-use key that expires on its own.
+    include_pool = (not ephemeral) and group["kind"] == "personal" and bool(preview.get("pool"))
+    pool_authkey: str | None = None
+    pool_tag_name: str | None = None
+    if include_pool:
+        owner = await users_repo.get_user(deps.db, preview["created_by"])
+        if owner is None or owner["disabled"]:
+            raise not_found("install token")
+        pool_tag_name = pool_tag(owner["username"])
+        files["wh-worker-pool.service"] = asset(deps, POOL_SERVICE_TEMPLATE)
+        files["wh-pool-watch.py"] = asset(deps, POOL_WATCH_SCRIPT)
+
     if ephemeral:
         lease_spec = leases_service.LeaseSpec.model_validate(preview["lease_spec"])
         authkey = await deps.headscale.create_preauth_key(
@@ -173,6 +197,11 @@ async def redeem(deps: Deps, token: str, req: RedeemRequest) -> dict[str, Any]:
     else:
         authkey = await deps.headscale.create_preauth_key(
             tags=[tag], ephemeral=False, reusable=False, expires_in_seconds=PERSISTENT_KEY_SECONDS
+        )
+    if include_pool and pool_tag_name is not None:
+        await deps.headscale.ensure_tag(pool_tag_name)
+        pool_authkey = await deps.headscale.create_preauth_key(
+            tags=[pool_tag_name], ephemeral=False, reusable=False, expires_in_seconds=PERSISTENT_KEY_SECONDS
         )
 
     lease: dict[str, Any] | None = None
@@ -212,7 +241,18 @@ async def redeem(deps: Deps, token: str, req: RedeemRequest) -> dict[str, Any]:
         "required_storages": [StorageView.of(storage).model_dump() for storage in required],
         "files": files,
     }
+    if include_pool and pool_authkey is not None and pool_tag_name is not None:
+        pool_worker_id = str(uuid.uuid4())
+        bundle["pool"] = {
+            "authkey": pool_authkey,
+            "tags": [pool_tag_name],
+            "worker_kind": "pool",
+            "worker_id": pool_worker_id,
+            "worker_name": f"{worker_name}-pool",
+            "hostname": workers_repo.worker_hostname("pool", pool_worker_id),
+        }
     if ephemeral:
         bundle["lease_token"] = lease_token
         bundle["lease"] = lease
     return bundle
+
