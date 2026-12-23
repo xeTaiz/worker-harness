@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import re
@@ -7,6 +8,7 @@ import socket
 import subprocess
 import tarfile
 
+import conftest
 from conftest import SHA, TEMPLATE, TOKEN, render
 
 OLD_PLUGIN = json.dumps({"npm": [{"name": "pi-worker-harness", "version": "0.3.0"}], "marketplace": []})
@@ -64,7 +66,15 @@ def test_fresh_machine_with_both_clients(host):
     assert (host.client / "src" / "mcp" / "main.ts").exists()
     assert (host.client / ".wh-revision").read_text().strip() == SHA
     assert not host.client.with_name("client.new").exists()
-    assert host.calls("bun") == [["install", "--production"]]
+    install, build, configure = host.calls("bun")
+    assert install == ["install", "--production"]
+    assert build[:4] == ["build", "src/cli/main.ts", "--target=bun", "--outfile"]
+    # Started through the first line of the installed file, which needs no PATH.
+    assert configure == ["--no-env-file", "--config=/dev/null", str(host.wh), "install-ssh-config"]
+    assert host.wh.read_text().splitlines()[:2] == [
+        f"#!/usr/bin/env -S '{host.fake_bin / 'bun'}' --no-env-file --config=/dev/null", 'console.log("wh")']
+    assert mode(host.wh) == 0o755
+    assert not host.wh.with_name(".wh.new").exists()
     assert host.calls("bun-cwd") == [[str(host.client.with_name("client.new"))]]
 
     bun = str(host.fake_bin / "bun")
@@ -78,6 +88,7 @@ def test_fresh_machine_with_both_clients(host):
     assert "Claude Code: MCP server worker-harness registered" in text
     assert "worker:      not requested" in text
     assert "wh_read / wh_dispatch" in text and "claude mcp list" in text
+    assert f"wh command:  installed ({host.wh}); add {host.wh.parent} to PATH" in text
 
 
 def test_script_is_not_consumed_via_stdin(host):
@@ -94,14 +105,104 @@ def test_script_is_not_consumed_via_stdin(host):
     assert "registered" in text
 
 
-def test_only_omp(host):
+def test_only_omp_also_gets_the_wh_command(host):
     host.add("omp", "git", "bun")
     result = host.run(FAKE_OMP_PLUGINS=NO_OLD_PLUGIN)
     assert result.returncode == 0, result.stderr
     assert host.calls("omp")[0] == ["plugin", "install", "github:xeTaiz/worker-harness"]
-    assert host.calls("git") == [] and host.calls("bun") == []
-    assert not host.client.exists()
+    assert host.wh.exists()
     assert "Claude Code: not found" in summary(result)
+
+
+def backups(host) -> list:
+    return sorted(host.wh.parent.glob("wh.bak-*"))
+
+
+def test_another_wh_program_is_kept_as_a_backup(host):
+    host.add("git", "bun")
+    host.wh.parent.mkdir(parents=True)
+    host.wh.write_text("other program\n")
+    result = host.run()
+    assert result.returncode == 0, result.stderr
+    (backup,) = backups(host)
+    assert backup.read_text() == "other program\n"
+    assert f"the previous wh is now {backup}" in summary(result)
+    # The next run finds our own bundle.
+    again = host.run()
+    assert again.returncode == 0, again.stderr
+    assert backups(host) == [backup]
+    assert "previous wh" not in summary(again)
+
+
+def test_old_wh_symlink_is_moved_not_followed(host):
+    host.add("git", "bun")
+    old = host.home / "old-tool"
+    old.write_text("old")
+    host.wh.parent.mkdir(parents=True)
+    host.wh.symlink_to(old)
+    result = host.run()
+    assert result.returncode == 0, result.stderr
+    assert not host.wh.is_symlink() and 'console.log("wh")' in host.wh.read_text()
+    (backup,) = backups(host)
+    assert backup.is_symlink() and backup.resolve() == old
+    assert old.read_text() == "old"
+
+
+def test_dangling_wh_symlink_is_moved(host):
+    host.add("git", "bun")
+    host.wh.parent.mkdir(parents=True)
+    host.wh.symlink_to(host.home / "gone")
+    result = host.run()
+    assert result.returncode == 0, result.stderr
+    assert not host.wh.is_symlink() and backups(host)[0].is_symlink()
+
+
+def test_failed_wh_build_keeps_the_old_command(host):
+    host.add("git", "bun")
+    host.wh.parent.mkdir(parents=True)
+    host.wh.write_text("old")
+    result = host.run(FAKE_BUN_BUILD_STATUS="1")
+    assert result.returncode == 0, result.stderr
+    assert host.wh.read_text() == "old"
+    assert sorted(p.name for p in host.wh.parent.iterdir()) == ["wh"]
+    assert "wh command:  FAILED (bun build)" in summary(result)
+
+
+def tailcat_archive(host) -> str:
+    """Serves an archive and returns its checksum."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        for name in ("LICENSE", "tailcat"):
+            info = tarfile.TarInfo(name)
+            info.size = 4
+            archive.addfile(info, io.BytesIO(b"fake"))
+    host.server.files["/tailcat.tar.gz"] = buffer.getvalue()
+    return hashlib.sha256(buffer.getvalue()).hexdigest()
+
+
+def test_missing_tailcat_is_installed(host, monkeypatch):
+    host.add("git", "bun")
+    (host.fake_bin / "tailcat").unlink()
+    checksum = tailcat_archive(host)
+    template = TEMPLATE.read_text()
+    monkeypatch.setattr(conftest, "render", lambda url, token: re.sub(r"(?m)^TAILCAT_SHA256=.*$", f"TAILCAT_SHA256='{checksum}'", template)
+                        .replace("{{PUBLIC_URL}}", url).replace("{{TOKEN}}", token))
+    result = host.run(WH_SETUP_TAILCAT=f"{host.server.url}/tailcat.tar.gz")
+    assert result.returncode == 0, result.stderr
+    installed = host.wh.with_name("tailcat")
+    assert installed.read_text() == "fake" and mode(installed) == 0o755
+    assert "tailcat MISSING" not in summary(result)
+
+
+def test_tailcat_with_a_wrong_checksum_is_not_installed(host):
+    host.add("git", "bun")
+    (host.fake_bin / "tailcat").unlink()
+    tailcat_archive(host)
+    result = host.run(WH_SETUP_TAILCAT=f"{host.server.url}/tailcat.tar.gz")
+    assert result.returncode == 0, result.stderr
+    assert not host.wh.with_name("tailcat").exists()
+    assert "wrong checksum" in result.stderr
+    assert "tailcat MISSING" in summary(result)
 
 
 def test_only_claude(host):
@@ -156,6 +257,7 @@ def write_existing_key(host, key: str = "whk_oldkey\n"):
 
 
 def test_existing_different_key_interactive_keep(host):
+    host.add("bun", "git")
     write_existing_key(host)
     result = host.run(answers="n\n")
     assert result.returncode == 0, result.stderr
@@ -168,6 +270,7 @@ def test_existing_different_key_interactive_keep(host):
 
 
 def test_existing_different_key_interactive_replace(host):
+    host.add("bun", "git")
     write_existing_key(host)
     result = host.run(answers="y\n")
     assert result.returncode == 0, result.stderr
@@ -323,7 +426,8 @@ def test_client_from_tarball_without_git(host):
     host.add("claude", "bun")
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
-        for name, content in (("client/package.json", b"{}"), ("client/src/mcp/main.ts", b"// mcp\n")):
+        for name, content in (("client/package.json", b"{}"), ("client/src/mcp/main.ts", b"// mcp\n"),
+                              ("client/src/cli/main.ts", b"// wh\n")):
             info = tarfile.TarInfo(f"worker-harness-main/{name}")
             info.size = len(content)
             archive.addfile(info, io.BytesIO(content))

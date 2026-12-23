@@ -162,6 +162,7 @@ WH_HEADSCALE_USER=wh
 WH_WORKER_IMAGE=oras://docker.io/xetaiz/wh-worker:forreal-sif
 WH_TRUSTED_PROXY_HOPS=1
 WH_TUNNEL_DOMAIN=t.worker-harness.d0me.xyz
+WH_DERP_HOST=headscale.d0me.xyz
 ```
 
 `WH_TRUSTED_PROXY_HOPS=1` is correct when SWAG is the only proxy in front of the

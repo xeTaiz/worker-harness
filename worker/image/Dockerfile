@@ -29,14 +29,26 @@ RUN pip3 install --break-system-packages --no-cache-dir uv marimo
 
 RUN curl -fsSL https://tailscale.com/install.sh | sh
 
+# tailcat serves direct SSH access (wh_listener.py starts it, wh-session runs each session).
+ARG TAILCAT_VERSION=0.8.0
+ARG TAILCAT_SHA256=46a243659c28249f42702ecad4af136a388d5c8f7a77a7eaaa77f98495d5ba61
+RUN curl -fsSL -o /tmp/tailcat.tar.gz \
+        "https://github.com/tailscale/tailcat/releases/download/v${TAILCAT_VERSION}/tailcat_${TAILCAT_VERSION}_linux_amd64.tar.gz" \
+    && echo "${TAILCAT_SHA256}  /tmp/tailcat.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/tailcat.tar.gz -C /usr/local/bin --no-same-owner tailcat \
+    && rm /tmp/tailcat.tar.gz
+
 # Keep CUDA on PATH for login shells even under --cleanenv.
 RUN sed -i 's|^PATH="\(/usr/local/sbin.*\)"|PATH="/usr/local/cuda/bin:/usr/local/nvidia/bin:\1"|' /etc/environment \
     && (grep -q '/usr/local/cuda/bin' /etc/environment \
         || echo 'PATH="/usr/local/cuda/bin:/usr/local/nvidia/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"' >> /etc/environment)
 
 COPY daemon/wh_worker_daemon.py /usr/local/lib/wh/wh_worker_daemon.py
+COPY wh_listener.py /usr/local/lib/wh/wh_listener.py
 COPY entrypoint.sh /usr/local/bin/wh-entrypoint
-RUN chmod 0755 /usr/local/bin/wh-entrypoint /usr/local/lib/wh/wh_worker_daemon.py
+COPY wh-session.sh /usr/local/bin/wh-session
+RUN chmod 0755 /usr/local/bin/wh-entrypoint /usr/local/bin/wh-session \
+        /usr/local/lib/wh/wh_worker_daemon.py /usr/local/lib/wh/wh_listener.py
 
 WORKDIR /workspace
 ENTRYPOINT ["/usr/local/bin/wh-entrypoint"]

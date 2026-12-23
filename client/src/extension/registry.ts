@@ -65,6 +65,10 @@ export type ToolName = "wh_read" | "wh_dispatch";
 
 const ACTION_NAME = /^[a-z][a-z0-9_]*$/;
 
+/** Part of both tool descriptions: SSH has no tool call, so agents learn it here. */
+const SSH_HINT =
+  "To run commands or copy files on a worker, use your shell: `wh ssh <worker> <command>`, `rsync -e 'wh ssh' <src> <worker>:<path>`. The connection opens on demand, no setup call is needed. Use `run` for long or GPU work: SSH sessions get no GPUs on shared workers and are not queued.";
+
 /** One grouped tool: an `action` discriminator plus the union of every action's parameters. */
 export class GroupedTool {
   private readonly actions: Record<string, ActionSpec> = {};
@@ -98,7 +102,7 @@ export class GroupedTool {
       const required = spec.required.length ? ` Requires ${spec.required.join(", ")}.` : "";
       return `- ${action}: ${spec.description}${required}`;
     });
-    return `${this.summary}\nActions:\n${lines.join("\n")}`;
+    return `${this.summary}\nActions:\n${lines.join("\n")}\n${SSH_HINT}`;
   }
 
   /** Flat JSON Schema for hosts: first declaration of a shared parameter wins its description. */

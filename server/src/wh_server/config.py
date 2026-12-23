@@ -44,6 +44,11 @@ class Config:
     # API (e.g. ``http://wh-headscale:8080`` on a shared Docker network). Empty:
     # ``headscale_url``, which stays the login server handed to workers.
     headscale_api_url: str = ""
+    # ``WH_DERP_HOST``, ``WH_DERP_PORT`` (HTTPS), ``WH_DERP_STUN_PORT`` (UDP): the DERP relay of
+    # SSH connections, served as ``/api/v1/derpmap.json``. None: no SSH access.
+    derp_host: str | None = None
+    derp_port: int = 443
+    derp_stun_port: int = 3478
 
     @property
     def headscale_admin_url(self) -> str:
@@ -102,6 +107,11 @@ class Config:
             headscale_api_url=_base_url(api_url, "WH_HEADSCALE_API_URL")
             if (api_url := env.get("WH_HEADSCALE_API_URL", "").strip())
             else "",
+            derp_host=parse_derp_host(derp_host)
+            if (derp_host := env.get("WH_DERP_HOST", "").strip())
+            else None,
+            derp_port=_int(env, "WH_DERP_PORT", 443, 1, 65535),
+            derp_stun_port=_int(env, "WH_DERP_STUN_PORT", 3478, 1, 65535),
         )
 
 
@@ -126,16 +136,26 @@ def parse_origin(raw: str) -> str:
     return f"{parts.scheme}://{parts.netloc}"
 
 
+def _is_dns_name(name: str) -> bool:
+    """A lowercase DNS name with at least two labels; no IP address, no port."""
+    labels = name.split(".")
+    return (
+        len(labels) >= 2
+        and all(_DNS_LABEL.fullmatch(label) for label in labels)
+        and not labels[-1].isdecimal()
+    )
+
+def parse_derp_host(raw: str) -> str:
+    host = raw.lower().rstrip(".")
+    if not _is_dns_name(host):
+        raise ConfigError("WH_DERP_HOST must be a DNS name like derp.example, without scheme or port")
+    return host
+
 def parse_tunnel_domain(raw: str, *, web_origin: str) -> str:
     """Normalize ``WH_TUNNEL_DOMAIN``: a DNS name (no IP, no port) that does not contain the
     control origin's host, so the control UI can never be mistaken for a tunnel host."""
     domain = raw.strip().lower().rstrip(".")
-    labels = domain.split(".")
-    if (
-        len(labels) < 2
-        or not all(_DNS_LABEL.fullmatch(label) for label in labels)
-        or labels[-1].isdecimal()
-    ):
+    if not _is_dns_name(domain):
         raise ConfigError(
             "WH_TUNNEL_DOMAIN must be a DNS name like t.wh.example "
             "(set it explicitly when WH_PUBLIC_URL uses an IP address)"

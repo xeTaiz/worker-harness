@@ -21,7 +21,7 @@ SHA = "0123456789abcdef0123456789abcdef01234567"
 # so a host omp/claude/bun/git can never leak into a test.
 REAL_TOOLS = (
     "bash", "sh", "env", "curl", "python3", "tar", "gzip", "hostname", "mktemp", "cat", "cp", "mv", "rm",
-    "mkdir", "chmod", "cmp", "dirname", "basename", "head", "touch",
+    "mkdir", "chmod", "cmp", "dirname", "basename", "head", "tail", "touch", "uname", "grep", "date",
 )
 
 RECORD_ARGV = (
@@ -43,14 +43,21 @@ exit 0
   mkdir -p node_modules/@modelcontextprotocol/sdk && touch node_modules/.installed
   exit "${FAKE_BUN_INSTALL_STATUS:-0}"
 fi
+if [ "$1" = build ]; then
+  [ "${FAKE_BUN_BUILD_STATUS:-0}" = 0 ] || exit "$FAKE_BUN_BUILD_STATUS"
+  for outfile; do :; done
+  cat "$2" >"$outfile"
+fi
 exit 0
 """,
+    "tailcat": "exit 0\n",
     "git": RECORD_ARGV + f"""if [ "$1" = clone ]; then
   [ "${{FAKE_GIT_CLONE_STATUS:-0}}" = 0 ] || exit "$FAKE_GIT_CLONE_STATUS"
   for dest; do :; done
-  mkdir -p "$dest/client/src/mcp"
+  mkdir -p "$dest/client/src/mcp" "$dest/client/src/cli"
   echo '{{"name": "worker-harness-client"}}' >"$dest/client/package.json"
   echo 'console.log("mcp")' >"$dest/client/src/mcp/main.ts"
+  printf '%s\\n' '#!/usr/bin/env bun' 'console.log("wh")' >"$dest/client/src/cli/main.ts"
   exit 0
 fi
 for arg; do [ "$arg" = rev-parse ] && echo {SHA}; done
@@ -152,6 +159,8 @@ class Host:
         self.secrets = self.home / ".config" / "agent-secrets"
         self.key_file = self.secrets / "worker-harness.api-key"
         self.client = self.home / ".local" / "share" / "worker-harness" / "client"
+        self.wh = self.home / ".local" / "bin" / "wh"
+        self.add("tailcat")
 
     def add(self, *names: str):
         for name in names:

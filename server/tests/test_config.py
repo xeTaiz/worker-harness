@@ -55,6 +55,20 @@ def test_headscale_api_key_file(tmp_path: Path) -> None:
     assert config.read_headscale_api_key() == "secret"
 
 
+def test_derp_relay() -> None:
+    assert Config.from_env(BASE).derp_host is None
+    config = Config.from_env({**BASE, "WH_DERP_HOST": "DERP.Example."})
+    assert (config.derp_host, config.derp_port, config.derp_stun_port) == ("derp.example", 443, 3478)
+    config = Config.from_env({
+        **BASE, "WH_DERP_HOST": "derp.example", "WH_DERP_PORT": "8443", "WH_DERP_STUN_PORT": "3479",
+    })
+    assert (config.derp_port, config.derp_stun_port) == (8443, 3479)
+
+@pytest.mark.parametrize("host", ["https://derp.example", "derp.example:443", "10.0.0.1"])
+def test_invalid_derp_host_is_rejected(host: str) -> None:
+    with pytest.raises(ConfigError):
+        Config.from_env({**BASE, "WH_DERP_HOST": host})
+
 def test_tunnel_domain_default_and_origins() -> None:
     config = Config.from_env(BASE)
     assert config.tunnel_domain == "t.wh.example"

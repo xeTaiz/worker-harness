@@ -72,6 +72,13 @@ describe("worker telemetry", () => {
     expect(text).not.toContain("null");
   });
 
+  test("the detail shows the ssh command, except for pool workers", () => {
+    const ssh = (overrides: Parameters<typeof worker>[0]) => formatWorkerDetail(worker(overrides), null).split("\n").filter((line) => line.startsWith("ssh: "));
+    expect(ssh({ name: "KW60995.kaust.edu.sa" })).toEqual(["ssh: wh ssh KW60995.kaust.edu.sa"]);
+    expect(ssh({ name: "lease gpu" })).toEqual(["ssh: wh ssh wh-shared-0a1b2c3d"]);
+    expect(ssh({ kind: "pool" })).toEqual([]);
+  });
+
   test("hostname is shown next to the display name", () => {
     expect(formatWorkers([worker()], null)).toContain("host=wh-shared-0a1b2c3d");
   });

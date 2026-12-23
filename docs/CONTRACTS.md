@@ -37,10 +37,12 @@ registration `WH_REGISTRATION_PORT` (default 12888). The control app also serves
 | `WH_ASSETS_DIR` | installer/runner assets (default `/opt/wh/assets`: `worker/` without tests, `runner/wh_runner.py`, `client/install/` without tests) |
 | `WH_REGISTRATION_URL` | base URL workers use for `/register` (default `http://wh-orchestrator:<WH_REGISTRATION_PORT>`); returned in install bundles and lease grants |
 | `WH_TUNNEL_DOMAIN` | parent domain of tunnel origins `<label>.<WH_TUNNEL_DOMAIN>` (§4.7; default `t.<host of WH_PUBLIC_URL>`; must not contain the `WH_WEB_ORIGIN` host); scheme and port of tunnel origins follow `WH_PUBLIC_URL` |
+| `WH_DERP_HOST` | DNS name (no scheme, no port) of the DERP relay for SSH to workers (§4.3); unset: no SSH access. The relay must accept clients that are not registered in its tailnet. If connections fail with an immediate EOF, check `derp.server.verify_clients` of its Headscale |
+| `WH_DERP_PORT`, `WH_DERP_STUN_PORT` | HTTPS port (default 443) and STUN UDP port (default 3478) of that relay |
 
 Images: `xetaiz/wh-orch:forreal` (orchestrator, OCI) and the worker SIF built from `worker/image/Singularity.def`, pushed as `oras://docker.io/xetaiz/wh-worker:forreal-sif` (`WH_WORKER_IMAGE`). `xetaiz/wh-worker:forreal` (OCI) is the build base only.
 Public URL of the first deployment: `https://worker-harness.d0me.xyz`. Headscale:
-`https://wh-hs.d0me.xyz`, MagicDNS base `wh.d0me.xyz`. `GET /api/v1/health` is public.
+`https://wh-hs.d0me.xyz`, MagicDNS base `wh.d0me.xyz`. `GET /api/v1/health` and `GET /api/v1/derpmap.json` are public.
 
 CLI: `wh-server serve`, `wh-server bootstrap-admin --username NAME` (prompts the
 password twice, no echo; creates the admin, the `shared` group and the admin's
@@ -152,6 +154,8 @@ and `{{TOKEN}}` replaced; it is described in §10.
 | GET `/workers` | user | → `[WorkerView]` (visible only) |
 | GET `/workers/{id}` | user | → `WorkerView` |
 | PATCH `/workers/{id}/pool` | owner/admin | `{enabled: bool}` → `WorkerView` (pool workers only; `false` drains active and queued jobs with 60 s grace) |
+| POST `/workers/{id}/ssh` | visible worker | `{client_key: "nodekey:<64 lowercase hex>"}` → `{address, derpmap_url}`; starts or reuses the caller's tailcat listener for this key |
+| GET `/derpmap.json` | public | → Tailscale DERP map with one region (ID 900, code `wh`) from `WH_DERP_*`; 404 when `WH_DERP_HOST` is unset |
 | GET `/storages` | user | → `[StorageView]` of the user's groups |
 | POST `/workers/personal/install-tokens` | user | `{kind: "persistent"|"ephemeral", ttl_seconds?, lease?: LeaseSpec, pool?: bool = true}` → `InstallTokenView` (personal group of caller) |
 | GET `/install/{token}` | public | → `text/x-shellscript` installer (does not consume); also at `/api/v1/install/{token}` |
@@ -169,6 +173,25 @@ and `{{TOKEN}}` replaced; it is described in §10.
 `login_server` = `WH_HEADSCALE_URL`. `orchestrator_registration_url` is a base URL (`http://<orch tailnet addr>:12888`); the daemon POSTs `<base>/register`.
 `tags` (InstallBundle, LeaseGrant) is informational: the Tailnet tag is bound to the pre-auth key (Headscale >= 0.28 assigns a tagged key's tags at registration and rejects `--advertise-tags` on pre-auth-key logins), so no worker-side config (`worker.json`, lease settings) carries tags.
 Ephemeral registration without a valid lease token: 401 `LEASE_TOKEN_REQUIRED` / `INVALID_LEASE_TOKEN`. A known `worker_id` returning with a different kind, group or owner: 409 `IDENTITY_CONFLICT`.
+
+**SSH access.** The orchestrator only authorizes: SSH data goes from the client's
+tailcat to the listener on the worker, directly or through the DERP relay. There is
+one listener per worker, user and client key (`ssh_listeners`), run by
+`/usr/local/lib/wh/wh_listener.py` in the worker image with directory
+`<harness_dir>/ssh/<listener id>` and session records in `<harness_dir>/sessions`.
+Sessions on `shared` workers get no GPUs.
+
+Errors of `POST /workers/{id}/ssh`: 404 `NOT_FOUND` (unknown, invisible or never
+registered worker), 409 `POOL_UNSUPPORTED`, 409 `WORKER_OFFLINE`, 503
+`RELAY_NOT_CONFIGURED`, 409 `WORKER_IMAGE_OUTDATED` (the image has no listener
+helper), 502 `LISTENER_FAILED` (message: the helper's error), 422 for a malformed key.
+
+Every 30 s the server stops listeners whose credential is no longer valid (revoked
+key, expired session, disabled user), whose worker the user can no longer see, or
+that had no request for 24 h. On a reachable worker access ends within 2 minutes of
+a revocation. Clients repeat the request during long sessions. A listener keeps its
+row until it was stopped, also while its worker is offline. The row is also deleted
+when the worker image has no listener helper, because the worker then restarted.
 
 ### 4.4 Jobs and queue
 
@@ -490,6 +513,18 @@ writes nothing when the policy is up to date. `wh-server sync-policy` runs
   `confirm: true` commits the move. `worker` parameters accept ID, name or hostname
   (case-insensitive). Slash commands: `/wh-usage` shows usage, `/wh-pool [on|off|status]`
   toggles or inspects this machine's pool worker, `/cluster-add` adds a Slurm cluster.
+- SSH: `wh ssh <worker> [command]` (`client/src/cli/main.ts`, installed as
+  `~/.local/bin/wh`) runs `ssh -F ~/.config/worker-harness/ssh_config` with the arguments
+  unchanged, also as `rsync -e 'wh ssh'`. Its `ProxyCommand` `wh ssh-proxy <worker>` calls
+  POST `/workers/{id}/ssh` (repeated hourly) and connects with `tailcat`. Connections are
+  shared for 10 minutes through `$XDG_RUNTIME_DIR/worker-harness/` (else `/tmp/wh-<uid>/`);
+  keepalives end one whose worker is gone after about 30 s.
+  `wh install-ssh-config` adds a `Host wh-*` block to `~/.ssh/config` for other programs;
+  there a leading `wh-` is removed when the full name matches no worker, and a connection
+  ends with its last session. `.env` and `bunfig.toml` in the current directory have no effect.
+- tailcat client keys: a pool `wh-1`, `wh-2`, … in
+  `~/.config/worker-harness/tailcat/keys/`. A listener serves one tailcat process per key,
+  so an exclusive `flock` on `tailcat/wh-<n>.lock` is held until the process has ended.
 - "This machine": sha256 hex of `/etc/machine-id` contents (trimmed) equals a
   personal or pool worker's `machine_id_hash` → labelled `this machine`.
 - Slurm client state: `${XDG_STATE_HOME:-~/.local/state}/worker-harness/slurm/`,
@@ -504,8 +539,8 @@ writes nothing when the policy is up to date. `wh-server sync-policy` runs
 `curl -fsSL <WH_PUBLIC_URL>/setup/<token> | bash` (web "Get started" tab, §4.1), run as the
 user on their own machine:
 
-1. Checks `curl` and `python3` before redeeming. If `claude` is on PATH and `bun` is not, asks
-   on the terminal whether to run the official bun installer; otherwise the Claude Code part is
+1. Checks `curl` and `python3` before redeeming. If `bun` is not on PATH, asks on the terminal
+   whether to run the official bun installer; otherwise the `wh` command and Claude Code are
    skipped.
 2. Redeems the token (`{hostname}`) and writes `${AGENT_SECRETS_DIR:-~/.config/agent-secrets}/worker-harness.api-key` (0600) and
    merges `orchestrator_url` into `~/.config/worker-harness/config.json`. An existing different key is replaced only if
@@ -513,13 +548,16 @@ user on their own machine:
    is written to `worker-harness.api-key.new` with a warning.
 3. OMP (`omp` on PATH): `omp plugin install github:xeTaiz/worker-harness`; only after that
    succeeds, the old `pi-worker-harness` plugin is uninstalled if present.
-4. Claude Code (`claude` on PATH, bun available): a copy of `client/` from the public repo
-   (`git clone --depth 1`, or the `main` tarball without git) with `bun install --production`
-   at `${XDG_DATA_HOME:-~/.local/share}/worker-harness/client`, then
-   `claude mcp remove -s user worker-harness` and
+4. bun available: a copy of `client/` from the public repo (`git clone --depth 1`, or the
+   `main` tarball without git) with `bun install --production` at
+   `${XDG_DATA_HOME:-~/.local/share}/worker-harness/client`.
+5. `wh` command: bundled from that copy into `~/.local/bin/wh`, then `wh install-ssh-config`.
+   Another program at that path is kept as `wh.bak-<timestamp>`. Installs tailcat 0.8.0
+   (checksum verified, only on Linux x86_64) into `~/.local/bin` if there is none.
+6. Claude Code (`claude` on PATH): `claude mcp remove -s user worker-harness` and
    `claude mcp add -s user worker-harness -- <bun> <dir>/src/mcp/main.ts --client-key claude-<hostname>`.
-5. Runs `worker_install_command` if present (the worker installer, §4.3).
-6. Prints a summary and how to verify (`omp`: tools `wh_read`/`wh_dispatch`; `claude mcp list`).
+7. Runs `worker_install_command` if present (the worker installer, §4.3).
+8. Prints a summary and how to verify (`omp`: tools `wh_read`/`wh_dispatch`; `claude mcp list`).
 
 Reruns update in place (one key file, one client copy, one MCP entry). Optional parts that fail
 are reported in the summary; the exit status is nonzero only when no key was stored.

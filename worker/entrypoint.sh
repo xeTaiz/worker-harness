@@ -71,11 +71,17 @@ export UV_CACHE_DIR
 # Jobs run in Tailscale SSH sessions, which inherit only TAILSCALE_SSH_DEFAULT_PATH.
 # wh_runner merges worker-env.json into every job's environment (job env.json
 # wins); worker-env.sh carries the same variables for shells to source.
+# session-env.sh is only for wh-session: the GPUs of a lease. Jobs must not get
+# them from here, the orchestrator names each job's GPUs by UUID.
 python3 - "${WH_DIR}/harness" <<'PY'
 import json, os, shlex, sys
 env = {key: os.environ[key] for key in ("PATH", "LD_LIBRARY_PATH", "UV_CACHE_DIR")}
-exports = "".join(f"export {key}={shlex.quote(value)}\n" for key, value in env.items())
-for name, content in (("worker-env.json", json.dumps(env)), ("worker-env.sh", exports)):
+gpus = {key: os.environ[key] for key in ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER") if key in os.environ}
+def exports(variables):
+    return "".join(f"export {key}={shlex.quote(value)}\n" for key, value in variables.items())
+for name, content in (
+    ("worker-env.json", json.dumps(env)), ("worker-env.sh", exports(env)), ("session-env.sh", exports(gpus)),
+):
     path = os.path.join(sys.argv[1], name)
     with open(path + ".tmp", "w") as f:
         f.write(content)

@@ -103,6 +103,12 @@ export interface WorkerView {
   last_heartbeat: number | null;
 }
 
+export interface SshAccess {
+  /** tailcat address of the worker's listener; a secret. */
+  address: string;
+  derpmap_url: string;
+}
+
 export type JobState =
   | "queued"
   | "starting"

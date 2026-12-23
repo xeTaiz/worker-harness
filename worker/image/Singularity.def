@@ -24,6 +24,9 @@ From: {{ BASE_IMAGE }}
 %post
     test -x /usr/local/bin/wh-entrypoint
     test -f /usr/local/lib/wh/wh_worker_daemon.py
+    test -f /usr/local/lib/wh/wh_listener.py
+    test -x /usr/local/bin/wh-session
+    test -x /usr/local/bin/tailcat
 
 %runscript
     exec /usr/local/bin/wh-entrypoint "$@"

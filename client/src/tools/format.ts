@@ -117,6 +117,8 @@ export function formatWorkers(workers: WorkerView[], localHash: string | null): 
 export function formatWorkerDetail(worker: WorkerView, localHash: string | null): string {
   const heartbeat = worker.last_heartbeat === null ? NO_DATA : time(worker.last_heartbeat);
   const lines = [formatWorkerLine(worker, localHash), `last heartbeat: ${heartbeat}`];
+  // ssh rejects host names with spaces and other special characters, which a display name may have.
+  if (worker.kind !== "pool") lines.push(`ssh: wh ssh ${/^\w[\w.-]*$/.test(worker.name) ? worker.name : worker.hostname}`);
   for (const gpu of worker.gpus) {
     const memory = known(gpu.memory_used_mb) && known(gpu.memory_total_mb) ? `${gpu.memory_used_mb}/${gpu.memory_total_mb} MB` : `memory ${NO_DATA}`;
     const util = known(gpu.utilization_percent) ? `${gpu.utilization_percent}% util` : `util ${NO_DATA}`;

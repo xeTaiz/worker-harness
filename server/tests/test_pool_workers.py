@@ -13,7 +13,7 @@ import pytest
 
 from conftest import Identities, bearer
 from wh_server.database import Database
-from wh_server.migrations import STEPS, apply_migrations
+from wh_server.migrations import LATEST_VERSION, STEPS, apply_migrations
 from wh_server.ports import TailnetIdentity
 from wh_server.repos import events as events_repo
 from wh_server.repos import groups as groups_repo
@@ -143,7 +143,7 @@ async def test_migration_v5_to_v6_on_populated_db_preserves_fks(tmp_path: Path) 
         await conn.commit()
 
         version = await apply_migrations(conn)
-        assert version == 6
+        assert version == LATEST_VERSION
         async with conn.execute("PRAGMA foreign_keys") as cur:
             assert (await cur.fetchone())[0] == 1
         async with conn.execute("PRAGMA foreign_key_check") as cur:

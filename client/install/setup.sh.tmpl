@@ -2,7 +2,7 @@
 # Worker Harness client setup, served by GET /setup/<token>:
 #   curl -fsSL <public url>/setup/<token> | bash
 # Redeems the one-time token for an API key and sets up, where present, the OMP
-# extension, the Claude Code MCP server and optionally a personal worker.
+# extension, the Claude Code MCP server, the wh command and optionally a personal worker.
 # The script arrives on stdin: everything lives in main (called on the last
 # line), children get </dev/null and prompts read the terminal directly.
 set -euo pipefail
@@ -10,6 +10,8 @@ umask 077
 
 PUBLIC_URL='{{PUBLIC_URL}}'
 TOKEN='{{TOKEN}}'
+TAILCAT_VERSION='0.8.0'
+TAILCAT_SHA256='46a243659c28249f42702ecad4af136a388d5c8f7a77a7eaaa77f98495d5ba61'
 
 log() { echo "[wh-setup] $*" >&2; }
 warn() { log "WARNING: $*"; }
@@ -147,11 +149,7 @@ install_client() {
 }
 
 setup_claude() {
-  log "installing the MCP server for Claude Code into $CLIENT_DIR"
-  if ! install_client; then
-    SUMMARY_CLAUDE="FAILED (client download/install failed; previous copy kept)"
-    return 0
-  fi
+  log "registering the MCP server for Claude Code"
   local short
   short="$(hostname -s 2>/dev/null)" || short=""
   short="${short//[^A-Za-z0-9-]/-}"
@@ -164,6 +162,60 @@ setup_claude() {
     warn "claude mcp add failed"
     SUMMARY_CLAUDE="FAILED (claude mcp add)"
   fi
+}
+
+install_tailcat() {
+  if command -v tailcat >/dev/null 2>&1 || [ -x "$BIN_DIR/tailcat" ]; then return 0; fi
+  if [ "$(uname -s)/$(uname -m)" != Linux/x86_64 ]; then
+    warn "this setup installs tailcat only on Linux x86_64, not on $(uname -s) $(uname -m); install tailcat $TAILCAT_VERSION yourself"
+    return 1
+  fi
+  log "installing tailcat $TAILCAT_VERSION into $BIN_DIR"
+  curl -fsSL -o "$WORK/tailcat.tar.gz" \
+    "${WH_SETUP_TAILCAT:-https://github.com/tailscale/tailcat/releases/download/v$TAILCAT_VERSION/tailcat_${TAILCAT_VERSION}_linux_amd64.tar.gz}" \
+    </dev/null || { warn "downloading tailcat failed"; return 1; }
+  python3 - "$WORK/tailcat.tar.gz" "$TAILCAT_SHA256" <<'PY' || { warn "the tailcat download has a wrong checksum"; return 1; }
+import hashlib
+import sys
+
+with open(sys.argv[1], "rb") as handle:
+    sys.exit(hashlib.sha256(handle.read()).hexdigest() != sys.argv[2])
+PY
+  tar -xzf "$WORK/tailcat.tar.gz" -C "$WORK" tailcat </dev/null \
+    && cp "$WORK/tailcat" "$BIN_DIR/.tailcat.new" && chmod 755 "$BIN_DIR/.tailcat.new" \
+    && mv -f "$BIN_DIR/.tailcat.new" "$BIN_DIR/tailcat" || { warn "cannot install tailcat into $BIN_DIR"; return 1; }
+}
+
+# The wh command, bundled into one file: agent sandboxes hide ~/.local/share.
+setup_cli() {
+  local marker="// worker-harness wh, installed by setup" backup=""
+  log "installing the wh command into $BIN_DIR"
+  mkdir -p "$BIN_DIR" || { SUMMARY_CLI="FAILED (cannot create $BIN_DIR)"; return 0; }
+  # The first line of the bundle finds bun through PATH, which need not work in other shells.
+  if ! (cd "$CLIENT_DIR" && "$BUN" build src/cli/main.ts --target=bun --outfile "$WORK/wh" </dev/null >/dev/null) \
+    || ! { echo "#!/usr/bin/env -S '$BUN' --no-env-file --config=/dev/null" && tail -n +2 "$WORK/wh" && echo "$marker"; } >"$BIN_DIR/.wh.new" \
+    || ! chmod 755 "$BIN_DIR/.wh.new"; then
+    warn "building the wh command failed"
+    rm -f "$BIN_DIR/.wh.new"
+    SUMMARY_CLI="FAILED (bun build)"
+    return 0
+  fi
+  if [ -L "$BIN_DIR/wh" ] || { [ -e "$BIN_DIR/wh" ] && ! grep -qxF "$marker" "$BIN_DIR/wh"; }; then
+    backup="$BIN_DIR/wh.bak-$(date +%Y%m%d%H%M%S)"
+    mv "$BIN_DIR/wh" "$backup" || { SUMMARY_CLI="FAILED (cannot move the existing $BIN_DIR/wh away)"; return 0; }
+    warn "$BIN_DIR/wh was another program; kept as $backup"
+  fi
+  mv -f "$BIN_DIR/.wh.new" "$BIN_DIR/wh" || { SUMMARY_CLI="FAILED (cannot write $BIN_DIR/wh)"; return 0; }
+  SUMMARY_CLI="installed ($BIN_DIR/wh)${backup:+; the previous wh is now $backup}"
+  if ! "$BIN_DIR/wh" install-ssh-config </dev/null >&2; then
+    warn "wh install-ssh-config failed"
+    SUMMARY_CLI="$SUMMARY_CLI; ssh config FAILED (retry: wh install-ssh-config)"
+  fi
+  install_tailcat || SUMMARY_CLI="$SUMMARY_CLI; tailcat MISSING (wh ssh needs it)"
+  case ":$PATH:" in
+    *":$BIN_DIR:"*) ;;
+    *) SUMMARY_CLI="$SUMMARY_CLI; add $BIN_DIR to PATH" ;;
+  esac
 }
 
 setup_worker() {
@@ -191,35 +243,33 @@ main() {
   if { exec 3<"${WH_SETUP_TTY:-/dev/tty}"; } 2>/dev/null; then HAVE_TTY=1; fi
 
   # Every check happens before the token is redeemed: it cannot be used again.
-  HAVE_OMP=0 HAVE_CLAUDE=0 BUN="" CLAUDE_SKIP=""
+  HAVE_OMP=0 HAVE_CLAUDE=0 BUN="" BUN_SKIP=""
   command -v omp >/dev/null 2>&1 && HAVE_OMP=1
   command -v claude >/dev/null 2>&1 && HAVE_CLAUDE=1
   WORK="$(mktemp -d)"
   trap 'rm -rf "$WORK"' EXIT
-  if [ "$HAVE_CLAUDE" = 1 ]; then
-    if ! command -v bun >/dev/null 2>&1; then
-      rc=0
-      ask "Claude Code needs bun for the MCP server. Install bun with the official installer (https://bun.sh/install)? [y/N]" || rc=$?
-      if [ "$rc" = 0 ]; then
-        if curl -fsSL -o "$WORK/bun-install.sh" "${WH_SETUP_BUN_INSTALLER:-https://bun.sh/install}" \
-          && bash "$WORK/bun-install.sh" </dev/null; then
-          export PATH="$HOME/.bun/bin:$PATH"
-          hash -r
-        else
-          warn "installing bun failed"
-        fi
-        command -v bun >/dev/null 2>&1 || CLAUDE_SKIP="bun installation failed"
-      elif [ "$rc" = 2 ]; then
-        CLAUDE_SKIP="bun not found and no terminal to ask; install it from https://bun.sh"
+  if ! command -v bun >/dev/null 2>&1; then
+    rc=0
+    ask "The wh command and the Claude Code MCP server need bun. Install bun with the official installer (https://bun.sh/install)? [y/N]" || rc=$?
+    if [ "$rc" = 0 ]; then
+      if curl -fsSL -o "$WORK/bun-install.sh" "${WH_SETUP_BUN_INSTALLER:-https://bun.sh/install}" \
+        && bash "$WORK/bun-install.sh" </dev/null; then
+        export PATH="$HOME/.bun/bin:$PATH"
+        hash -r
       else
-        CLAUDE_SKIP="bun not installed; install it from https://bun.sh"
+        warn "installing bun failed"
       fi
-      [ -z "$CLAUDE_SKIP" ] || warn "skipping Claude Code: $CLAUDE_SKIP"
+      command -v bun >/dev/null 2>&1 || BUN_SKIP="bun installation failed"
+    elif [ "$rc" = 2 ]; then
+      BUN_SKIP="bun not found and no terminal to ask; install it from https://bun.sh"
+    else
+      BUN_SKIP="bun not installed; install it from https://bun.sh"
     fi
-    [ -n "$CLAUDE_SKIP" ] || BUN="$(command -v bun)"
+    [ -z "$BUN_SKIP" ] || warn "skipping the wh command and Claude Code: $BUN_SKIP"
   fi
+  [ -n "$BUN_SKIP" ] || BUN="$(command -v bun)"
   if [ "$HAVE_OMP" = 0 ] && [ "$HAVE_CLAUDE" = 0 ]; then
-    log "neither OMP (omp) nor Claude Code (claude) was found; storing the API key and config only"
+    log "neither OMP (omp) nor Claude Code (claude) was found"
   fi
 
   python3 - "$(hostname)" >"$WORK/redeem.json" <<'PY'
@@ -275,6 +325,7 @@ PY
   KEY_FILE="$SECRETS_DIR/worker-harness.api-key"
   CONFIG_FILE="$CONFIG_DIR/config.json"
   CLIENT_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/worker-harness/client"
+  BIN_DIR="$HOME/.local/bin"
   mkdir -p "$CONFIG_DIR" || die "cannot create $CONFIG_DIR"
   chmod 700 "$CONFIG_DIR"
   mkdir -p "$SECRETS_DIR" || die "cannot create $SECRETS_DIR"
@@ -289,14 +340,17 @@ PY
   SUMMARY_OMP="not found (later: omp plugin install github:xeTaiz/worker-harness)"
   [ "$HAVE_OMP" = 0 ] || setup_omp
 
-  SUMMARY_CLAUDE="not found"
-  if [ "$HAVE_CLAUDE" = 1 ]; then
-    if [ -n "$CLAUDE_SKIP" ]; then
-      SUMMARY_CLAUDE="skipped ($CLAUDE_SKIP)"
-    else
-      setup_claude
-    fi
+  if [ -n "$BUN_SKIP" ]; then
+    SUMMARY_CLI="skipped ($BUN_SKIP)"
+    SUMMARY_CLAUDE="$SUMMARY_CLI"
+  elif install_client; then
+    setup_cli
+    [ "$HAVE_CLAUDE" = 0 ] || setup_claude
+  else
+    SUMMARY_CLI="FAILED (client download/install failed; previous copy kept)"
+    SUMMARY_CLAUDE="$SUMMARY_CLI"
   fi
+  [ "$HAVE_CLAUDE" = 1 ] || SUMMARY_CLAUDE="not found"
 
   SUMMARY_WORKER="not requested"
   [ -z "$WORKER_COMMAND" ] || setup_worker
@@ -307,6 +361,7 @@ PY
   log "  config:      $SUMMARY_CONFIG"
   log "  OMP:         $SUMMARY_OMP"
   log "  Claude Code: $SUMMARY_CLAUDE"
+  log "  wh command:  $SUMMARY_CLI"
   log "  worker:      $SUMMARY_WORKER"
   if [ "$HAVE_OMP" = 0 ] && [ "$HAVE_CLAUDE" = 0 ]; then
     log "No client found. Later: after installing OMP run 'omp plugin install github:xeTaiz/worker-harness';"

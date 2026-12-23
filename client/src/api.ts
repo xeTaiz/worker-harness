@@ -18,6 +18,7 @@ import type {
   NotebookView,
   QueueBoard,
   QueuePreview,
+  SshAccess,
   StorageView,
   TunnelCreate,
   TunnelTicket,
@@ -140,11 +141,15 @@ export class WhApi {
     return payload;
   }
 
-  listWorkers(): Promise<WorkerView[]> {
-    return this.request("GET", "/workers");
+  listWorkers(signal?: AbortSignal): Promise<WorkerView[]> {
+    return this.request("GET", "/workers", { signal });
   }
   getWorker(id: string): Promise<WorkerView> {
     return this.request("GET", `/workers/${encodeURIComponent(id)}`);
+  }
+  /** Starts or reuses the worker's SSH listener for this tailcat client key (`nodekey:<hex>`). */
+  openSshAccess(workerId: string, clientKey: string, signal?: AbortSignal): Promise<SshAccess> {
+    return this.request("POST", `/workers/${encodeURIComponent(workerId)}/ssh`, { body: { client_key: clientKey }, signal });
   }
   setWorkerPool(workerId: string, enabled: boolean): Promise<WorkerView> {
     return this.request("PATCH", `/workers/${encodeURIComponent(workerId)}/pool`, { body: { enabled } });

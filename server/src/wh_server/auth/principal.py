@@ -43,23 +43,27 @@ class Principal:
     csrf_token: str | None = None
 
 
-async def credential_valid(deps: Deps, principal: Principal) -> bool:
-    """Whether the principal's credential still authenticates now: the API key is unrevoked or
-    the web/tunnel session unexpired, and the user is enabled. Long-lived responses (event
-    streams, tunnel WebSockets) call this periodically because they authenticated only once."""
-    kind, _, credential_id = principal.actor_id.partition(":")
+async def actor_valid(deps: Deps, actor_id: str, user_id: str) -> bool:
+    """Whether the credential ``actor_id`` of the user still authenticates now: the API key is
+    unrevoked or the web/tunnel session unexpired, and the user is enabled."""
+    kind, _, credential_id = actor_id.partition(":")
     if kind == "api_key":
         sql = """SELECT 1 FROM api_keys AS k JOIN users AS u ON u.id = k.user_id
                  WHERE k.id=? AND k.user_id=? AND k.revoked_at IS NULL AND u.disabled=0"""
-        params: tuple[object, ...] = (credential_id, principal.user_id)
+        params: tuple[object, ...] = (credential_id, user_id)
     elif kind in ("web_session", "tunnel_session"):
         table = "web_sessions" if kind == "web_session" else "tunnel_sessions"
         sql = f"""SELECT 1 FROM {table} AS s JOIN users AS u ON u.id = s.user_id
                   WHERE s.id=? AND s.user_id=? AND s.expires_at > ? AND u.disabled=0"""
-        params = (credential_id, principal.user_id, deps.clock())
+        params = (credential_id, user_id, deps.clock())
     else:
         return False
     return await deps.db.fetchone(sql, params) is not None
+
+async def credential_valid(deps: Deps, principal: Principal) -> bool:
+    """:func:`actor_valid` for the principal's own credential. Long-lived responses (event
+    streams, tunnel WebSockets) call this periodically because they authenticated only once."""
+    return await actor_valid(deps, principal.actor_id, principal.user_id)
 
 
 def unauthenticated(message: str = "authentication required") -> ApiError:
