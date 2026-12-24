@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
-  forceUpdateWarning, installTokenView, isStoppable, manualSetupCommands, setupTokenView, jobOutcome, jobRuntime, jobStateText, partitionJobs,
-  safeHttpUrl, shellQuote, storageMarkerCommand, STORAGE_NAME_PATTERN, storagesJsonEntry, updateAllNotice, USERNAME_MAX_LENGTH, USERNAME_PATTERN, verificationSummary, workerCard,
+  forceUpdateWarning, installTokenView, isStoppable, manualSetupCommands, notebookCommand, setupTokenView, jobOutcome, jobRuntime, jobStateText, partitionJobs,
+  shellQuote, storageMarkerCommand, STORAGE_NAME_PATTERN, storagesJsonEntry, updateAllNotice, USERNAME_MAX_LENGTH, USERNAME_PATTERN, verificationSummary, workerCard,
 } from "../lib/models.js";
 
 const now = 10_000;
@@ -191,18 +191,16 @@ describe("username policy", () => {
   });
 });
 
-describe("safeHttpUrl", () => {
-  const base = "https://wh.example";
-  test("accepts relative and http(s) URLs", () => {
-    expect(safeHttpUrl("/jobs", base)).toBe("https://wh.example/jobs");
-    expect(safeHttpUrl("https://0123456789ab.t.example/__wh/auth?ticket=a", base)).toBe("https://0123456789ab.t.example/__wh/auth?ticket=a");
-    expect(safeHttpUrl("https://wh.example/x?token=a", base)).toBe("https://wh.example/x?token=a");
+describe("notebookCommand", () => {
+  test("names the worker and port, quoted for the shell", () => {
+    expect(notebookCommand({ state: "running", remote_port: 2718 }, "gpu-box")).toBe("wh tunnel gpu-box 2718");
+    expect(notebookCommand({ state: "starting", remote_port: 2718 }, "Ana's box")).toBe(`wh tunnel 'Ana'\\''s box' 2718`);
   });
 
-  test("rejects script and other schemes", () => {
-    expect(safeHttpUrl("javascript:alert(1)", base)).toBeNull();
-    expect(safeHttpUrl("data:text/html,x", base)).toBeNull();
-    expect(safeHttpUrl("http://[bad", base)).toBeNull();
+  test("is absent for an unknown port and for an ended notebook", () => {
+    expect(notebookCommand({ state: "running", remote_port: null }, "gpu-box")).toBeNull();
+    expect(notebookCommand({ state: "stopped", remote_port: 2718 }, "gpu-box")).toBeNull();
+    expect(notebookCommand({ state: "failed", remote_port: 2718 }, "gpu-box")).toBeNull();
   });
 });
 

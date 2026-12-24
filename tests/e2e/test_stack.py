@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import http.server
 import json
 import os
 import shutil
@@ -50,8 +49,7 @@ MCP_MAIN = REPO / "client" / "src" / "mcp" / "main.ts"
 FAKE_APPTAINER = REPO / "worker" / "tests" / "fake_apptainer.sh"
 PASSWORD = "correct horse battery"
 PEER = "127.0.0.1"
-TUNNEL_DOMAIN = "t.wh-e2e.test"  # tunnel hosts reach the loopback control port via the Host header
-WORKER_ADDRESS = "100.64.0.7"  # the personal worker's Tailnet IPv4 (proxied to loopback)
+WORKER_ADDRESS = "100.64.0.7"  # Tailnet IPv4 reported for every worker
 IMAGE = "oras://docker.io/xetaiz/wh-worker:forreal-sif"
 T = TypeVar("T")
 
@@ -136,12 +134,10 @@ class Stack:
             "WH_API_PORT": str(control_port),
             "WH_REGISTRATION_PORT": str(registration_port),
             "WH_REGISTRATION_URL": self.registration_url,
-            "WH_TUNNEL_DOMAIN": TUNNEL_DOMAIN,
         })
         self.tailnet = FakeTailnetResolver()
         self.headscale = FakeHeadscaleClient()
         self.transport = LocalShellTransport()
-        self.upstream_addresses: list[str] = []
         self.loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self.loop.run_forever, name="wh-e2e-server", daemon=True)
         self._thread.start()
@@ -150,10 +146,6 @@ class Stack:
 
     def call(self, coro: Any, timeout: float = 30) -> Any:
         return asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout)
-
-    def _tunnel_upstream(self, address: str, port: int) -> str:
-        self.upstream_addresses.append(address)
-        return f"http://{PEER}:{port}"
 
     async def _boot(self) -> Deps:
         db = await Database.open(self.config.db_path)
@@ -164,7 +156,6 @@ class Stack:
             transport=self.transport,
             headscale=self.headscale,
             passwords=PasswordService(PasswordHasher(time_cost=1, memory_cost=8, parallelism=1)),
-            tunnel_upstream=self._tunnel_upstream,
         )
         self._servers = [
             uvicorn.Server(uvicorn.Config(create_control_app(deps), log_level="warning", proxy_headers=False)),
@@ -513,78 +504,6 @@ def test_stop_flow(world: World, personal: dict[str, Any]) -> None:
     assert group_members(runtime["pgid"]) == []
     events = world.api("GET", "/events", params={"once": 1})
     assert ("job_stopped", job["id"]) in {(e["type"], e["job_id"]) for e in events}
-
-
-def test_tunnel_origin(world: World, personal: dict[str, Any]) -> None:
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            body = (
-                f"tunnel-ok {self.path} auth={self.headers.get('Authorization')} "
-                f"cookie={self.headers.get('Cookie')}"
-            ).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            pass
-
-    upstream = http.server.ThreadingHTTPServer((PEER, 0), Handler)
-    threading.Thread(target=upstream.serve_forever, daemon=True).start()
-    try:
-        tunnel = world.api("POST", "/tunnels", expect=201, json={
-            "worker_id": personal["id"], "remote_port": upstream.server_address[1], "name": "web",
-        })
-        label = tunnel["id"].replace("-", "")[:12]
-        port = world.stack.url.rsplit(":", 1)[1]
-        assert tunnel["origin"] == f"http://{label}.{TUNNEL_DOMAIN}:{port}"
-        tunnel_host = {"Host": tunnel["origin"].removeprefix("http://")}
-
-        # 1. Bearer request to the tunnel origin (Host header on the loopback control port).
-        response = world.http.get("/hello?x=1", headers={**tunnel_host, "Authorization": f"Bearer {world.token}"})
-        assert response.status_code == 200, response.text
-        assert response.text == "tunnel-ok /hello?x=1 auth=None cookie=None"
-        assert world.stack.upstream_addresses[-1] == WORKER_ADDRESS
-        assert world.http.get("/hello", headers=tunnel_host).status_code == 401
-
-        # 2. Ticket exchange sets the host-only wh_tunnel cookie; the cookie then works alone.
-        ticket = world.api("POST", f"/tunnels/{tunnel['id']}/ticket")
-        assert ticket["url"].startswith(f"{tunnel['origin']}/__wh/auth?ticket=")
-        path = ticket["url"].removeprefix(tunnel["origin"])
-        exchanged = world.http.get(path, headers=tunnel_host)
-        assert exchanged.status_code == 303 and exchanged.headers["location"] == "/"
-        set_cookie = exchanged.headers["set-cookie"]
-        assert set_cookie.startswith("wh_tunnel=") and "domain" not in set_cookie.lower()
-        cookie = exchanged.cookies["wh_tunnel"]
-        world.http.cookies.clear()
-        by_cookie = world.http.get("/page", headers={**tunnel_host, "Cookie": f"wh_tunnel={cookie}; app=1"})
-        assert by_cookie.status_code == 200, by_cookie.text
-        assert by_cookie.text == "tunnel-ok /page auth=None cookie=app=1"
-        assert world.http.get(path, headers=tunnel_host).status_code == 401  # tickets work once
-
-        # 3. The control origin no longer proxies.
-        old = world.http.get(f"/api/v1/tunnels/{tunnel['id']}/proxy/hello",
-                             headers={"Authorization": f"Bearer {world.token}"})
-        assert old.status_code in (404, 405) and not old.text.startswith("tunnel-ok")
-
-        # 4. The control session cookie is not accepted on the tunnel origin.
-        login = world.http.post("/api/v1/auth/login", json={"username": "alice", "password": PASSWORD},
-                                headers={"Origin": world.stack.url})
-        assert login.status_code == 200, login.text
-        assert "domain" not in login.headers["set-cookie"].lower()
-        session = login.cookies["wh_session"]
-        world.http.cookies.clear()
-        rejected = world.http.get("/hello", headers={**tunnel_host, "Cookie": f"wh_session={session}"})
-        assert rejected.status_code == 401
-
-        world.api("DELETE", f"/tunnels/{tunnel['id']}", expect=204)
-        gone = world.http.get("/page", headers={**tunnel_host, "Cookie": f"wh_tunnel={cookie}"})
-        assert gone.status_code == 404
-    finally:
-        upstream.shutdown()
-        upstream.server_close()
 
 
 # ── Lease ────────────────────────────────────────────────────────────

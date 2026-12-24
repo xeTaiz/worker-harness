@@ -36,7 +36,6 @@ registration `WH_REGISTRATION_PORT` (default 12888). The control app also serves
 | `WH_TRUSTED_PROXY_HOPS` | number of trusted reverse-proxy hops for client IP |
 | `WH_ASSETS_DIR` | installer/runner assets (default `/opt/wh/assets`: `worker/` without tests, `runner/wh_runner.py`, `client/install/` without tests) |
 | `WH_REGISTRATION_URL` | base URL workers use for `/register` (default `http://wh-orchestrator:<WH_REGISTRATION_PORT>`); returned in install bundles and lease grants |
-| `WH_TUNNEL_DOMAIN` | parent domain of tunnel origins `<label>.<WH_TUNNEL_DOMAIN>` (§4.7; default `t.<host of WH_PUBLIC_URL>`; must not contain the `WH_WEB_ORIGIN` host); scheme and port of tunnel origins follow `WH_PUBLIC_URL` |
 | `WH_DERP_HOST` | DNS name (no scheme, no port) of the DERP relay for SSH to workers (§4.3); unset: no SSH access. The relay must accept clients that are not registered in its tailnet. If connections fail with an immediate EOF, check `derp.server.verify_clients` of its Headscale |
 | `WH_DERP_PORT`, `WH_DERP_STUN_PORT` | HTTPS port (default 443) and STUN UDP port (default 3478) of that relay |
 
@@ -252,7 +251,7 @@ when the worker image has no listener helper, because the worker then restarted.
 | GET `/board` | optional | → `JobBoard` (anonymous: shared/named workers only) |
 
 `JobCreate {worker_id, name, command, gpu_count=0, cwd?, expected_seconds?, priority="normal" (low|normal|high), storages?: [str], submission_key?, recipient?}`.
-Pool workers require `pool_enabled` (else 409 `POOL_DISABLED`) and non-empty `storages` all observed on the worker (else 422 `MISSING_STORAGE`); non-pool workers reject non-empty `storages` with 422 `STORAGES_POOL_ONLY`. Every job on a pool worker gets `preemptible: true`, `WH_PREEMPTIBLE=1`, and `WH_PREEMPT_GRACE=60`. Preemption stops pool jobs with `stop_reason: "preempted"` and 60 s grace (triggered by owner host activity, paired personal GPU job submission, or `pool_enabled: false`). Tunnels and notebooks on pool workers return 409 `POOL_UNSUPPORTED`.
+Pool workers require `pool_enabled` (else 409 `POOL_DISABLED`) and non-empty `storages` all observed on the worker (else 422 `MISSING_STORAGE`); non-pool workers reject non-empty `storages` with 422 `STORAGES_POOL_ONLY`. Every job on a pool worker gets `preemptible: true`, `WH_PREEMPTIBLE=1`, and `WH_PREEMPT_GRACE=60`. Preemption stops pool jobs with `stop_reason: "preempted"` and 60 s grace (triggered by owner host activity, paired personal GPU job submission, or `pool_enabled: false`). SSH access and notebooks on pool workers return 409 `POOL_UNSUPPORTED`.
 CPU job on an offline or never-registered worker: 409 `WORKER_UNAVAILABLE`, unless an image update is pending.
 `gpu_count == 0` starts immediately; `> 0` enters the worker FIFO. CPU jobs are `queued` only on a paused pool worker or while an image update is pending (§4.3), and afterwards start without waiting for queued GPU jobs.
 `JobView {id, worker_id, owner: {id, username}, name, command, cwd, gpu_count, gpu_indices, state, queue_position, priority, expected_seconds, submission_key, created_at, started_at, finished_at, exit_code, stop_reason, preemptible, storages, failure_reason, lease_id, worker_offline_since, worker_update}`.
@@ -340,29 +339,22 @@ included).
 Types: `job_started`, `job_finished`, `job_failed`, `job_stopped`,
 `job_preempting`, `worker_ready`, `worker_degraded`, `lease_failed`, `lease_ended`, `checkpoint_requested`.
 
-### 4.7 Tunnels and notebooks (stage 1: HTTP/WebSocket proxy on isolated origins)
-
-Every tunnel is served on its own origin `https://<label>.<WH_TUNNEL_DOMAIN>/`
-(`WH_TUNNEL_DOMAIN`, first deployment `t.worker-harness.d0me.xyz`; `label` = first
-12 hex of the tunnel id). The control UI origin never serves tunnel content.
+### 4.7 Notebooks
 
 | Method path | Auth | Body → Response |
 | --- | --- | --- |
-| POST `/tunnels` | user, visible worker | `{worker_id, remote_port, name}` → 201 `TunnelView` |
-| GET `/tunnels`, DELETE `/tunnels/{id}` | owner | |
-| POST `/tunnels/{id}/ticket` | owner | → `{url, expires_at}`; `url = <tunnel origin>/__wh/auth?ticket=<one-time, 60 s>` |
-| GET `<tunnel origin>/__wh/auth?ticket=` | ticket | sets host-only `wh_tunnel` cookie (HttpOnly, Secure, SameSite=Lax, 12 h, bound to tunnel + user) and redirects to `/` |
-| ANY `<tunnel origin>/{path}` | `wh_tunnel` cookie or `Authorization: Bearer whk_…` of the owner | reverse proxy to the worker port, incl. WebSocket |
-| POST `/notebooks` | user | `{worker_id, cwd, notebook_path?}` → 201 `NotebookView` (starts marimo as a CPU job with a random token + a tunnel) |
-| GET `/notebooks`, DELETE `/notebooks/{id}` | owner | |
+| POST `/notebooks` | user, visible worker | `{worker_id, cwd, notebook_path?}` → 201 `NotebookView` (starts marimo as a CPU job with a random token) |
+| GET `/notebooks`, GET `/notebooks/{id}`, DELETE `/notebooks/{id}` | owner | DELETE stops the job |
 
-The server dispatches requests by `Host`: hosts under `WH_TUNNEL_DOMAIN` go to the
-tunnel proxy, everything else to the control app. The control `wh_session` cookie
-is host-only and never reaches tunnel origins; the proxy also drops any
-`wh_session`/`wh_tunnel` cookie and `Authorization` before the upstream.
-`TunnelView {id, worker_id, remote_port, name, origin, created_at}` (`origin` = tunnel origin URL).
-`NotebookView {id, worker_id, job_id, tunnel_id, origin, marimo_token, state}` (owner only;
-browsers open it via `POST /tunnels/{tunnel_id}/ticket`, agents use the bearer key against `origin`).
+`NotebookView {id, worker_id, job_id, remote_port, marimo_token, state}` (owner only). marimo
+listens on `127.0.0.1:<remote_port>` of the worker. The server reserves the port before it submits
+the job: the lowest port from 28000 to 28999 that no `starting` or `running` notebook on the worker
+uses, else 409 `NO_FREE_PORT`. The port is free again when the notebook has ended or is deleted, or
+when the job cannot be submitted. `job_id` is null while the job is being submitted. `remote_port`
+is null only for old stopped notebooks whose port is unknown.
+
+The server does not forward traffic to worker ports. Clients open a notebook through a tailcat
+forward (§10) at `http://127.0.0.1:<local port>/?access_token=<marimo_token>`.
 
 ## 5. Registration API (port 12888)
 
@@ -452,8 +444,8 @@ are left in place.
 | `tag:wh-pool-<username>` | preemptible pool workers paired with the user's personal machine |
 | `tag:wh-ephemeral` | lease workers (ephemeral pre-auth keys) |
 
-ACL rules per worker tag: orchestrator → worker `*` (all ports: SSH plus the
-tunnel/notebook proxy targets) and Tailscale SSH as `["autogroup:nonroot", "root"]`
+ACL rules per worker tag: orchestrator → worker `*` (all ports; the
+orchestrator uses only SSH) and Tailscale SSH as `["autogroup:nonroot", "root"]`
 (the installing user, or `root` for a fakeroot worker, §9: Tailscale SSH maps
 `autogroup:nonroot` to any account except uid 0); worker → orchestrator `:12888`.
 `HeadscaleClient.ensure_tag` adds exactly these rules for a new tag, plus
@@ -622,7 +614,7 @@ writes nothing when the policy is up to date. `wh-server sync-policy` runs
 - One API module (`client/src/api.ts`) used by the OMP extension
   (`client/src/extension/`) and the MCP server (`client/src/mcp/`).
 - Tools: `wh_read` (logs, jobs, workers) and `wh_dispatch` (run, stop, move, tunnel,
-  notebook, cluster_submit). `tunnel` takes `op` list, add, open (orchestrator tunnels only)
+  notebook, cluster_submit). `tunnel` takes `op` list, add
   or remove; `notebook` takes `op` list, start or stop. `move` edits a queued job and previews `to_position`;
   `confirm: true` commits the move. `worker` parameters accept ID, name or hostname
   (case-insensitive). Slash commands: `/wh-usage` shows usage, `/wh-pool [on|off|status]`
@@ -636,19 +628,19 @@ writes nothing when the policy is up to date. `wh-server sync-policy` runs
   `wh install-ssh-config` adds a `Host wh-*` block to `~/.ssh/config` for other programs;
   there a leading `wh-` is removed when the full name matches no worker, and a connection
   ends with its last session. `.env` and `bunfig.toml` in the current directory have no effect.
-- Tunnels: `tunnel` `op: "add"` takes `via`. `auto` (default) opens a direct forward with
-  `tailcat forward` and the same access as `wh ssh` (POST `/workers/{id}/ssh`, repeated
-  hourly), at `http://127.0.0.1:<port>`; the port is the remote port when it is free. For the
-  worker on this machine it is always another one, because its services share the loopback of
-  the machine and need the remote port themselves. A shared worker on the same machine cannot
-  be recognized: there, start the service before the tunnel. The forward listens on loopback only, so the URL is valid only on the machine where the session runs.
-  It is open once the worker answers through tailcat, at most 10 s after tailcat started.
-  Otherwise, and when tailcat is missing or the server answers `RELAY_NOT_CONFIGURED`,
-  `WORKER_IMAGE_OUTDATED` or `LISTENER_FAILED`, an orchestrator tunnel (§4.7) is created and
-  the answer names the reason. Other server errors, and an orchestrator that does not answer,
-  are reported without a fallback.
-  `via: "orchestrator"` always creates an orchestrator tunnel, for browsers on other devices.
-  Notebooks always use one.
+- Tunnels: `tunnel` `op: "add"` opens a direct forward with `tailcat forward` and the same access
+  as `wh ssh` (POST `/workers/{id}/ssh`, repeated hourly), at `http://127.0.0.1:<port>`; the port
+  is the remote port when it is free. For the worker on this machine it is always another one,
+  because its services share the loopback of the machine and need the remote port themselves. A
+  shared worker on the same machine cannot be recognized: there, start the service before the
+  tunnel. The forward listens on loopback only, so the URL is valid only on the machine where the
+  session runs. It is open once the worker answers through tailcat, at most 10 s after tailcat
+  started. There is no other path: when tailcat is missing, the worker does not answer, or the
+  server refuses (`RELAY_NOT_CONFIGURED`, `WORKER_IMAGE_OUTDATED`, `LISTENER_FAILED` and others),
+  the call fails with an error that names the reason.
+- Notebooks: `notebook` `op: "start"` starts marimo on a worker (§4.7). An agent then opens it with
+  `tunnel` `op: "add"` to `remote_port`, a user with `wh tunnel <worker> <remote_port>`. The address
+  is the printed URL plus `/?access_token=<marimo_token>`.
 - Forwards have IDs `local-<port>` and belong to the agent session: `list` and `remove`
   include them, and they end with the session or its process. A second tailcat mapping leads
   to port 1 of the worker, which refuses connections; when a check there every 15 s gets no
@@ -658,7 +650,7 @@ writes nothing when the policy is up to date. `wh-server sync-policy` runs
   another target, also not after its forward has ended, and parallel `add` calls for the same
   worker and port share one forward.
 - `wh tunnel <worker> <port>` opens such a forward in the foreground and prints the URL on
-  stdout. Ctrl-C ends it with exit code 0. It never uses the orchestrator path: when the forward
+  stdout. Ctrl-C ends it with exit code 0. When the forward
   cannot be opened or is lost, it says what to do and exits with 1.
 - `wh each --workers a,b [--timeout 60] -- <command>` runs `wh ssh` for each worker in parallel,
   without stdin. When a worker is done, its last 200 lines are printed with the prefix

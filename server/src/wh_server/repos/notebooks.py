@@ -1,4 +1,4 @@
-"""Marimo notebooks: one CPU job plus one tunnel per row (``notebooks``)."""
+"""Marimo notebooks: one CPU job and one worker port per row (``notebooks``)."""
 
 from __future__ import annotations
 
@@ -11,19 +11,29 @@ async def insert_notebook(
     notebook_id: str,
     owner_user_id: str,
     worker_id: str,
-    job_id: str | None,
-    tunnel_id: str,
+    remote_port: int,
     cwd: str,
     notebook_path: str | None,
     url_token: str,
     now: float,
 ) -> None:
+    """A ``starting`` notebook that has no job yet; the row reserves ``remote_port``."""
     await tx.execute(
-        """INSERT INTO notebooks (id, owner_user_id, worker_id, job_id, tunnel_id, cwd,
+        """INSERT INTO notebooks (id, owner_user_id, worker_id, remote_port, cwd,
                                   notebook_path, url_token, state, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'starting', ?)""",
-        (notebook_id, owner_user_id, worker_id, job_id, tunnel_id, cwd, notebook_path, url_token, now),
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'starting', ?)""",
+        (notebook_id, owner_user_id, worker_id, remote_port, cwd, notebook_path, url_token, now),
     )
+
+
+async def reserved_ports(conn: Conn, worker_id: str) -> set[int]:
+    """Ports of every ``starting`` or ``running`` notebook on a worker (any owner)."""
+    rows = await conn.fetchall(
+        """SELECT remote_port FROM notebooks
+           WHERE worker_id=? AND state IN ('starting', 'running') AND remote_port IS NOT NULL""",
+        (worker_id,),
+    )
+    return {row["remote_port"] for row in rows}
 
 
 async def get_owned_notebook(conn: Conn, notebook_id: str, owner_user_id: str) -> Row | None:

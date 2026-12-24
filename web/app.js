@@ -4,7 +4,7 @@ import { badge, button, copyBlock, copyText, field, form, h, muted, section, sho
 import { formatDuration, formatTimestamp, nowSeconds, relativeTime } from "./lib/format.js";
 import {
   forceUpdateWarning, installTokenView, isStoppable, jobOutcome, jobRuntime, jobStateText, jobTone,
-  manualSetupCommands, partitionJobs, safeHttpUrl, setupTokenView, stateLabel, updateAllNotice, workerCard,
+  manualSetupCommands, notebookCommand, partitionJobs, setupTokenView, stateLabel, updateAllNotice, workerCard,
 } from "./lib/models.js";
 import { mountBoard } from "./lib/board-view.js";
 import { startShell } from "./lib/shell.js";
@@ -220,77 +220,38 @@ function workerChoices(workers) {
   return [["", "Choose a worker"], ...workers.map((worker) => [worker.id, `${worker.name} (${worker.status})`])];
 }
 
-/**
- * Each tunnel lives on its own origin; the browser logs in there through a
- * one-time ticket URL. The tab is opened synchronously inside the click so popup
- * blockers allow it, then pointed at the ticket once the server answers.
- */
-function openTunnelButton(api, tunnelId) {
-  return button("Open", async () => {
-    const win = window.open("", "_blank");
-    if (!win) throw new Error("The browser blocked the new tab; allow pop-ups for this site.");
-    win.opener = null;
-    try {
-      const ticket = await api(`/tunnels/${enc(tunnelId)}/ticket`, { method: "POST" });
-      const href = safeHttpUrl(ticket.url, location.origin);
-      if (!href) throw new Error("The server returned an invalid tunnel URL.");
-      win.location.href = href;
-    } catch (error) {
-      win.close();
-      throw error;
-    }
-  });
-}
-
-async function mountServices({ api, view, isCurrent }) {
+async function mountNotebooks({ api, view, isCurrent }) {
   const workers = await api("/workers");
-  const tunnels = h("div", {}, muted("Loading tunnels…"));
   const notebooks = h("div", {}, muted("Loading notebooks…"));
   const names = new Map(workers.map((worker) => [worker.id, worker.name]));
   const refresh = async () => {
-    const [tunnelList, notebookList] = await Promise.all([api("/tunnels"), api("/notebooks")]);
+    const list = await api("/notebooks");
     if (!isCurrent()) return;
-    const now = nowSeconds();
-    tunnels.replaceChildren(tunnelList.length ? table(["Name", "Worker", "Port", "Origin", "Created", ""], tunnelList.map((tunnel) => [
-      tunnel.name, names.get(tunnel.worker_id) ?? tunnel.worker_id, String(tunnel.remote_port), h("code", { text: tunnel.origin }),
-      relativeTime(tunnel.created_at, now),
-      h("div", { class: "row" }, openTunnelButton(api, tunnel.id), button("Remove", async () => {
-        if (!confirm(`Remove tunnel "${tunnel.name}"?`)) return;
-        await api(`/tunnels/${enc(tunnel.id)}`, { method: "DELETE" });
-        await refresh();
-      }, { kind: "danger" })),
-    ])) : muted("No tunnels."));
-    notebooks.replaceChildren(notebookList.length ? table(["Notebook", "Worker", "State", "Origin", ""], notebookList.map((notebook) => [
-      notebook.id.slice(0, 8), names.get(notebook.worker_id) ?? notebook.worker_id, notebook.state,
-      notebook.origin ? h("code", { text: notebook.origin }) : "tunnel gone",
-      h("div", { class: "row" },
-        notebook.tunnel_id ? openTunnelButton(api, notebook.tunnel_id) : null,
-        button("Copy token", async () => {
-          await copyText(notebook.marimo_token);
-          showNotice("marimo token copied.");
-        }),
-        button("Stop", async () => {
-          if (!confirm("Stop this notebook?")) return;
-          await api(`/notebooks/${enc(notebook.id)}`, { method: "DELETE" });
-          await refresh();
-        }, { kind: "danger" })),
-    ])) : muted("No notebooks."));
+    notebooks.replaceChildren(list.length ? table(["Notebook", "Worker", "State", "Command", ""], list.map((notebook) => {
+      const worker = names.get(notebook.worker_id) ?? notebook.worker_id;
+      const command = notebookCommand(notebook, worker);
+      return [
+        notebook.id.slice(0, 8), worker, notebook.state, command ? h("code", { text: command }) : "—",
+        h("div", { class: "row" },
+          command ? button("Copy command", async () => {
+            await copyText(command);
+            showNotice("Command copied.");
+          }) : null,
+          button("Copy token", async () => {
+            await copyText(notebook.marimo_token);
+            showNotice("marimo token copied.");
+          }),
+          button("Stop", async () => {
+            if (!confirm("Stop this notebook?")) return;
+            await api(`/notebooks/${enc(notebook.id)}`, { method: "DELETE" });
+            await refresh();
+          }, { kind: "danger" })),
+      ];
+    })) : muted("No notebooks."));
   };
   view.append(
-    section("Tunnels",
-      muted("HTTP/WebSocket proxy to a port on a worker, served on its own origin. Only you can open it; agents call the origin with your API key as a Bearer token."),
-      form([
-        field("Worker", "worker_id", { required: true, choices: workerChoices(workers) }),
-        field("Worker port", "remote_port", { type: "number", required: true, min: 1, max: 65535 }),
-        field("Name", "name", { required: true, maxlength: 80 }),
-      ], "Create tunnel", async (values, element) => {
-        await api("/tunnels", { method: "POST", body: { ...values, remote_port: Number(values.remote_port) } });
-        element.reset();
-        await refresh();
-      }),
-      tunnels),
     section("Marimo notebooks",
-      muted("Runs marimo as a CPU job behind its own tunnel. marimo asks for its own password: use Copy token."),
+      muted("Runs marimo as a CPU job. Once the state is running, run the command in a terminal on your computer and open the URL it prints. marimo asks for its own password: use Copy token. The command wh comes with the setup under Get started. Devices without it, such as phones, cannot open notebooks."),
       form([
         field("Worker", "worker_id", { required: true, choices: workerChoices(workers) }),
         field("Working directory", "cwd", { required: true }),
@@ -360,7 +321,7 @@ startShell({
     jobs: { label: "My jobs", auth: "user", mount: mountJobs },
     job: { auth: "user", mount: mountJob },
     workers: { label: "Workers", auth: "user", mount: mountWorkers },
-    services: { label: "Tunnels & notebooks", auth: "user", mount: mountServices },
+    services: { label: "Notebooks", auth: "user", mount: mountNotebooks },
     keys: { label: "API keys", auth: "user", mount: mountKeys },
     account: { label: "Account", auth: "user", mount: mountAccount },
   },

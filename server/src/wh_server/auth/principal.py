@@ -16,7 +16,6 @@ from dataclasses import dataclass
 from typing import Literal
 
 from fastapi import Depends, Request
-from starlette.requests import HTTPConnection
 
 from ..deps import Deps, get_deps
 from ..errors import ApiError
@@ -27,8 +26,7 @@ SESSION_COOKIE = "wh_session"
 CSRF_HEADER = "x-csrf-token"
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
-CredentialKind = Literal["api_key", "web_session", "tunnel_session"]
-"""``tunnel_session`` = the ``wh_tunnel`` cookie, valid only on its own tunnel origin."""
+CredentialKind = Literal["api_key", "web_session"]
 
 
 @dataclass(frozen=True)
@@ -45,24 +43,24 @@ class Principal:
 
 async def actor_valid(deps: Deps, actor_id: str, user_id: str) -> bool:
     """Whether the credential ``actor_id`` of the user still authenticates now: the API key is
-    unrevoked or the web/tunnel session unexpired, and the user is enabled."""
+    unrevoked or the web session unexpired, and the user is enabled."""
     kind, _, credential_id = actor_id.partition(":")
     if kind == "api_key":
         sql = """SELECT 1 FROM api_keys AS k JOIN users AS u ON u.id = k.user_id
                  WHERE k.id=? AND k.user_id=? AND k.revoked_at IS NULL AND u.disabled=0"""
         params: tuple[object, ...] = (credential_id, user_id)
-    elif kind in ("web_session", "tunnel_session"):
-        table = "web_sessions" if kind == "web_session" else "tunnel_sessions"
-        sql = f"""SELECT 1 FROM {table} AS s JOIN users AS u ON u.id = s.user_id
-                  WHERE s.id=? AND s.user_id=? AND s.expires_at > ? AND u.disabled=0"""
+    elif kind == "web_session":
+        sql = """SELECT 1 FROM web_sessions AS s JOIN users AS u ON u.id = s.user_id
+                 WHERE s.id=? AND s.user_id=? AND s.expires_at > ? AND u.disabled=0"""
         params = (credential_id, user_id, deps.clock())
     else:
         return False
     return await deps.db.fetchone(sql, params) is not None
 
+
 async def credential_valid(deps: Deps, principal: Principal) -> bool:
-    """:func:`actor_valid` for the principal's own credential. Long-lived responses (event
-    streams, tunnel WebSockets) call this periodically because they authenticated only once."""
+    """:func:`actor_valid` for the principal's own credential. Event streams call this
+    periodically because they authenticated only once."""
     return await actor_valid(deps, principal.actor_id, principal.user_id)
 
 
@@ -70,7 +68,7 @@ def unauthenticated(message: str = "authentication required") -> ApiError:
     return ApiError(401, "UNAUTHENTICATED", message, headers={"WWW-Authenticate": "Bearer"})
 
 
-async def resolve_bearer(deps: Deps, header: str) -> Principal:
+async def _resolve_bearer(deps: Deps, header: str) -> Principal:
     """API-key principal of an ``Authorization`` header; 401 when it is not a valid key."""
     scheme, _, token = header.partition(" ")
     token = token.strip()
@@ -122,16 +120,12 @@ def _enforce_browser_mutation(request: Request, principal: Principal, web_origin
         raise ApiError(403, "CSRF_FAILED", "missing or invalid CSRF token")
 
 
-async def authenticate(conn: HTTPConnection, deps: Deps) -> Principal:
-    """Bearer or ``wh_session`` principal of a control-API request; no CSRF check, no caching.
-
-    Tunnel origins never use this: ``services/proxy.py`` accepts only bearer keys and
-    the ``wh_tunnel`` cookie there.
-    """
-    header = conn.headers.get("authorization")
+async def authenticate(request: Request, deps: Deps) -> Principal:
+    """Bearer or ``wh_session`` principal of a control-API request; no CSRF check, no caching."""
+    header = request.headers.get("authorization")
     if header is not None:
-        return await resolve_bearer(deps, header)
-    cookie = conn.cookies.get(SESSION_COOKIE)
+        return await _resolve_bearer(deps, header)
+    cookie = request.cookies.get(SESSION_COOKIE)
     if not cookie:
         raise unauthenticated()
     return await _resolve_cookie(deps, cookie)

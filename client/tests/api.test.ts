@@ -64,6 +64,6 @@ test("requests carry the bearer key and JSON body under /api/v1", async () => {
 });
 
 test("204 responses resolve without a body", async () => {
-  fake = startFakeApi({ "DELETE /tunnels/t1": () => new Response(null, { status: 204 }) });
-  expect(await fake.api.deleteTunnel("t1")).toBeUndefined();
+  fake = startFakeApi({ "DELETE /notebooks/n1": () => new Response(null, { status: 204 }) });
+  expect(await fake.api.deleteNotebook("n1")).toBeUndefined();
 });

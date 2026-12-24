@@ -1,6 +1,7 @@
 /** Human-readable renderings of API objects for agents (OMP and MCP). */
 import type { ForwardEntry } from "../forward.ts";
 import { isThisMachine } from "../machine.ts";
+import { shellQuote } from "../slurm/ssh.ts";
 import type {
   JobLogs,
   JobView,
@@ -10,7 +11,6 @@ import type {
   QueueBoard,
   QueuePreview,
   StorageView,
-  TunnelView,
   UsageReport,
   WorkerOverlay,
   WorkerView,
@@ -252,10 +252,6 @@ export function formatLeases(leases: LeaseView[]): string {
   return leases.length === 0 ? "No leases." : leases.map(formatLease).join("\n");
 }
 
-export function formatTunnel(tunnel: TunnelView): string {
-  return `${tunnel.name} id=${tunnel.id} worker=${tunnel.worker_id} port ${tunnel.remote_port} → ${tunnel.origin} (agents: send Authorization: Bearer <WH API key>; browsers: tunnel op=open)`;
-}
-
 export function formatForward({ id, name, forward, lost }: ForwardEntry): string {
   let state = "direct through tailcat, no login";
   if (lost !== null) state = `CLOSED, the connection was lost: ${stripControl(lost)}; add it again`;
@@ -263,17 +259,33 @@ export function formatForward({ id, name, forward, lost }: ForwardEntry): string
   return `${name} id=${id} worker=${forward.worker.id} port ${forward.remotePort} → ${forward.url} (${state})`;
 }
 
-export function formatTunnels(tunnels: TunnelView[], forwards: ForwardEntry[]): string {
-  return [...forwards.map(formatForward), ...tunnels.map(formatTunnel)].join("\n") || "No tunnels.";
+export function formatForwards(forwards: ForwardEntry[]): string {
+  return forwards.map(formatForward).join("\n") || "No tunnels.";
 }
 
-export function formatNotebook(notebook: NotebookView): string {
-  const origin = notebook.origin ?? "none (tunnel gone)";
-  return `notebook id=${notebook.id} ${notebook.state} worker=${notebook.worker_id} job=${shortId(notebook.job_id)} tunnel=${notebook.tunnel_id ?? "none"} origin=${origin} marimo_token=${notebook.marimo_token}`;
+/** The shell command that opens a port of a worker. `worker` is a name or an ID. */
+export function tunnelCommand(worker: string, remotePort: number): string {
+  return `wh tunnel ${/^[\w./:@%+=,-]+$/.test(worker) ? worker : shellQuote(worker)} ${remotePort}`;
 }
 
-export function formatNotebooks(notebooks: NotebookView[]): string {
-  return notebooks.length === 0 ? "No notebooks." : notebooks.map(formatNotebook).join("\n");
+export const NOTEBOOK_ACCESS =
+  "To open a notebook, an agent calls tunnel op=add with its worker and remote_port, and a user runs `wh tunnel <worker> <remote_port>` in a shell on their computer. Then open the printed URL plus /?access_token=<marimo_token>. marimo needs a moment to listen after the job starts, so open it once the state is running.";
+
+function canOpen(notebook: NotebookView): notebook is NotebookView & { remote_port: number } {
+  return notebook.remote_port !== null && (notebook.state === "starting" || notebook.state === "running");
+}
+
+function formatNotebook(notebook: NotebookView, worker: string): string {
+  const command = canOpen(notebook) ? ` open with: \`${tunnelCommand(worker, notebook.remote_port)}\`` : "";
+  return `notebook id=${notebook.id} ${notebook.state} worker=${worker} remote_port=${notebook.remote_port ?? "unknown"} job=${notebook.job_id === null ? "none" : shortId(notebook.job_id)} marimo_token=${notebook.marimo_token}${command}`;
+}
+
+/** `workerName` replaces the worker IDs where the caller knows the name. */
+export function formatNotebooks(notebooks: NotebookView[], workerName?: string): string {
+  if (notebooks.length === 0) return "No notebooks.";
+  const lines = notebooks.map((notebook) => formatNotebook(notebook, workerName ?? notebook.worker_id));
+  if (notebooks.some(canOpen)) lines.push(NOTEBOOK_ACCESS);
+  return lines.join("\n");
 }
 
 function formatUsageRows(rows: Record<string, unknown>[]): string[] {

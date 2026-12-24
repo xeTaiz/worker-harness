@@ -1,7 +1,6 @@
 // Offline shell only. Network first so a deploy is visible on the next load;
-// the cache is a fallback. API, auth and install traffic is never cached;
-// tunnels and notebooks live on their own origins, outside this worker's scope.
-const CACHE = "wh-shell-v2";
+// the cache is a fallback. API, auth and install traffic is never cached.
+const CACHE = "wh-shell-v3";
 const SHELL = [
   "/", "/index.html", "/app.css", "/app.js", "/manifest.webmanifest", "/icon.svg",
   "/admin/", "/admin/index.html", "/admin/admin.js",

@@ -240,6 +240,15 @@ export async function startForward(options: ForwardOptions): Promise<Forward> {
   };
 }
 
+/** Server codes that say the worker cannot give direct access. */
+const NO_DIRECT_ACCESS = ["RELAY_NOT_CONFIGURED", "WORKER_IMAGE_OUTDATED", "LISTENER_FAILED"];
+
+/** What to add to an error that means that no direct connection is possible; null for other errors. */
+export function noDirectConnectionHint(error: unknown): string | null {
+  const impossible = error instanceof DirectUnavailable || (error instanceof WhApiError && NO_DIRECT_ACCESS.includes(error.code));
+  return impossible ? "Worker ports are reached only through a direct tailcat connection, there is no other path." : null;
+}
+
 export interface ForwardEntry {
   /** `local-<port>`. */
   id: string;

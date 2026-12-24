@@ -29,7 +29,7 @@ export interface TailcatKey {
   release(): void;
 }
 
-/** This machine or the worker cannot make a direct connection. The ports of the worker may still be reachable through the orchestrator. */
+/** This machine or the worker cannot make a direct connection. */
 export class DirectUnavailable extends Error {
   override name = "DirectUnavailable";
 }

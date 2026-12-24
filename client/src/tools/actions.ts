@@ -2,12 +2,11 @@
  * Core `wh_read` / `wh_dispatch` actions (CONTRACTS §10), host-independent.
  * `cluster_submit` is contributed by the Slurm slice through the registry hook.
  */
-import { WhApiError, type WhApi } from "../api.ts";
+import type { WhApi } from "../api.ts";
 import { ToolRegistry, type ActionSpec, type DispatchContext, type DispatchResult } from "../extension/registry.ts";
-import { SessionForwards } from "../forward.ts";
+import { noDirectConnectionHint, SessionForwards } from "../forward.ts";
 import { isThisMachine } from "../machine.ts";
 import { errorText } from "../ssh.ts";
-import { DirectUnavailable } from "../tailcat.ts";
 import { followJobLogs } from "../sse.ts";
 import { JOB_STATES, TERMINAL_JOB_STATES, type JobLogs, type JobState, type JobView } from "../types.ts";
 import { resolveWorker } from "../workers.ts";
@@ -18,7 +17,7 @@ const DEFAULT_TAIL = 200;
 const MAX_TAIL = 10000;
 
 const p = {
-  op: { type: "string", enum: ["list", "add", "open", "remove", "start", "stop"], description: "Operation of the tunnel (list, add, open, remove) or notebook (list, start, stop) action" },
+  op: { type: "string", enum: ["list", "add", "remove", "start", "stop"], description: "Operation of the tunnel (list, add, remove) or notebook (list, start, stop) action" },
   worker: { type: "string", minLength: 1, description: "Worker ID, name or hostname (case-insensitive)" },
   job_id: { type: "string", minLength: 1, description: "Job ID, or a unique prefix of at least 8 characters" },
   name: { type: "string", minLength: 1, description: "Job, tunnel or lease name" },
@@ -43,18 +42,10 @@ const p = {
   to_position: { type: "integer", minimum: 1, description: "Target one-based queue position" },
   confirm: { type: "boolean", description: "true commits the move to to_position; otherwise it is only previewed" },
   remote_port: { type: "integer", minimum: 1, maximum: 65535, description: "Service port on the worker" },
-  via: { type: "string", enum: ["auto", "orchestrator"], description: "Path of a new tunnel: auto (default) connects directly to this machine and falls back to the orchestrator; orchestrator gives a URL for browsers on other devices" },
-  tunnel_id: { type: "string", minLength: 1, description: "Tunnel ID" },
+  tunnel_id: { type: "string", minLength: 1, description: "Tunnel ID, local-<port>" },
   notebook_id: { type: "string", minLength: 1, description: "Notebook ID" },
   notebook_path: { type: "string", description: "Notebook file relative to cwd", "x-omp-path": false },
 } satisfies Record<string, JsonSchemaProperty>;
-
-const TUNNEL_ACCESS =
-  "Each orchestrator tunnel is served at its own origin (https://<label>.<tunnel domain>/). Agents call <origin>/<path> directly with `Authorization: Bearer <WH API key>`; humans use the one-time browser login URL of tunnel op=open.";
-const NOTEBOOK_ACCESS = `${TUNNEL_ACCESS} marimo additionally asks for its own password, marimo_token (without a header: append ?access_token=<marimo_token> to the URL).`;
-
-/** The worker cannot give direct access, but the orchestrator can still reach its ports. */
-const ONLY_DIRECT_FAILS = ["RELAY_NOT_CONFIGURED", "WORKER_IMAGE_OUTDATED", "LISTENER_FAILED"];
 
 type Params = Record<string, unknown>;
 
@@ -110,29 +101,19 @@ async function addTunnel(api: WhApi, forwards: SessionForwards, params: Params, 
   const worker = await resolveWorker(api, need(str(params, "worker"), "worker"));
   const remotePort = need(num(params, "remote_port"), "remote_port");
   const name = need(str(params, "name"), "name");
-  let reason: string | null = null;
-  if (str(params, "via") !== "orchestrator") {
-    try {
-      const entry = await session.add(worker, remotePort, name, signal);
-      const { url, localPort } = entry.forward;
-      const state = entry.forward.downReason === null ? "Tunnel open" : "This tunnel exists already and is reconnecting";
-      return {
-        text: `${state}: ${format.formatForward(entry)}\nThe URL is valid only on the machine where this session runs, until the session ends; use via=orchestrator for a browser elsewhere.`,
-        details: { id: entry.id, name: entry.name, worker_id: worker.id, remote_port: remotePort, local_port: localPort, url, reconnecting: entry.forward.downReason },
-      };
-    } catch (error) {
-      signal?.throwIfAborted();
-      if (!(error instanceof DirectUnavailable) && !(error instanceof WhApiError && ONLY_DIRECT_FAILS.includes(error.code))) throw error;
-      reason = format.stripControl(errorText(error));
-    }
-  }
   try {
-    const tunnel = await api.createTunnel({ worker_id: worker.id, remote_port: remotePort, name });
-    const note = reason === null ? "" : `\nNo direct connection, so this goes through the orchestrator. Reason: ${reason}`;
-    return { text: `Tunnel created through the orchestrator: ${format.formatTunnel(tunnel)}${note}`, details: reason === null ? tunnel : { ...tunnel, fallback_reason: reason } };
+    const entry = await session.add(worker, remotePort, name, signal);
+    const { url, localPort } = entry.forward;
+    const state = entry.forward.downReason === null ? "Tunnel open" : "This tunnel exists already and is reconnecting";
+    return {
+      text: `${state}: ${format.formatForward(entry)}\nThe URL is valid only on the machine where this session runs, until the session ends. On another computer the user runs \`${format.tunnelCommand(worker.name, remotePort)}\` there. Devices without \`wh\`, such as phones, cannot open tunnels.`,
+      details: { id: entry.id, name: entry.name, worker_id: worker.id, remote_port: remotePort, local_port: localPort, url, reconnecting: entry.forward.downReason },
+    };
   } catch (error) {
-    if (reason === null) throw error;
-    throw new Error(`No direct connection (${reason}), and the orchestrator tunnel failed: ${errorText(error)}`, { cause: error });
+    signal?.throwIfAborted();
+    const hint = noDirectConnectionHint(error);
+    if (hint === null) throw error;
+    throw new Error(`No tunnel was opened. Reason: ${format.stripControl(errorText(error))}\n${hint}`, { cause: error });
   }
 }
 
@@ -339,38 +320,26 @@ export function createToolRegistry(api: WhApi, localHash: string | null, forward
     "tunnel",
     opAction(
       "tunnel",
-      `Reach a service port of a worker. op=list; op=add (worker, remote_port, name, optional via): by default a direct connection at http://127.0.0.1:<port> on the machine where this session runs, without login, for any TCP protocol, ending with the session (ID local-<port>). When that is not possible, the answer names the reason and gives an orchestrator tunnel (HTTP/WebSocket only), which stays until removed; via=orchestrator asks for one, for browsers on other devices. op=open (tunnel_id, orchestrator tunnels only): one-time browser login URL, expires in 60 s, for a human to open, do not fetch it yourself; op=remove (tunnel_id). In a shell, \`wh tunnel <worker> <port>\` opens a direct connection until Ctrl-C. ${TUNNEL_ACCESS}`,
-      { worker: p.worker, remote_port: p.remote_port, name: p.name, via: p.via, tunnel_id: p.tunnel_id },
+      "Reach a service port of a worker. op=list; op=add (worker, remote_port, name): a direct connection at http://127.0.0.1:<port>, without login, for any TCP protocol, ending with the session (ID local-<port>). When no direct connection is possible, the call fails with the reason, there is no other path. op=remove (tunnel_id). The URL is valid only on the machine where this session runs. On another computer the user runs `wh tunnel <worker> <port>` there, which keeps the port open until Ctrl-C. Devices without `wh`, such as phones, cannot open tunnels.",
+      { worker: p.worker, remote_port: p.remote_port, name: p.name, tunnel_id: p.tunnel_id },
       {
         list: {
           required: [],
           run: async () => {
-            const tunnels = await api.listTunnels();
             const local = forwards.current.list();
             const details = local.map(({ id, name, forward, lost }) => ({ id, name, worker_id: forward.worker.id, remote_port: forward.remotePort, local_port: forward.localPort, url: forward.url, reconnecting: lost === null ? forward.downReason : null, lost }));
-            return { text: format.formatTunnels(tunnels, local), details: [...details, ...tunnels] };
+            return { text: format.formatForwards(local), details };
           },
         },
         add: {
           required: ["worker", "remote_port", "name"],
-          optional: ["via"],
           run: (params, context) => addTunnel(api, forwards, params, context.signal),
-        },
-        open: {
-          required: ["tunnel_id"],
-          run: async (params) => {
-            const id = need(str(params, "tunnel_id"), "tunnel_id");
-            if (id.startsWith("local-")) throw new Error(`${id} is a direct connection without login: open http://127.0.0.1:${id.slice("local-".length)} on the machine where this session runs`);
-            const ticket = await api.createTunnelTicket(id);
-            return { text: `Open in a browser within 60 s (one-time): ${ticket.url}`, details: ticket };
-          },
         },
         remove: {
           required: ["tunnel_id"],
           run: async (params) => {
             const id = need(str(params, "tunnel_id"), "tunnel_id");
-            if (!id.startsWith("local-")) await api.deleteTunnel(id);
-            else if (!(await forwards.current.remove(id))) throw new Error(`This session has no tunnel ${id}`);
+            if (!(await forwards.current.remove(id))) throw new Error(`This session has no tunnel ${id}. Tunnel IDs have the form local-<port>, op=list shows them.`);
             return { text: `Tunnel ${id} removed.`, details: { id } };
           },
         },
@@ -381,7 +350,7 @@ export function createToolRegistry(api: WhApi, localHash: string | null, forward
     "notebook",
     opAction(
       "notebook",
-      `marimo notebooks, each a CPU job behind its own tunnel origin. op=list; op=start (worker, cwd, optional notebook_path); op=stop (notebook_id): ends job and tunnel. ${NOTEBOOK_ACCESS}`,
+      `marimo notebooks, each a CPU job. op=list; op=start (worker, cwd, optional notebook_path); op=stop (notebook_id): ends the job. ${format.NOTEBOOK_ACCESS}`,
       { worker: p.worker, cwd: p.cwd, notebook_path: p.notebook_path, notebook_id: p.notebook_id },
       {
         list: {
@@ -395,12 +364,13 @@ export function createToolRegistry(api: WhApi, localHash: string | null, forward
           required: ["worker", "cwd"],
           optional: ["notebook_path"],
           run: async (params) => {
+            const worker = await resolveWorker(api, need(str(params, "worker"), "worker"));
             const notebook = await api.createNotebook({
-              worker_id: await workerId(params),
+              worker_id: worker.id,
               cwd: need(str(params, "cwd"), "cwd"),
               notebook_path: str(params, "notebook_path"),
             });
-            return { text: `Notebook started: ${format.formatNotebook(notebook)}`, details: notebook };
+            return { text: `Notebook started: ${format.formatNotebooks([notebook], worker.name)}`, details: notebook };
           },
         },
         stop: {

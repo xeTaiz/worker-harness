@@ -32,8 +32,6 @@ class Config:
     worker_image: str | None
     trusted_proxy_hops: int
     assets_dir: Path
-    # ``WH_TUNNEL_DOMAIN``: tunnels are served on ``<label>.<tunnel_domain>`` (CONTRACTS §4.7).
-    tunnel_domain: str
     api_port: int = 12889
     registration_port: int = 12888
     bind_host: str = "0.0.0.0"
@@ -57,12 +55,6 @@ class Config:
     @property
     def web_origin_is_loopback(self) -> bool:
         return (urlsplit(self.web_origin).hostname or "") in LOOPBACK_HOSTS
-
-    def tunnel_origin(self, label: str) -> str:
-        """Browser origin of the tunnel ``label``: scheme and port follow ``WH_PUBLIC_URL``."""
-        parts = urlsplit(self.public_url)
-        port = f":{parts.port}" if parts.port is not None else ""
-        return f"{parts.scheme}://{label}.{self.tunnel_domain}{port}"
 
     def read_headscale_api_key(self) -> str:
         try:
@@ -92,11 +84,6 @@ class Config:
             worker_image=env.get("WH_WORKER_IMAGE", "").strip() or None,
             trusted_proxy_hops=_int(env, "WH_TRUSTED_PROXY_HOPS", 0, 0, 8),
             assets_dir=Path(env.get("WH_ASSETS_DIR", "").strip() or DEFAULT_ASSETS_DIR),
-            tunnel_domain=parse_tunnel_domain(
-                env.get("WH_TUNNEL_DOMAIN", "").strip()
-                or f"t.{urlsplit(public_url).hostname or ''}",
-                web_origin=web_origin,
-            ),
             api_port=_int(env, "WH_API_PORT", 12889, 1, 65535),
             registration_port=(registration_port := _int(env, "WH_REGISTRATION_PORT", 12888, 1, 65535)),
             registration_url=_base_url(
@@ -145,25 +132,12 @@ def _is_dns_name(name: str) -> bool:
         and not labels[-1].isdecimal()
     )
 
+
 def parse_derp_host(raw: str) -> str:
     host = raw.lower().rstrip(".")
     if not _is_dns_name(host):
         raise ConfigError("WH_DERP_HOST must be a DNS name like derp.example, without scheme or port")
     return host
-
-def parse_tunnel_domain(raw: str, *, web_origin: str) -> str:
-    """Normalize ``WH_TUNNEL_DOMAIN``: a DNS name (no IP, no port) that does not contain the
-    control origin's host, so the control UI can never be mistaken for a tunnel host."""
-    domain = raw.strip().lower().rstrip(".")
-    if not _is_dns_name(domain):
-        raise ConfigError(
-            "WH_TUNNEL_DOMAIN must be a DNS name like t.wh.example "
-            "(set it explicitly when WH_PUBLIC_URL uses an IP address)"
-        )
-    control_host = urlsplit(web_origin).hostname or ""
-    if control_host == domain or control_host.endswith(f".{domain}"):
-        raise ConfigError("WH_TUNNEL_DOMAIN must not contain the WH_WEB_ORIGIN host")
-    return domain
 
 
 def _required(env: Mapping[str, str], name: str) -> str:

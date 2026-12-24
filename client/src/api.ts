@@ -20,9 +20,6 @@ import type {
   QueuePreview,
   SshAccess,
   StorageView,
-  TunnelCreate,
-  TunnelTicket,
-  TunnelView,
   UsageReport,
   WorkerView,
 } from "./types.ts";
@@ -212,19 +209,6 @@ export class WhApi {
   }
   patchLease(id: string, observation: LeaseObservation): Promise<LeaseView> {
     return this.request("PATCH", `/leases/${encodeURIComponent(id)}`, { body: observation });
-  }
-
-  createTunnel(body: TunnelCreate): Promise<TunnelView> {
-    return this.request("POST", "/tunnels", { body });
-  }
-  listTunnels(): Promise<TunnelView[]> {
-    return this.request("GET", "/tunnels");
-  }
-  deleteTunnel(id: string): Promise<void> {
-    return this.request("DELETE", `/tunnels/${encodeURIComponent(id)}`);
-  }
-  createTunnelTicket(id: string): Promise<TunnelTicket> {
-    return this.request("POST", `/tunnels/${encodeURIComponent(id)}/ticket`);
   }
 
   createNotebook(body: NotebookCreate): Promise<NotebookView> {

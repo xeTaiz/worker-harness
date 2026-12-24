@@ -299,28 +299,6 @@ export interface LeaseObservation {
   observed_at: number;
 }
 
-export interface TunnelCreate {
-  worker_id: string;
-  remote_port: number;
-  name: string;
-}
-
-export interface TunnelView {
-  id: string;
-  worker_id: string;
-  remote_port: number;
-  name: string;
-  /** Isolated origin `https://<label>.<WH_TUNNEL_DOMAIN>` (no trailing slash). */
-  origin: string;
-  created_at: number;
-}
-
-/** One-time browser login URL for a tunnel origin (valid 60 s). */
-export interface TunnelTicket {
-  url: string;
-  expires_at: number;
-}
-
 export interface NotebookCreate {
   worker_id: string;
   cwd: string;
@@ -330,13 +308,13 @@ export interface NotebookCreate {
 export interface NotebookView {
   id: string;
   worker_id: string;
-  job_id: string;
-  /** Null once the notebook's tunnel is gone. */
-  tunnel_id: string | null;
-  origin: string | null;
+  /** Null while the notebook is being created, or when its job was deleted. */
+  job_id: string | null;
+  /** Port of marimo on the worker; null for old stopped notebooks whose port is unknown. */
+  remote_port: number | null;
   /** marimo's own password; returned only to the owner. */
   marimo_token: string;
-  state: string;
+  state: "starting" | "running" | "stopped" | "failed";
 }
 
 export type EventType =

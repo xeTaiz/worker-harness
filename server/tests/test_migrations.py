@@ -6,12 +6,12 @@ from pathlib import Path
 import pytest
 
 from wh_server.database import Database
-from wh_server.migrations import LATEST_VERSION, MigrationError, split_statements
+from wh_server.migrations import LATEST_VERSION, STEPS, MigrationError, split_statements
 
 EXPECTED_TABLES = {
     "users", "api_keys", "web_sessions", "invites", "worker_groups", "group_members",
     "storages", "group_storages", "workers", "worker_storages", "install_tokens", "leases",
-    "jobs", "queue_changes", "queue_change_impacts", "queue_previews", "events", "tunnels",
+    "jobs", "queue_changes", "queue_change_impacts", "queue_previews", "events",
     "notebooks", "settings", "setup_tokens", "ssh_listeners", "worker_updates",
 }
 
@@ -21,7 +21,9 @@ async def test_fresh_database_reaches_latest_version_with_full_schema(tmp_path: 
     try:
         assert await db.user_version() == LATEST_VERSION
         rows = await db.fetchall("SELECT name FROM sqlite_master WHERE type='table'")
-        assert EXPECTED_TABLES <= {row["name"] for row in rows}
+        tables = {row["name"] for row in rows}
+        assert EXPECTED_TABLES <= tables
+        assert not {name for name in tables if "tunnel" in name}
         assert (await db.fetchone("SELECT COUNT(*) AS n FROM settings"))["n"] == 1
     finally:
         await db.close()
@@ -164,5 +166,52 @@ async def test_v2_unbinds_duplicate_node_rows(tmp_path: Path) -> None:
             {"id": "new", "tailnet_node_id": "n1", "status": "online"},
             {"id": "old", "tailnet_node_id": None, "status": "offline"},
         ]
+    finally:
+        await db.close()
+
+
+async def test_v9_moves_the_tunnel_port_to_the_notebook(tmp_path: Path) -> None:
+    path = tmp_path / "wh.sqlite"
+    connection = sqlite3.connect(path)
+    for step in STEPS[:8]:
+        connection.executescript(step.SQL)
+    connection.executescript("""
+        PRAGMA user_version = 8;
+        INSERT INTO users (id, username, display_name, created_at, updated_at)
+        VALUES ('u1', 'alice', 'Alice', 1, 1);
+        INSERT INTO worker_groups (id, name, kind, tailnet_tag, created_at)
+        VALUES ('g1', 'shared', 'shared', 'tag:wh-worker-shared', 1);
+        INSERT INTO workers (id, name, kind, group_id, created_at) VALUES ('w1', 'w', 'shared', 'g1', 1);
+        INSERT INTO jobs (id, owner_user_id, actor_id, worker_id, worker_name, name, command, state, created_at)
+        VALUES ('j1', 'u1', 'api_key:k', 'w1', 'w', 'marimo', 'true', 'running', 1);
+        INSERT INTO tunnels (id, label, owner_user_id, worker_id, name, remote_port, state, created_at)
+        VALUES ('t1', 'l1', 'u1', 'w1', 'notebook n1', 28003, 'active', 1),
+               ('t2', 'l2', 'u1', 'w1', 'app', 8080, 'active', 1);
+        INSERT INTO tunnel_tickets VALUES ('h1', 't1', 'u1', 1, 2);
+        INSERT INTO tunnel_sessions VALUES ('s1', 'h2', 't2', 'u1', 1, 2);
+        INSERT INTO notebooks (id, owner_user_id, worker_id, job_id, tunnel_id, cwd, notebook_path,
+                               url_token, state, created_at, stopped_at)
+        VALUES ('n1', 'u1', 'w1', 'j1', 't1', '/d', 'nb.py', 'tok1', 'running', 5, NULL),
+               ('n2', 'u1', 'w1', NULL, NULL, '/e', NULL, 'tok2', 'stopped', 6, 7);
+    """)
+    connection.close()
+    db = await Database.open(path)
+    try:
+        assert await db.user_version() == LATEST_VERSION
+        assert await db.fetchall("SELECT * FROM notebooks ORDER BY id") == [
+            {"id": "n1", "owner_user_id": "u1", "worker_id": "w1", "job_id": "j1", "remote_port": 28003,
+             "cwd": "/d", "notebook_path": "nb.py", "url_token": "tok1", "state": "running",
+             "created_at": 5, "stopped_at": None},
+            {"id": "n2", "owner_user_id": "u1", "worker_id": "w1", "job_id": None, "remote_port": None,
+             "cwd": "/e", "notebook_path": None, "url_token": "tok2", "state": "stopped",
+             "created_at": 6, "stopped_at": 7},
+        ]
+        assert await db.fetchall("SELECT name FROM sqlite_master WHERE name LIKE '%tunnel%'") == []
+        assert await db.fetchall("SELECT name FROM sqlite_master WHERE name='notebooks_by_owner'")
+        assert await db.fetchall("PRAGMA foreign_key_check") == []
+        with pytest.raises(sqlite3.IntegrityError):
+            await db.execute("UPDATE notebooks SET remote_port=65536 WHERE id='n1'")
+        await db.execute("DELETE FROM jobs WHERE id='j1'")
+        assert (await db.fetchone("SELECT job_id FROM notebooks WHERE id='n1'"))["job_id"] is None
     finally:
         await db.close()

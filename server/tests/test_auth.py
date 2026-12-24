@@ -29,6 +29,7 @@ async def test_login_sets_strict_cookie_and_returns_csrf(
     assert body["csrf_token"]
     cookie = response.headers["set-cookie"].lower()
     assert "httponly" in cookie and "samesite=strict" in cookie and "secure" in cookie
+    assert "domain" not in cookie
 
 
 async def test_wrong_password_and_unknown_user_get_the_same_401(

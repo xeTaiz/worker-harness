@@ -23,11 +23,13 @@ from . import (
     m0006_pool_workers,
     m0007_ssh_listeners,
     m0008_worker_updates,
+    m0009_notebook_ports,
 )
 
 STEPS: tuple[ModuleType, ...] = (
     m0001_schema_v1, m0002_unique_worker_node, m0003_tunnel_origins, m0004_worker_environment,
     m0005_setup_tokens, m0006_pool_workers, m0007_ssh_listeners, m0008_worker_updates,
+    m0009_notebook_ports,
 )
 LATEST_VERSION = STEPS[-1].VERSION
 

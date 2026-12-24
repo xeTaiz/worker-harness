@@ -203,20 +203,16 @@ export function jobOutcome(job) {
   return isTerminal(job) ? stateLabel(job.state) : "—";
 }
 
-/** Accepts only http(s) URLs (tunnel tickets) so a server value can never become `javascript:`. */
-export function safeHttpUrl(url, base) {
-  try {
-    const parsed = new URL(url, base);
-    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href : null;
-  } catch {
-    return null;
-  }
-}
-
 /** POSIX single-quote a value for display in copyable shell commands. */
 export function shellQuote(value) {
   if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(value)) return value;
   return `'${String(value).replaceAll("'", `'\\''`)}'`;
+}
+
+/** Command that opens a notebook on the user's computer; null when it has ended or its port is unknown. */
+export function notebookCommand(notebook, worker) {
+  const live = notebook.state === "starting" || notebook.state === "running";
+  return live && notebook.remote_port !== null ? `wh tunnel ${shellQuote(worker)} ${notebook.remote_port}` : null;
 }
 
 /** Command an admin runs on a share root to create the storage marker (§7). */

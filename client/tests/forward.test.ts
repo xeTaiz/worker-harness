@@ -15,7 +15,6 @@ import { alive, freePort, installFakeTailcat, until, type FakeTailcat } from "./
 import { worker } from "./fixtures.ts";
 
 const TIMING = { readyMs: 4000, probeMs: 30, probeTimeoutMs: 150, retryMs: 20, reconnectMs: 60_000 };
-const tunnel = { id: "t-1", worker_id: "w-1", remote_port: 8080, name: "tb", origin: "https://0123456789ab.t.example", created_at: 1 };
 const LOCAL_HASH = "a".repeat(64);
 const MAP_URL = "data:application/json,{}";
 const granted = () => Response.json({ address: "tc-addr", derpmap_url: MAP_URL });
@@ -27,7 +26,6 @@ let workers: WorkerView[];
 let access: RouteHandler;
 /** Access to the second worker, w-2. */
 let otherAccess: RouteHandler;
-let createTunnel: RouteHandler;
 let port: number;
 let forwards: SessionForwards;
 let registry: ToolRegistry;
@@ -37,13 +35,10 @@ beforeEach(async () => {
   workers = [worker(), worker({ id: "w-2", name: "other-box", hostname: "wh-shared-2" })];
   access = granted;
   otherAccess = () => Response.json({ address: "tc-other", derpmap_url: MAP_URL });
-  createTunnel = () => Response.json(tunnel, { status: 201 });
   fake = startFakeApi({
     "GET /workers": () => Response.json(workers),
     "POST /workers/w-1/ssh": (request) => access(request),
     "POST /workers/w-2/ssh": (request) => otherAccess(request),
-    "GET /tunnels": () => Response.json([tunnel]),
-    "POST /tunnels": (request) => createTunnel(request),
   });
   port = await freePort();
   use();
@@ -64,7 +59,6 @@ const list = async () => (await call({ op: "list" })).text;
 const localPort = (result: DispatchResult) => (result.details as { local_port: number }).local_port;
 const running = () => tailcat.runs().filter((run) => alive(run.pid));
 const grants = () => fake.requests.filter((request) => request.path === "/workers/w-1/ssh");
-const fellBack = () => fake.requests.some((request) => request.method === "POST" && request.path === "/tunnels");
 
 async function read(localPort: number): Promise<string> {
   let text = "";
@@ -79,7 +73,7 @@ describe("tunnel op=add", () => {
     const added = await add();
     expect(added.text).toBe(
       `Tunnel open: tb id=local-${port} worker=w-1 port ${port} → http://127.0.0.1:${port} (direct through tailcat, no login)\n` +
-        "The URL is valid only on the machine where this session runs, until the session ends; use via=orchestrator for a browser elsewhere.",
+        `The URL is valid only on the machine where this session runs, until the session ends. On another computer the user runs \`wh tunnel gpu-box ${port}\` there. Devices without \`wh\`, such as phones, cannot open tunnels.`,
     );
     expect(added.details).toMatchObject({ id: `local-${port}`, url: `http://127.0.0.1:${port}`, local_port: port });
     expect(await read(port)).toBe(`port ${port}`);
@@ -91,11 +85,10 @@ describe("tunnel op=add", () => {
     expect((await add()).text).toContain(`id=local-${port} `);
     expect(tailcat.runs()).toHaveLength(1);
 
-    expect((await call({ op: "list" })).text).toMatch(new RegExp(`^tb id=local-${port} [^\\n]*\\ntb id=t-1 `));
+    expect(await list()).toMatch(new RegExp(`^tb id=local-${port} [^\\n]*$`));
     expect((await call({ op: "remove", tunnel_id: `local-${port}` })).text).toBe(`Tunnel local-${port} removed.`);
     expect(alive(run.pid)).toBe(false);
-    expect((await call({ op: "list" })).text).not.toContain("local-");
-    expect(fellBack()).toBe(false);
+    expect(await list()).toBe("No tunnels.");
   });
 
   test.each(["before the start", "just before tailcat listens"])("takes another port when the wanted one is taken %s", async (when) => {
@@ -111,24 +104,19 @@ describe("tunnel op=add", () => {
     }
   });
 
-  test("via=orchestrator starts no tailcat", async () => {
-    const result = await call({ op: "add", worker: "w-1", remote_port: 8080, name: "tb", via: "orchestrator" });
-    expect(result.text).toStartWith("Tunnel created through the orchestrator: tb id=t-1");
-    expect(result.text).not.toContain("Reason");
-    expect(grants()).toHaveLength(0);
-  });
-
-  describe("falls back to the orchestrator and names the reason", () => {
-    const expectFallback = async (reason: string) => {
-      const { text } = await add();
-      expect(text).toStartWith("Tunnel created through the orchestrator: tb id=t-1");
-      expect(text).toContain(`\nNo direct connection, so this goes through the orchestrator. Reason: ${reason}`);
-      expect((await call({ op: "list" })).text).not.toContain("local-");
+  describe("fails with the reason and leaves nothing open when", () => {
+    const expectFailure = async (reason: string) => {
+      const error = (await add().catch((error: Error) => error)) as Error;
+      expect(error).toBeInstanceOf(Error);
+      expect(error.message).toStartWith(`No tunnel was opened. Reason: ${reason}`);
+      expect(error.message).toEndWith("there is no other path.");
+      expect(await list()).toBe("No tunnels.");
+      expect(running()).toEqual([]);
     };
 
     test("tailcat is missing", async () => {
       use({ env: { ...tailcat.env, PATH: "/nonexistent" } });
-      await expectFallback("tailcat is not installed");
+      await expectFailure("tailcat is not installed");
       expect(grants()).toHaveLength(0);
     });
 
@@ -138,26 +126,25 @@ describe("tunnel op=add", () => {
       [502, "LISTENER_FAILED"],
     ])("%i %s", async (status, code) => {
       access = refusal(status, code);
-      await expectFallback(`${code}: ${code} text`);
+      await expectFailure(`${code}: ${code} text`);
+      expect(tailcat.runs()).toEqual([]);
     });
 
     test.each(["mute", "dead"] as const)("not ready in time (%s)", async (mode) => {
       tailcat.setMode(mode);
       use({ timing: { readyMs: 600 } });
-      await expectFallback("the direct connection was not ready within 0.6 s");
-      expect(alive(tailcat.runs()[0].pid)).toBe(false);
+      await expectFailure("the direct connection was not ready within 0.6 s");
     });
 
     test("the relay map cannot be loaded", async () => {
       const url = `http://127.0.0.1:${port}/derpmap.json`;
       access = () => Response.json({ address: "tc-addr", derpmap_url: url });
-      await expectFallback(`the relay map ${url} cannot be loaded`);
-      expect(alive(tailcat.runs()[0].pid)).toBe(false);
+      await expectFailure(`the relay map ${url} cannot be loaded`);
     });
 
     test("tailcat fails", async () => {
       tailcat.setMode("fail");
-      await expectFallback("tailcat failed: no route to relay");
+      await expectFailure("tailcat failed: no route to relay");
     });
   });
 
@@ -166,16 +153,11 @@ describe("tunnel op=add", () => {
     [401, "UNAUTHENTICATED"],
     [409, "POOL_UNSUPPORTED"],
     [409, "WORKER_OFFLINE"],
-  ])("%i %s is reported without a fallback", async (status, code) => {
+  ])("%i %s is reported as it is", async (status, code) => {
     access = refusal(status, code);
-    await expect(add()).rejects.toThrow(`${code} text`);
-    expect(fellBack()).toBe(false);
-  });
-
-  test("names both errors when the fallback fails as well", async () => {
-    access = refusal(503, "RELAY_NOT_CONFIGURED");
-    createTunnel = refusal(500, "BROKEN");
-    await expect(add()).rejects.toThrow("No direct connection (RELAY_NOT_CONFIGURED: RELAY_NOT_CONFIGURED text), and the orchestrator tunnel failed: BROKEN: BROKEN text");
+    const error = (await add().catch((error: Error) => error)) as Error;
+    expect(error.message).toContain(`${code} text`);
+    expect(error.message).not.toContain("no other path");
   });
 
   test.each(["the call is cancelled", "the session ends"])("leaves nothing behind when %s during the start", async (how) => {
@@ -187,7 +169,6 @@ describe("tunnel op=add", () => {
     else controller.abort();
     expect(await adding).toMatchObject({ name: "AbortError" });
     expect(alive(tailcat.runs()[0].pid)).toBe(false);
-    expect(fellBack()).toBe(false);
   });
 });
 
@@ -333,11 +314,10 @@ describe("parallel add calls for the same port", () => {
   });
 });
 
-test.each([new DOMException("The operation timed out.", "TimeoutError"), new TypeError("Unable to connect")])("an orchestrator that does not answer is reported without a fallback: %p", async (error) => {
+test.each([new DOMException("The operation timed out.", "TimeoutError"), new TypeError("Unable to connect")])("an orchestrator that does not answer is reported and not asked again: %p", async (error) => {
   const request = spyOn(fake.api, "openSshAccess").mockRejectedValue(error);
   await expect(add()).rejects.toThrow(error.message);
   expect(request).toHaveBeenCalledTimes(1);
-  expect(fellBack()).toBe(false);
 });
 
 test("a session that ends while the worker is looked up starts no forward", async () => {
@@ -349,7 +329,6 @@ test("a session that ends while the worker is looked up starts no forward", asyn
   gate.resolve();
   expect(await adding).toMatchObject({ name: "AbortError" });
   expect(tailcat.runs()).toEqual([]);
-  expect(fellBack()).toBe(false);
 });
 
 test("OMP: the end of a session and a switch to another one end its forwards", async () => {
@@ -447,13 +426,12 @@ describe("wh tunnel", () => {
     expect(await child.exited).toBe(0);
   });
 
-  test("does not fall back to the orchestrator", async () => {
+  test("ends with 1 and the reason when no direct connection is possible", async () => {
     access = refusal(503, "RELAY_NOT_CONFIGURED");
     const child = start("w-1", String(port));
     expect(await child.exited).toBe(1);
     expect(await new Response(child.stdout).text()).toBe("");
-    expect(await new Response(child.stderr).text()).toMatch(/^wh: RELAY_NOT_CONFIGURED: [^\n]*\nwh: no tunnel was opened\. [^\n]*via=orchestrator\)\.\n$/);
-    expect(fellBack()).toBe(false);
+    expect(await new Response(child.stderr).text()).toMatch(/^wh: RELAY_NOT_CONFIGURED: [^\n]*\nwh: no tunnel was opened\. [^\n]*there is no other path\.\n$/);
   });
 
   test.each(["w-1", "w-1 0", "w-1 65536", "w-1 80a", "w-1 80 81", "-h 80"])("rejects the arguments %p", async (args) => {

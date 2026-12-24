@@ -17,10 +17,10 @@ In scope:
   and local (admin drops an extra worker instance onto a host).
 - Storages with on-disk identity markers.
 - Headscale integration: group tags, policy, pre-auth keys, one-line installer.
-- Tunnels and Marimo owned by users.
+- Direct tunnels to worker ports (tailcat); Marimo notebooks owned by users.
 - Clients: OMP/pi extension and MCP server (Claude Code) sharing one API client;
   web UI (public job board, user pages, admin pages).
-- Stage 2: tailcat gateway for API access and direct per-tunnel connections.
+- Stage 2: tailcat gateway for API access.
 
 Out of scope (removed, not deferred inside this codebase):
 
@@ -90,7 +90,6 @@ erDiagram
   USER ||--o{ JOB : owns
   WORKER ||--o{ JOB : runs
   USER ||--o{ EVENT : receives
-  USER ||--o{ TUNNEL : owns
   USER ||--o{ NOTEBOOK : owns
   QUEUE_CHANGE }o--|| USER : "actor"
 ```
@@ -113,12 +112,11 @@ Tables (key columns only):
 | `jobs` | id, owner_user_id, actor_id, worker_id, name, command, gpu_count, gpu_indices, cpu_hint, state, queue_position, submission_key, priority, expected_seconds, runner proof fields, created/started/finished |
 | `queue_changes` | id, worker_id, actor_id, job_id, from/to, created_at, plus `queue_change_impacts` (job_id, delay_seconds) |
 | `events` | sequence, user_id, recipient (optional sub-address), worker_id, job_id, type, details, created_at |
-| `tunnels` | id, label (DNS label of the tunnel origin), owner_user_id, worker_id, remote_port, transport (`orch`/`tailcat`), address, state; plus `tunnel_tickets` and `tunnel_sessions` (hashed, bound to tunnel + user) |
-| `notebooks` | id, owner_user_id, worker_id, job_id, url_token_hash, state |
+| `notebooks` | id, owner_user_id, worker_id, job_id, remote_port, url_token, state |
 | `settings` | singleton: bootstrap_user_id, headscale config refs |
 
 Dropped versus the old systems: `pi_sessions*`, `failures` (folded into events),
-`port_forwards` (now `tunnels`), `zerotier_ip`, anonymous mode, operator token,
+`port_forwards`, `zerotier_ip`, anonymous mode, operator token,
 `EXIT:` markers, `cluster:` id prefixes, `notify_recipient_id` as authority.
 
 ## 5. Identity and credentials
@@ -147,7 +145,7 @@ Fail closed.
 | Queue board for a worker | all jobs on visible workers (redacted: no command/logs for others' jobs) | all |
 | Reorder on a worker | `shared`/`named`: any member, audited; `personal`/ephemeral: owner only | all |
 | Events stream | own events | own events (orchestrator logs hold the rest) |
-| Tunnels, notebooks | own | all |
+| Notebooks | own | own |
 | Storages | storages of their groups | all |
 | Job board (per-GPU timeline) | anonymous: shared/named workers, read-only; signed in: every visible worker, reorder where allowed | all |
 
@@ -266,16 +264,12 @@ returns the caller's events.
 
 ## 12. Tunnels and notebooks
 
-- Stage 1: tunnels are authenticated HTTP/WebSocket reverse proxies at the
-  orchestrator, forwarding over the Tailnet. Each tunnel is served on its own
-  origin `<label>.<WH_TUNNEL_DOMAIN>` (wildcard DNS + certificate), dispatched by
-  `Host` on the control listener, so a tunnelled app's JavaScript never shares an
-  origin with the control UI (whose `wh_session` cookie is host-only) or with
-  another tunnel. Browsers log in with a one-time ticket swapped for a per-tunnel
-  `wh_tunnel` cookie; agents send their bearer API key. Raw TCP tunnels arrive with
-  tailcat in stage 2.
-- Stage 2: each tunnel is a `tailcat serve <port> --allow=<owner client keys>`
-  process on the worker; the owner receives the address; traffic is peer-to-peer.
+- Services on workers are reached only through tailcat forwards that the client opens
+  (`wh tunnel`, agent tool `tunnel`). Traffic goes directly to the worker, or through the DERP
+  relay when no direct path exists. The orchestrator authorizes the access and never carries the
+  traffic, and it stores no tunnels.
+- A notebook is a marimo CPU job on a port reserved in its `notebooks` row. The client opens a
+  forward to that port.
 - Marimo runs with native token auth; the token is delivered only to the owner.
 
 ## 13. Headscale integration and installer

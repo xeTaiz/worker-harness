@@ -227,7 +227,7 @@ async def test_pool_visibility_named_groups_only_and_toggle(
     assert on.status_code == 200 and on.json()["pool_enabled"] is True
 
 
-async def test_pool_submit_validation_tunnels_notebooks_and_sandbox_spec(
+async def test_pool_submit_validation_notebooks_and_sandbox_spec(
     deps: Deps, control: httpx.AsyncClient, identities: Identities
 ) -> None:
     await identities.admin()
@@ -256,9 +256,7 @@ async def test_pool_submit_validation_tunnels_notebooks_and_sandbox_spec(
     )
     _, bob_tok = await identities.api_key(bob)
 
-    # Tunnels and notebooks are refused on pool workers.
-    tun = await control.post("/api/v1/tunnels", json={"worker_id": pool_id, "remote_port": 8080, "name": "t"}, headers=bearer(bob_tok))
-    assert tun.status_code == 409 and tun.json()["detail"]["code"] == "POOL_UNSUPPORTED"
+    # Notebooks are refused on pool workers.
     nb = await control.post("/api/v1/notebooks", json={"worker_id": pool_id, "cwd": "/data/datasets"}, headers=bearer(bob_tok))
     assert nb.status_code == 409 and nb.json()["detail"]["code"] == "POOL_UNSUPPORTED"
 

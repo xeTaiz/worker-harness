@@ -26,8 +26,7 @@ interface Case {
   text?: RegExp;
 }
 
-const tunnel = { id: "t-1", worker_id: "w-1", remote_port: 8080, name: "tb", origin: "https://0123456789ab.t.example", created_at: 1 };
-const notebook = { id: "n-1", worker_id: "w-1", job_id: "j-9", tunnel_id: "t-9", origin: "https://abcdef012345.t.example", marimo_token: "mtok", state: "starting" };
+const notebook = { id: "n-1", worker_id: "w-1", job_id: "j-9", remote_port: 2718, marimo_token: "mtok", state: "starting" };
 const preview = {
   preview_id: "p-1", worker_id: "w-1", job_id: "j-1", from_position: 3, to_position: 1, revision: 3, expires_at: 60,
   impacts: [{ job_id: "j-2", owner: { username: "bob" }, delay_seconds: 600 }, { job_id: "j-1", owner: { username: "alice" }, delay_seconds: -1200 }],
@@ -121,31 +120,35 @@ const CASES: Record<string, Case> = {
     ],
     text: /^Moved: [^]*bob starts 10m later[^]*revision 4/,
   },
-  "tunnel list": { tool: "wh_dispatch", params: { action: "tunnel", op: "list" }, calls: [{ method: "GET", path: "/tunnels", reply: json([tunnel]) }], text: /tb id=t-1/ },
-  "tunnel add via orchestrator": {
-    tool: "wh_dispatch",
-    params: { action: "tunnel", op: "add", worker: "w-1", remote_port: 8080, name: "tb", via: "orchestrator" },
-    calls: [listWorkers, { method: "POST", path: "/tunnels", body: { worker_id: "w-1", remote_port: 8080, name: "tb" }, reply: json(tunnel, 201) }],
-    text: /→ https:\/\/0123456789ab\.t\.example \(agents: send Authorization: Bearer/,
-  },
-  "tunnel open": {
-    tool: "wh_dispatch",
-    params: { action: "tunnel", op: "open", tunnel_id: "t-1" },
-    calls: [{ method: "POST", path: "/tunnels/t-1/ticket", reply: json({ url: "https://0123456789ab.t.example/__wh/auth?ticket=tk", expires_at: 60 }) }],
-    text: /within 60 s \(one-time\): https:\/\/0123456789ab\.t\.example\/__wh\/auth\?ticket=tk/,
-  },
-  "tunnel remove": { tool: "wh_dispatch", params: { action: "tunnel", op: "remove", tunnel_id: "t-1" }, calls: [{ method: "DELETE", path: "/tunnels/t-1", reply: noContent }], text: /t-1 removed/ },
   "notebook list": {
     tool: "wh_dispatch",
     params: { action: "notebook", op: "list" },
     calls: [{ method: "GET", path: "/notebooks", reply: json([notebook]) }],
-    text: /origin=https:\/\/abcdef012345\.t\.example marimo_token=mtok/,
+    text: /starting worker=w-1 remote_port=2718 [^\n]*marimo_token=mtok open with: `wh tunnel w-1 2718`\n[^]*\/\?access_token=<marimo_token>/,
+  },
+  "notebook list without a command for unknown ports and ended notebooks": {
+    tool: "wh_dispatch",
+    params: { action: "notebook", op: "list" },
+    calls: [{ method: "GET", path: "/notebooks", reply: json([{ ...notebook, remote_port: null, state: "running" }, { ...notebook, id: "n-2", state: "stopped" }]) }],
+    text: /^notebook id=n-1 running worker=w-1 remote_port=unknown job=j-9 marimo_token=mtok\nnotebook id=n-2 stopped worker=w-1 remote_port=2718 job=j-9 marimo_token=mtok$/,
+  },
+  "notebook list while a notebook is being created": {
+    tool: "wh_dispatch",
+    params: { action: "notebook", op: "list" },
+    calls: [{ method: "GET", path: "/notebooks", reply: json([{ ...notebook, job_id: null, state: "starting" }]) }],
+    text: /^notebook id=n-1 starting worker=w-1 remote_port=2718 job=none /,
   },
   "notebook start": {
     tool: "wh_dispatch",
     params: { action: "notebook", op: "start", worker: "gpu-box", cwd: "/code", notebook_path: "nb.py" },
     calls: [listWorkers, { method: "POST", path: "/notebooks", body: { worker_id: "w-1", cwd: "/code", notebook_path: "nb.py" }, reply: json(notebook, 201) }],
-    text: /marimo_token=mtok/,
+    text: /^Notebook started: notebook id=n-1 starting worker=gpu-box [^\n]*`wh tunnel gpu-box 2718`\n[^]*once the state is running/,
+  },
+  "notebook start quotes the worker name": {
+    tool: "wh_dispatch",
+    params: { action: "notebook", op: "start", worker: "w-1", cwd: "/code" },
+    calls: [{ ...listWorkers, reply: json([worker({ name: "Ana's box" })]) }, { method: "POST", path: "/notebooks", reply: json(notebook, 201) }],
+    text: /`wh tunnel 'Ana'\\''s box' 2718`/,
   },
   "notebook stop": { tool: "wh_dispatch", params: { action: "notebook", op: "stop", notebook_id: "n-1" }, calls: [{ method: "DELETE", path: "/notebooks/n-1", reply: noContent }], text: /n-1 stopped/ },
 };
@@ -188,19 +191,14 @@ describe("parameter validation happens before any request", () => {
     ["parameter of another action", { action: "stop", job_id: "j", remote_port: 80 }, /unknown parameter remote_port/],
     ["wrong type", { action: "run", worker: "w", name: "n", command: "c", gpu_count: 1.5 }, /gpu_count must be an integer/],
     ["out of range", { action: "tunnel", op: "add", worker: "w", name: "n", remote_port: 70000 }, /remote_port must be <= 65535/],
-    ["unknown op", { action: "tunnel", op: "ping" }, /op must be one of list, add, open, remove, start, stop/],
+    ["unknown op", { action: "tunnel", op: "ping" }, /op must be one of list, add, remove, start, stop/],
     ["missing op", { action: "tunnel" }, /missing required parameter op/],
-    ["unknown via", { action: "tunnel", op: "add", worker: "w", name: "n", remote_port: 80, via: "direct" }, /via must be one of auto, orchestrator/],
-    ["via with another op", { action: "tunnel", op: "list", via: "auto" }, /tunnel op=list does not take via/],
-    ["open of a direct connection", { action: "tunnel", op: "open", tunnel_id: "local-8080" }, /open http:\/\/127\.0\.0\.1:8080 on the machine/],
-    ["remove of an unknown direct connection", { action: "tunnel", op: "remove", tunnel_id: "local-8080" }, /This session has no tunnel local-8080/],
-    ["tunnel op=start", { action: "tunnel", op: "start" }, /tunnel does not support op=start; expected one of list, add, open, remove/],
+    ["remove of an unknown tunnel", { action: "tunnel", op: "remove", tunnel_id: "t-1" }, /This session has no tunnel t-1\. Tunnel IDs have the form local-<port>/],
+    ["tunnel op=start", { action: "tunnel", op: "start" }, /tunnel does not support op=start; expected one of list, add, remove/],
     ["tunnel op=stop", { action: "tunnel", op: "stop" }, /tunnel does not support op=stop/],
     ["notebook op=add", { action: "notebook", op: "add" }, /notebook does not support op=add; expected one of list, start, stop/],
-    ["notebook op=open", { action: "notebook", op: "open" }, /notebook does not support op=open/],
     ["notebook op=remove", { action: "notebook", op: "remove" }, /notebook does not support op=remove/],
     ["tunnel add names every missing parameter", { action: "tunnel", op: "add", worker: "w" }, /tunnel op=add: missing required parameter remote_port, name/],
-    ["tunnel open without ID", { action: "tunnel", op: "open" }, /missing required parameter tunnel_id/],
     ["tunnel remove without ID", { action: "tunnel", op: "remove" }, /missing required parameter tunnel_id/],
     ["notebook start without parameters", { action: "notebook", op: "start" }, /missing required parameter worker, cwd/],
     ["notebook stop without ID", { action: "notebook", op: "stop" }, /missing required parameter notebook_id/],

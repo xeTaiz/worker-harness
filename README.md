@@ -1,6 +1,6 @@
 # Worker Harness
 
-Shared GPU workers, a job queue and tunnels, used from OMP/pi (extension) and
+Shared GPU workers, a job queue and direct tunnels to workers, used from OMP/pi (extension) and
 Claude Code (MCP server). Design: [ARCHITECTURE.md](ARCHITECTURE.md);
 interfaces: [docs/CONTRACTS.md](docs/CONTRACTS.md); operating the server:
 [deploy/README.md](deploy/README.md).

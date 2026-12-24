@@ -24,9 +24,8 @@
 //   tag:wh-worker-shared at bootstrap). `wh-server sync-policy` runs ensure_tag
 //   for every group's tag and tag:wh-ephemeral.
 //
-// Ports (CONTRACTS §8): orchestrator -> worker tags on all ports, because the
-// control API reverse-proxies tunnels and Marimo notebooks (CONTRACTS §4.7) to
-// arbitrary worker ports, besides SSH; worker -> orchestrator :12888 only.
+// Ports (CONTRACTS §8): orchestrator -> worker tags on all ports, although the
+// orchestrator uses only Tailscale SSH there; worker -> orchestrator :12888 only.
 // Workers cannot reach each other.
 {
   "tagOwners": {
