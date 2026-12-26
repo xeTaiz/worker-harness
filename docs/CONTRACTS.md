@@ -239,7 +239,7 @@ when the worker image has no listener helper, because the worker then restarted.
 | POST `/jobs` | user | `JobCreate` → 201 `JobView` (replay → 200 same job); waits up to 20 s for the launch, then returns the job as `starting` while the launch goes on |
 | GET `/jobs` | user | `?worker_id&state&limit` → own `[JobView]` (admins: `?all=true`) |
 | GET `/jobs/{id}` | owner/admin | → `JobView` |
-| PATCH `/jobs/{id}` | owner | `{name?, expected_seconds?, priority?}` (queued only) → `JobView` |
+| PATCH `/jobs/{id}` | owner | `{name?, expected_seconds?, priority?, gpus?}` (queued only), `{min_vram_gb?, min_ram_gb?, min_cpus?}` (until the job has ended) → `JobView` |
 | POST `/jobs/{id}/stop` | owner | `{reason?}` → `JobView` |
 | GET `/jobs/{id}/logs` | owner/admin | `?tail=200` or `?after=<byte offset>` (both: 422 `INVALID_QUERY`) → `{lines: [str], truncated, next_offset}` |
 | GET `/jobs/{id}/logs/stream` | owner/admin | `?after=<byte offset>` or `Last-Event-ID`; SSE `event: log`, `id: <byte offset after the line>`, data = one complete line; keepalive comment every 15 s; final `event: end`, data = terminal job state |
@@ -250,17 +250,23 @@ when the worker image has no listener helper, because the worker then restarted.
 | GET `/usage` | user | → `{per_user: [...], per_worker: [...]}` (gpu_seconds, cpu_job_seconds) |
 | GET `/board` | optional | → `JobBoard` (anonymous: shared/named workers only) |
 
-`JobCreate {worker_id, name, command, gpu_count=0, cwd?, expected_seconds?, priority="normal" (low|normal|high), storages?: [str], submission_key?, recipient?}`.
-Pool workers require `pool_enabled` (else 409 `POOL_DISABLED`) and non-empty `storages` all observed on the worker (else 422 `MISSING_STORAGE`); non-pool workers reject non-empty `storages` with 422 `STORAGES_POOL_ONLY`. Every job on a pool worker gets `preemptible: true`, `WH_PREEMPTIBLE=1`, and `WH_PREEMPT_GRACE=60`. Preemption stops pool jobs with `stop_reason: "preempted"` and 60 s grace (triggered by owner host activity, paired personal GPU job submission, or `pool_enabled: false`). SSH access and notebooks on pool workers return 409 `POOL_UNSUPPORTED`.
+`JobCreate {worker_id, name, command, gpu_count=0, gpus?: [int], min_vram_gb?, min_ram_gb?, min_cpus?, cwd?, expected_seconds?, priority="normal" (low|normal|high), storages?: [str], submission_key?, recipient?}`.
+Pool workers require `pool_enabled` (else 409 `POOL_DISABLED`) and non-empty `storages` all observed on the worker (else 422 `MISSING_STORAGE`); non-pool workers reject non-empty `storages` with 422 `STORAGES_POOL_ONLY`. Every job on a pool worker gets `preemptible: true`, `WH_PREEMPTIBLE=1`, and `WH_PREEMPT_GRACE=60`. Preemption stops pool jobs with `stop_reason: "preempted"` and 60 s grace (triggered by owner host activity, paired personal GPU job submission, or `pool_enabled: false`). A personal job for exact GPUs preempts only pool jobs on these GPUs, and only if it can start then. No pool job is preempted for a job that would still wait for a job ahead of it. SSH access and notebooks on pool workers return 409 `POOL_UNSUPPORTED`.
 CPU job on an offline or never-registered worker: 409 `WORKER_UNAVAILABLE`, unless an image update is pending.
-`gpu_count == 0` starts immediately; `> 0` enters the worker FIFO. CPU jobs are `queued` only on a paused pool worker or while an image update is pending (§4.3), and afterwards start without waiting for queued GPU jobs.
-`JobView {id, worker_id, owner: {id, username}, name, command, cwd, gpu_count, gpu_indices, state, queue_position, priority, expected_seconds, submission_key, created_at, started_at, finished_at, exit_code, stop_reason, preemptible, storages, failure_reason, lease_id, worker_offline_since, worker_update}`.
+`gpu_count == 0` starts immediately; `> 0` enters the worker's queue. CPU jobs are `queued` only on a paused pool worker or while an image update is pending (§4.3), and afterwards start without waiting for queued GPU jobs.
+`gpus` (all worker kinds): the job runs on exactly these GPUs of the worker, started together. The order is kept in `gpu_indices` and `CUDA_VISIBLE_DEVICES`, so the first one is the job's `cuda:0`. `gpu_count` may be omitted and becomes the length of the list. Without `gpus`, the job takes any `gpu_count` GPUs, lowest free index first. The server stores the device UUIDs and resolves them to indices when the job is claimed, so a new numbering does no harm. Errors (all 422): `INVALID_GPUS` for an empty list, duplicates or a different explicit `gpu_count`, and `UNKNOWN_GPU` for an index that the worker does not currently report with a UUID (the message lists the available ones).
+`min_vram_gb` (per GPU), `min_ram_gb` and `min_cpus` (numbers > 0) declare what the job needs at least. They are information for other users only: the server does not check, reserve or limit anything because of them. Everyone who may see the job in `QueueBoard` or `JobBoard` sees them. `min_vram_gb` for a job without GPUs: 422 `INVALID_REQUIREMENTS`.
+Queue rule: each worker has one ordered queue, and queued GPU jobs are considered in this order on the usable GPUs. A job for exact GPUs starts when all of them are free and not reserved, else they are reserved for it. A job for any GPUs starts on the lowest free GPUs that are not reserved. If there are too few, all GPU jobs behind it wait. So jobs for different GPUs pass each other, and no job behind a waiting job can take its GPUs. A job whose GPU is no longer reported stays `queued` and reserves only its other GPUs.
+PATCH: an omitted field stays unchanged. An explicit null clears a minimum, or returns a job from `gpus` to any GPUs with the same `gpu_count`. Other fields cannot be null (422 `INVALID_UPDATE`). A `gpus` list also sets `gpu_count`. Other `gpus` than before, also in another order, move the job to the end of the queue, because its old place could delay other jobs without a preview. The same `gpus` change nothing. `gpus` on a job without GPUs: 422 `INVALID_GPUS`. A field that needs a queued job, or any field on a job that has ended: 409 `JOB_NOT_QUEUED`.
+The digest for `submission_key` includes `gpus` and the minimums only when they are set, so keys used before these fields existed still replay.
+`JobView {id, worker_id, owner: {id, username}, name, command, cwd, gpu_count, gpus: [int|null]|null, min_vram_gb, min_ram_gb, min_cpus, gpu_indices, state, queue_position, priority, expected_seconds, submission_key, created_at, started_at, finished_at, exit_code, stop_reason, preemptible, storages, failure_reason, lease_id, worker_offline_since, worker_update}`.
+`gpus` is null for a job that takes any GPUs, else the current indices of its GPUs in the requested order, with null for a GPU that the worker no longer reports. The minimums are null when not declared. `gpu_indices` has the GPUs of a started job.
 `worker_update` is `"waiting"` or `"installing"` while the job is `queued` and a pending image update of its worker keeps it from starting (§4.3), else null. `QueueBoard` and the workers of `JobBoard` have the same field for the whole queue.
 States: `queued`, `starting`, `running`, `stopping`, `finished`, `failed`, `stopped`, `waiting_for_worker` (lease initial job only).
-Jobs on an offline worker keep their state and GPUs and are probed again when it returns; `worker_offline_since` is the worker's last heartbeat while the job is active and the worker is offline, else null. When the worker's lease has ended, its active jobs end. A job that ends without a result (process gone, job directory missing, allocation ended) is `failed`, or `stopped` when a stop was requested, with a `failure_reason`; jobs are never restarted automatically. A job that provably was not launched, because the connection to the worker failed before the launch command, stays `starting` with its GPUs and is launched again. While its worker is offline, the paired worker (personal or pool worker of the same machine) can take these GPUs. The job then goes from `starting` back to `queued`, to the front of the queue and without GPUs or an event, and waits for them. This is the only way back to `queued`. It is `failed` with a `failure_reason` when the worker itself cannot write the job's files, or when launching failed for 10 minutes while the worker was online. A stop ends such a job as `stopped` at the latest with the next reconcile pass, and at once when the worker is offline and no launch command was ever sent.
+Jobs on an offline worker keep their state and GPUs and are probed again when it returns; `worker_offline_since` is the worker's last heartbeat while the job is active and the worker is offline, else null. When the worker's lease has ended, its active jobs end. A job that ends without a result (process gone, job directory missing, allocation ended) is `failed`, or `stopped` when a stop was requested, with a `failure_reason`; jobs are never restarted automatically. A job that provably was not launched, because the connection to the worker failed before the launch command, stays `starting` with its GPUs and is launched again. While its worker is offline, the paired worker (personal or pool worker of the same machine) can take these GPUs. The job then goes from `starting` back to `queued`, to the front of the queue and without GPUs or an event, and waits for them. The same happens to a job for exact GPUs when the worker returns with another GPU numbering. There is no other way back to `queued`. It is `failed` with a `failure_reason` when the worker itself cannot write the job's files, or when launching failed for 10 minutes while the worker was online. A stop ends such a job as `stopped` at the latest with the next reconcile pass, and at once when the worker is offline and no launch command was ever sent.
 `{id}` in the `/jobs/{id}` paths may be a prefix of 8-35 characters that is unique among the caller's jobs (admins: all jobs). Several matches: 409 `AMBIGUOUS_JOB_ID`.
 Logs: `next_offset` (raw bytes) is the `after` of the next read. `tail` reads at most the last 1 MiB, `truncated` = earlier output exists; the unterminated last line of an unfinished job is included, and `next_offset` is its start. `after` returns the complete lines of one 64 KiB chunk, `truncated` = the chunk was full, read again; a full chunk without a newline counts as one line, and an unterminated last line is returned only when the job is terminal. Of a line redrawn with carriage returns, logs and stream return the last non-empty segment.
-`QueueBoard {worker_id, revision, worker_update, entries: [{job_id, position, owner: {username}, name, gpu_count, expected_seconds, eta_start, eta_assumed, state, mine}]}` (others' entries: no command; active jobs have `position: null`, `eta_start = started_at`, `eta_assumed: false`; queued `eta_start` is the `JobBoard` projection's `start`, `null` when the worker is offline or the job cannot be projected; `eta_assumed` = the projection's `start_assumed`).
+`QueueBoard {worker_id, revision, worker_update, entries: [{job_id, position, owner: {username}, name, gpu_count, gpus, min_vram_gb, min_ram_gb, min_cpus, expected_seconds, eta_start, eta_assumed, state, mine}]}` (`gpus` and the minimums as in `JobView`; others' entries: no command; active jobs have `position: null`, `eta_start = started_at`, `eta_assumed: false`; queued `eta_start` is the `JobBoard` projection's `start`, `null` when the worker is offline or the job cannot be projected; `eta_assumed` = the projection's `start_assumed`).
 `QueuePreview {preview_id, worker_id, job_id, from_position, to_position, revision, impacts: [{job_id, owner: {username}, delay_seconds}], expires_at}` (only jobs whose projected start changes; projected with the `JobBoard` rules).
 `JobBoard`, the per-GPU timeline (`GET /board`). Optional auth: anonymous callers see shared workers of
 shared/named groups only, with `can_reorder: false` and `mine: false`; a valid session cookie or API key
@@ -273,6 +279,7 @@ sees every worker visible to the caller (§6, incl. personal/ephemeral; admins a
           vram_class: "<24"|">=24"|">=48"|">=80", usable, external_busy,
           new_job: {tail_start: float|null, head_start: float|null, assumed: bool}}],
    jobs: [{job_id, owner: {username}, name, priority: "low"|"normal"|"high", gpu_count,
+           gpus: [int|null]|null, min_vram_gb: float|null, min_ram_gb: float|null, min_cpus: float|null,
            gpu_indices: [int],          // actual for starting/running/stopping, projected for queued
            state, queue_position: int|null, start: float, end: float,
            start_assumed: bool, end_assumed: bool,
@@ -285,29 +292,33 @@ Workers are ordered by group name, worker name; `jobs` lists active GPU jobs (by
 `round(memory_total_mb / 1024)` (half up; drivers report a bit less, e.g. A6000 49140 → 48, 4090 24564 → 24;
 `null` when unknown), and `vram_class` uses its thresholds (unknown counts as `<24`). `external_busy`: a reported GPU neither claimed by a harness job nor
 usable (busy, unknown activity or no UUID).
-Projection (one pure module, shared with QueueBoard ETAs and previews): per-GPU slot simulation of the FIFO
-with head-of-line blocking exactly like dispatch: each queued GPU job starts at the latest of the previous one's
-start and the time its `gpu_count`-th GPU frees, on the lowest-index GPUs free then. Queued CPU jobs start at
-`generated_at`. While an image update is pending, no queued job starts before all active jobs ended, and every
-start is `start_assumed`. Active jobs keep their
+Projection (one pure module, shared with dispatch, QueueBoard ETAs and previews): per-GPU slot simulation of the
+queue rule. A queued job for any GPUs starts at the latest of the start of the last such job ahead of it and the
+time its `gpu_count`-th GPU frees, on the lowest-index GPUs free then. A queued job for exact GPUs starts at the
+latest of that same start and the time its last GPU frees, and does not hold back jobs for other GPUs. A GPU
+frees for a job when all jobs ahead that use it have ended. Queued CPU jobs start at `generated_at`. While an
+image update is pending, no queued job starts before all active jobs ended, and every start is
+`start_assumed`. Active jobs keep their
 `started_at` (else `created_at`) and end at `started_at + expected_seconds`; if unknown or already past,
 at `generated_at + assumed_seconds` (`end_assumed`). A queued job without `expected_seconds` runs
 `assumed_seconds` (`end_assumed`). `external_busy` GPUs free at `generated_at + assumed_seconds`. A start
 that waits on an assumed release or follows an assumed start is `start_assumed` (its end too). Jobs that
-cannot be projected (worker offline, `gpu_count` above the worker's GPU count, or behind such a job) get
-`start = generated_at`, `end = start + duration`, `gpu_indices: []`, both flags true. Jobs beyond
+cannot be projected get `start = generated_at`, `end = start + duration`, `gpu_indices: []`, both flags true.
+This is the case when the worker is offline, when one of the job's exact GPUs is no longer reported (GPU jobs
+behind it that need its other GPUs then wait too), or when `gpu_count` is above the number of GPUs that remain
+(all GPU jobs behind it then wait too). Jobs beyond
 `horizon_seconds` are still returned; the client splits days. `new_job`: one entry per distinct
 (`gpu_name`, `vram_class`) among the worker's `gpus`, in order of first appearance in `gpus`: start of a
-hypothetical 1-GPU job of unknown duration restricted to the GPU indices of that class (the existing FIFO
-still runs on every GPU), appended after the FIFO (`tail_start`) or placed first (`head_start`); `null`
-when unprojectable; `assumed` when either start is assumed or null. `gpus[].new_job`: the same projection
-restricted to that single GPU index. Clients aggregate per VRAM class over the matching worker-level entries
-only (a free small GPU never makes a busy large class look available) and show each GPU row its own
+hypothetical 1-GPU job of unknown duration for exactly the GPU of that class where it starts first, appended
+to the queue (`tail_start`) or placed first (`head_start`); `null` when unprojectable; `assumed` when either
+start is assumed or null. `gpus[].new_job`: the same for that single GPU (`"gpus": [index]`). Clients
+aggregate per VRAM class over the matching worker-level entries only (a free small GPU never makes a busy
+large class look available) and show each GPU row its own
 `gpus[].new_job` (identical GPUs freeing at different times get different waits). `delay`: sum of positive `queue_change_impacts` of the job,
 grouped by the actor of each committed change (`moves` = changes that delayed it), largest first.
 `QueueChange {id, worker_id, job_id, job_name, actor: {username}, from_position, to_position, revision, created_at, impacts}`.
 Reorder rules: shared/named workers any member, personal/ephemeral only the owner; previews expire after 60 s and bind actor + revision.
-Queue errors: `JOB_NOT_QUEUED`, `INVALID_POSITION`, `REORDER_FORBIDDEN` (403), `PREVIEW_ACTOR_MISMATCH` (403), `PREVIEW_EXPIRED`, `PREVIEW_COMMITTED`, `QUEUE_CHANGED` (409).
+Queue errors: `JOB_NOT_QUEUED` (409), `INVALID_GPUS`, `UNKNOWN_GPU`, `INVALID_REQUIREMENTS`, `INVALID_POSITION` (422), `REORDER_FORBIDDEN` (403), `PREVIEW_ACTOR_MISMATCH` (403), `PREVIEW_EXPIRED`, `PREVIEW_COMMITTED`, `QUEUE_CHANGED` (409).
 
 ### 4.5 Leases (ephemeral workers)
 

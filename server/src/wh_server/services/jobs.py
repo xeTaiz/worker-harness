@@ -4,7 +4,11 @@ Authority is server-derived: the owner is always the principal, visibility
 comes from worker group membership, and only owners mutate their jobs
 (admins read everything). ``gpu_count == 0`` launches at once; GPU jobs, and
 every job while an image update of the worker is pending, join the tail of the
-worker FIFO and start through ``dispatch``.
+worker queue and start through ``dispatch``.
+
+``gpus`` are indices for the caller and are stored as device UUIDs. The declared
+minimums (``MINIMUMS``) are shown to everyone who sees the job in the queue.
+Nothing in the server acts on them.
 """
 
 from __future__ import annotations
@@ -13,7 +17,7 @@ import hashlib
 import json
 import re
 import uuid
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -26,10 +30,16 @@ from ..repos import jobs as jobs_repo
 from ..repos import queue as queue_repo
 from ..repos import worker_updates as updates_repo
 from ..repos import workers as workers_repo
-from . import dispatch, runner_staging
+from . import dispatch, gpu_eligibility, runner_staging
 from . import workers as workers_service
 
 MAX_GPUS = 64
+MINIMUMS = ("min_vram_gb", "min_ram_gb", "min_cpus")
+Minimum = Annotated[float, Field(
+    gt=0, allow_inf_nan=False,
+    description="What the job needs at least (min_vram_gb: per GPU). Information for other users only: "
+                "nothing is checked, reserved or limited.",
+)]
 
 class JobCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -38,6 +48,10 @@ class JobCreate(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     command: str = Field(min_length=1, max_length=65536)
     gpu_count: int = Field(default=0, ge=0, le=MAX_GPUS)
+    gpus: list[int] | None = Field(default=None, max_length=MAX_GPUS)
+    min_vram_gb: Minimum | None = None
+    min_ram_gb: Minimum | None = None
+    min_cpus: Minimum | None = None
     cwd: str | None = Field(default=None, max_length=4096)
     expected_seconds: float | None = Field(default=None, gt=0)
     priority: Literal["low", "normal", "high"] = "normal"
@@ -45,9 +59,19 @@ class JobCreate(BaseModel):
     submission_key: str | None = Field(default=None, min_length=1, max_length=200)
     recipient: str | None = Field(default=None, min_length=1, max_length=200)
 
+    @property
+    def total_gpus(self) -> int:
+        return self.gpu_count if self.gpus is None else len(self.gpus)
+
     def digest(self) -> str:
-        """Identity of the request for idempotent replay (the key and recipient excluded)."""
-        payload = self.model_dump(exclude={"submission_key", "recipient"})
+        """Identity of the request for idempotent replay (the key and recipient excluded).
+
+        ``gpus`` and the minimums count only when they are set, so that a request without them
+        has the digest that older servers stored for it.
+        """
+        unset = {name for name in ("gpus", *MINIMUMS) if getattr(self, name) is None}
+        payload = self.model_dump(exclude={"submission_key", "recipient", *unset})
+        payload["gpu_count"] = self.total_gpus
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 class JobUpdate(BaseModel):
@@ -56,6 +80,15 @@ class JobUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=200)
     expected_seconds: float | None = Field(default=None, gt=0)
     priority: Literal["low", "normal", "high"] | None = None
+    # An explicit null clears these: any GPUs again, or no declared minimum.
+    gpus: list[int] | None = Field(default=None, max_length=MAX_GPUS)
+    min_vram_gb: Minimum | None = None
+    min_ram_gb: Minimum | None = None
+    min_cpus: Minimum | None = None
+
+def resource_view(row: Row) -> dict[str, Any]:
+    """The target GPUs and declared minimums, for everyone who may see the job in the queue."""
+    return {"gpus": gpu_eligibility.target_indices(row), **{name: row[name] for name in MINIMUMS}}
 
 def job_view(row: Row) -> dict[str, Any]:
     offline = row["state"] in jobs_repo.ACTIVE_STATES and row["worker_status"] == "offline"
@@ -67,6 +100,7 @@ def job_view(row: Row) -> dict[str, Any]:
         "command": row["command"],
         "cwd": row["cwd"],
         "gpu_count": row["gpu_count"],
+        **resource_view(row),
         "gpu_indices": row["gpu_indices"],
         "state": row["state"],
         "queue_position": row["queue_position"],
@@ -99,6 +133,25 @@ async def _visible_worker_row(conn: Conn, principal: Principal, worker_id: str) 
         return row
     return None
 
+def _check_gpus(gpus: list[int]) -> None:
+    if not gpus or len(set(gpus)) != len(gpus):
+        raise ApiError(422, "INVALID_GPUS", "gpus must be a non-empty list of different GPU indices")
+
+def _check_min_vram(min_vram_gb: float | None, gpu_count: int) -> None:
+    if min_vram_gb is not None and gpu_count == 0:
+        raise ApiError(422, "INVALID_REQUIREMENTS", "min_vram_gb is per GPU, but the job uses no GPU")
+
+def _target_uuids(worker_row: Row, gpus: list[int]) -> list[str]:
+    uuids = gpu_eligibility.uuid_by_index(worker_row)
+    unknown = [index for index in gpus if index not in uuids]
+    if unknown:
+        raise ApiError(
+            422, "UNKNOWN_GPU",
+            f"the worker does not report GPU {', '.join(map(str, unknown))}; "
+            f"available: {', '.join(map(str, sorted(uuids))) or 'none'}",
+        )
+    return [uuids[index] for index in gpus]
+
 # ── Submission ────────────────────────────────────────────────────────
 
 async def _replay(conn: Conn, principal: Principal, req: JobCreate) -> dict[str, Any] | None:
@@ -113,6 +166,14 @@ async def _replay(conn: Conn, principal: Principal, req: JobCreate) -> dict[str,
 
 async def submit_job(deps: Deps, principal: Principal, req: JobCreate) -> tuple[dict[str, Any], bool]:
     """Create (or replay) a job on a visible worker; returns (JobView, created)."""
+    gpu_count = req.total_gpus
+    if req.gpus is not None:
+        _check_gpus(req.gpus)
+        if "gpu_count" in req.model_fields_set and req.gpu_count != gpu_count:
+            raise ApiError(
+                422, "INVALID_GPUS", f"gpu_count is {req.gpu_count}, but gpus lists {gpu_count}; omit gpu_count"
+            )
+    _check_min_vram(req.min_vram_gb, gpu_count)
     replay = await _replay(deps.db, principal, req)
     if replay is not None:
         return replay, False
@@ -142,6 +203,7 @@ async def submit_job(deps: Deps, principal: Principal, req: JobCreate) -> tuple[
                 "STORAGES_POOL_ONLY",
                 "storages restriction is only supported on pool workers",
             )
+    targets = None if req.gpus is None else _target_uuids(worker_row, req.gpus)
     record = workers_service.record_of(worker_row)
     pool_paused = is_pool and bool(worker_row["environment"].get("pool_host", {}).get("owner_active"))
     job_id = str(uuid.uuid4())
@@ -155,7 +217,11 @@ async def submit_job(deps: Deps, principal: Principal, req: JobCreate) -> tuple[
         "name": req.name,
         "command": req.command,
         "cwd": req.cwd,
-        "gpu_count": req.gpu_count,
+        "gpu_count": gpu_count,
+        "target_gpu_uuids": targets,
+        "min_vram_gb": req.min_vram_gb,
+        "min_ram_gb": req.min_ram_gb,
+        "min_cpus": req.min_cpus,
         "gpu_indices": [],
         "priority": req.priority,
         "expected_seconds": req.expected_seconds,
@@ -171,7 +237,7 @@ async def submit_job(deps: Deps, principal: Principal, req: JobCreate) -> tuple[
             # Decided in the transaction that inserts the job: an update is either requested first
             # and holds the job, or finds it ``starting`` and waits for it.
             held = await updates_repo.hold_state(tx, worker_row["id"]) is not None
-            queue_job = req.gpu_count > 0 or pool_paused or held
+            queue_job = gpu_count > 0 or pool_paused or held
             if queue_job:
                 fields["state"] = "queued"
                 fields["queue_position"] = await jobs_repo.queue_tail_position(tx, worker_row["id"]) + 1
@@ -189,7 +255,7 @@ async def submit_job(deps: Deps, principal: Principal, req: JobCreate) -> tuple[
     if not queue_job:
         dispatch.start_launches(deps, worker_row["id"], [job_id])
     else:
-        if worker_row["kind"] == "personal" and req.gpu_count > 0 and not held:
+        if worker_row["kind"] == "personal" and gpu_count > 0 and not held:
             from . import reconcile
             queued = await jobs_repo.list_worker_jobs(deps.db, worker_row["id"], ("queued",))
             await reconcile.preempt_for_personal_worker(deps, worker_row, queued, wait=False)
@@ -305,19 +371,51 @@ async def get_job(deps: Deps, principal: Principal, job_id: str) -> dict[str, An
 FORECAST_FIELDS = frozenset({"expected_seconds"})
 
 async def update_job(deps: Deps, principal: Principal, job_id: str, req: JobUpdate) -> dict[str, Any]:
+    """Edit a queued job; only the declared minimums can change until the job ends.
+
+    A job that gets other target GPUs moves to the tail of the queue. Its old place could delay
+    other jobs, and only a reorder shows such delays before they happen.
+    """
     await _owned_job(deps.db, principal, job_id)
     fields = req.model_dump(exclude_unset=True)
-    if any(value is None for value in fields.values()):
-        raise ApiError(422, "INVALID_UPDATE", "fields cannot be cleared")
+    if any(value is None for name, value in fields.items() if name not in ("gpus", *MINIMUMS)):
+        raise ApiError(422, "INVALID_UPDATE", "only gpus and the declared minimums can be cleared")
+    retarget = "gpus" in fields
+    gpus: list[int] | None = fields.pop("gpus", None)
+    if gpus is not None:
+        _check_gpus(gpus)
     async with deps.db.transaction() as tx:
         row = await jobs_repo.get_job(tx, job_id)
         assert row is not None
-        if row["state"] != "queued":
-            raise ApiError(409, "JOB_NOT_QUEUED", "only queued jobs can be edited")
+        if req.model_fields_set and req.model_fields_set <= set(MINIMUMS):
+            if row["state"] in jobs_repo.TERMINAL_STATES:
+                raise ApiError(409, "JOB_NOT_QUEUED", "a job that has ended cannot be edited")
+        elif row["state"] != "queued":
+            raise ApiError(
+                409, "JOB_NOT_QUEUED", "only the declared minimums of a job that is not queued can be edited"
+            )
+        _check_min_vram(fields.get("min_vram_gb"), row["gpu_count"])
+        if retarget:
+            if row["gpu_count"] == 0:
+                raise ApiError(422, "INVALID_GPUS", "the job uses no GPU")
+            targets = None
+            if gpus is not None:
+                worker_row = await workers_repo.get_worker(tx, row["worker_id"])
+                assert worker_row is not None
+                targets = _target_uuids(worker_row, gpus)
+            retarget = targets != row["target_gpu_uuids"]
+            if retarget:
+                fields.update(target_gpu_uuids=targets, gpu_count=len(targets) if targets else row["gpu_count"])
         if fields:
             await jobs_repo.update_job(tx, job_id, fields)
-        if any(row[name] != fields[name] for name in FORECAST_FIELDS & fields.keys()):
+        if retarget:
+            queued = await jobs_repo.list_worker_jobs(tx, row["worker_id"], ("queued",))
+            order = [job["id"] for job in queued if job["id"] != job_id]
+            await jobs_repo.set_queue_positions(tx, row["worker_id"], [*order, job_id])
+        if retarget or any(row[name] != fields[name] for name in FORECAST_FIELDS & fields.keys()):
             await queue_repo.bump_revision(tx, row["worker_id"])
+    if retarget:
+        await dispatch.dispatch_worker(deps, row["worker_id"])
     return await _view(deps.db, job_id)
 
 async def stop_job(deps: Deps, principal: Principal, job_id: str, reason: str | None) -> dict[str, Any]:

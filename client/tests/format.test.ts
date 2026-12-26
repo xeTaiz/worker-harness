@@ -20,6 +20,34 @@ describe("jobs", () => {
   });
 });
 
+describe("target cards and declared minimums", () => {
+  const needs = { gpus: [1, null], gpu_count: 2, min_vram_gb: 40, min_ram_gb: 64, min_cpus: 7.5 };
+
+  test("a queued job shows both, a running one its actual cards", () => {
+    expect(formatJob(job(needs))).toContain(" gpus=2 target=[1,missing] needs vram>=40GB ram>=64GB cpus>=7.5 worker=");
+    const running = formatJob(job({ ...needs, state: "running", queue_position: null, gpu_indices: [1, 0] }));
+    expect(running).toContain(" gpus=2[1,0] needs vram>=40GB ram>=64GB cpus>=7.5 worker=");
+    expect(running).not.toContain("target");
+  });
+
+  test("null fields print nothing", () => {
+    expect(formatJob(job())).toContain(" gpus=1 worker=");
+    expect(formatJob(job({ gpu_count: 0, min_cpus: 2 }))).toContain(" cpu needs cpus>=2 worker=");
+  });
+
+  test("the queue shows them for active and queued jobs of other users", () => {
+    const entry = { ...needs, job_id: "j-b", position: 1, owner: { username: "bob" }, name: "eval", expected_seconds: 600, eta_start: null, state: "queued" as const, mine: false };
+    const lines = formatQueue(board({ entries: [
+      { ...entry, position: null, state: "running", gpus: [1, 0] },
+      entry,
+      { ...entry, position: 2, gpu_count: 1, gpus: null, min_vram_gb: null, min_ram_gb: null, min_cpus: null },
+    ] })).split("\n");
+    expect(lines[1]).toBe("  active eval job=j-b running by bob, 2 GPU target=[1,0] needs vram>=40GB ram>=64GB cpus>=7.5, expected 10m, eta -");
+    expect(lines[2]).toBe("  1. eval job=j-b queued by bob, 2 GPU target=[1,missing] needs vram>=40GB ram>=64GB cpus>=7.5, expected 10m, eta -");
+    expect(lines[3]).toBe("  2. eval job=j-b queued by bob, 1 GPU, expected 10m, eta -");
+  });
+});
+
 describe("log text", () => {
   const long = { lines: ["START", "x".repeat(20000), "END"], truncated: false, next_offset: 20010 };
 
@@ -111,7 +139,7 @@ describe("GPU eligibility follows the server's usable flag", () => {
 });
 
 test("active queue entries render 'active' rather than a null position", () => {
-  const base = { job_id: "j", position: 1, owner: { username: "alice" }, name: "train", gpu_count: 1, expected_seconds: 600, eta_start: null, state: "queued" as const, mine: true };
+  const base = { job_id: "j", position: 1, owner: { username: "alice" }, name: "train", gpu_count: 1, gpus: null, min_vram_gb: null, min_ram_gb: null, min_cpus: null, expected_seconds: 600, eta_start: null, state: "queued" as const, mine: true };
   const text = formatQueue(board({ entries: [{ ...base, job_id: "j-run", position: null, state: "running" }, { ...base, job_id: "j-q" }] }));
   expect(text).toContain("  active train job=j-run running");
   expect(text).toContain("  1. train job=j-q queued");

@@ -11,30 +11,39 @@ from ..database import Conn, Row, Transaction
 ACTIVE_STATES = ("starting", "running", "stopping")
 TERMINAL_STATES = ("finished", "failed", "stopped")
 
+# ``worker_gpus`` resolves the target UUIDs of a job to indices; jobs without targets do not need it.
 _SELECT = """SELECT j.*, u.username AS owner_username, w.status AS worker_status,
-                    w.last_heartbeat AS worker_last_heartbeat, p.state AS worker_update
+                    w.last_heartbeat AS worker_last_heartbeat, p.state AS worker_update,
+                    CASE WHEN j.target_gpu_uuids IS NOT NULL THEN w.gpus END AS worker_gpus
              FROM jobs AS j JOIN users AS u ON u.id = j.owner_user_id
              LEFT JOIN workers AS w ON w.id = j.worker_id
              LEFT JOIN worker_updates AS p
                     ON p.worker_id = j.worker_id AND p.state IN ('waiting', 'installing')"""
 
-_JSON_JOB_COLUMNS = ("gpu_indices", "storages")
+_JSON_JOB_COLUMNS = ("gpu_indices", "storages", "target_gpu_uuids")
 
 def _decode(row: Row) -> Row:
     row["gpu_indices"] = json.loads(row["gpu_indices"])
+    if row["target_gpu_uuids"] is not None:
+        row["target_gpu_uuids"] = json.loads(row["target_gpu_uuids"])
+        row["worker_gpus"] = json.loads(row["worker_gpus"] or "[]")
     if "storages" in row and isinstance(row["storages"], str):
         row["storages"] = json.loads(row["storages"])
     if "preemptible" in row:
         row["preemptible"] = bool(row["preemptible"])
     return row
 
+def _encode(fields: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: json.dumps(value) if key in _JSON_JOB_COLUMNS and value is not None else value
+        for key, value in fields.items()
+    }
+
 def _marks(values: Iterable[Any]) -> str:
     return ",".join("?" for _ in values)
 
 async def insert_job(tx: Transaction, fields: dict[str, Any]) -> None:
-    values = {
-        key: json.dumps(value) if key in _JSON_JOB_COLUMNS else value for key, value in fields.items()
-    }
+    values = _encode(fields)
     columns = ", ".join(values)
     await tx.execute(
         f"INSERT INTO jobs ({columns}) VALUES ({_marks(values)})", tuple(values.values())
@@ -134,9 +143,7 @@ async def transition(
 ) -> bool:
     """Update ``fields`` only while the job is in one of ``from_states``; True if it was."""
     from_states = tuple(from_states)
-    values = {
-        key: json.dumps(value) if key in _JSON_JOB_COLUMNS else value for key, value in fields.items()
-    }
+    values = _encode(fields)
     assignments = ", ".join(f"{column}=?" for column in values)
     changed = await conn.execute(
         f"UPDATE jobs SET {assignments} WHERE id=? AND state IN ({_marks(from_states)})",
@@ -145,8 +152,9 @@ async def transition(
     return bool(changed)
 
 async def update_job(conn: Conn, job_id: str, fields: dict[str, Any]) -> None:
-    assignments = ", ".join(f"{column}=?" for column in fields)
-    await conn.execute(f"UPDATE jobs SET {assignments} WHERE id=?", (*fields.values(), job_id))
+    values = _encode(fields)
+    assignments = ", ".join(f"{column}=?" for column in values)
+    await conn.execute(f"UPDATE jobs SET {assignments} WHERE id=?", (*values.values(), job_id))
 
 async def set_queue_positions(tx: Transaction, worker_id: str, ordered_job_ids: list[str]) -> None:
     """Renumber the queued jobs 1..n in the given order (two passes keep the slot index unique)."""

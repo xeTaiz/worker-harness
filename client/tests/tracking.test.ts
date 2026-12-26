@@ -89,7 +89,7 @@ async function startSession(id = session, resumed?: FakeHost): Promise<FakeHost>
 const stop = (host: FakeHost) => host.handlers.session_shutdown({}, host.context(session));
 
 async function submit(host: FakeHost, params: Record<string, unknown> = {}, ctx: HostContext = host.jobContext(session)): Promise<string> {
-  const result = await host.tools.wh_dispatch.execute("c", { action: "run", worker: "w-1", name: "train", command: "x", ...params }, undefined, undefined, ctx);
+  const result = await host.tools.wh_dispatch.execute("c", { action: "run", worker: "w-1", name: "train", command: "x", min_ram_gb: 1, min_cpus: 1, ...params }, undefined, undefined, ctx);
   return result.content[0].text;
 }
 

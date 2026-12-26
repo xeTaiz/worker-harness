@@ -109,7 +109,7 @@ Tables (key columns only):
 | `workers` | id, name, kind (`personal`/`shared`/`ephemeral`), group_id, tailnet_node_id, machine_id_hash, status, telemetry columns, last_heartbeat |
 | `worker_storages` | worker_id, storage_id, path, observed_at, write_verified_at |
 | `leases` | worker_id, owner_user_id, launcher (`slurm`/`local`), request_id, policy JSON, token_hash, state, scheduler fields, initial_job_id, finished_at |
-| `jobs` | id, owner_user_id, actor_id, worker_id, name, command, gpu_count, gpu_indices, cpu_hint, state, queue_position, submission_key, priority, expected_seconds, runner proof fields, created/started/finished |
+| `jobs` | id, owner_user_id, actor_id, worker_id, name, command, gpu_count, target_gpu_uuids, gpu_indices, min_vram_gb, min_ram_gb, min_cpus, cpu_hint, state, queue_position, submission_key, priority, expected_seconds, runner proof fields, created/started/finished |
 | `queue_changes` | id, worker_id, actor_id, job_id, from/to, created_at, plus `queue_change_impacts` (job_id, delay_seconds) |
 | `events` | sequence, user_id, recipient (optional sub-address), worker_id, job_id, type, details, created_at |
 | `notebooks` | id, owner_user_id, worker_id, job_id, remote_port, url_token, state |
@@ -215,10 +215,17 @@ On shared machines install workers under a dedicated host account.
 
 - CPU jobs (`gpu_count = 0`) start immediately on any visible worker. Agents read
   CPU telemetry and choose cores and workers themselves.
-- GPU jobs enter the per-worker FIFO. Priority is metadata, not ordering.
-  Reordering uses preview/commit with an audit trail of delays caused to others.
-- GPU idle handoff (600 s of non-display inactivity while another GPU job waits)
-  applies to `shared`/`named` workers only, never to personal or ephemeral ones.
+- GPU jobs enter the one ordered queue of their worker. Priority is metadata, not
+  ordering. Reordering uses preview/commit with an audit trail of delays caused to
+  others.
+- A GPU job takes any GPUs (`gpu_count`) or exact ones (`gpus`, stored as device
+  UUIDs). A waiting job for exact GPUs reserves only these, so jobs for different
+  GPUs pass each other. A waiting job for any GPUs holds back all GPU jobs behind it.
+- A job can declare minimum VRAM, RAM and CPU cores. This is information for other
+  users only. No scheduling or limit follows from it.
+- GPU idle handoff (600 s of non-display inactivity while another GPU job waits that
+  could use one of the job's GPUs) applies to `shared`/`named` workers only, never to
+  personal or ephemeral ones.
 - Idempotent submission via `submission_key` (same key and digest replays, a
   different digest conflicts).
 - The initial job of a lease is the only job that waits for its worker to

@@ -79,17 +79,31 @@ const CASES: Record<string, Case> = {
   },
   run: {
     tool: "wh_dispatch",
-    params: { action: "run", worker: "gpu-box", name: "train", command: "python train.py", gpu_count: 1, cwd: "/code", expected_seconds: 600, submission_key: "k1" },
+    params: { action: "run", worker: "gpu-box", name: "train", command: "python train.py", gpu_count: 1, min_vram_gb: 40, min_ram_gb: 64, min_cpus: 8, cwd: "/code", expected_seconds: 600, submission_key: "k1" },
     calls: [
       listWorkers,
       {
         method: "POST",
         path: "/jobs",
-        body: { worker_id: "w-1", name: "train", command: "python train.py", gpu_count: 1, cwd: "/code", expected_seconds: 600, submission_key: "k1", recipient: "rcp-1" },
+        body: { worker_id: "w-1", name: "train", command: "python train.py", gpu_count: 1, min_vram_gb: 40, min_ram_gb: 64, min_cpus: 8, cwd: "/code", expected_seconds: 600, submission_key: "k1", recipient: "rcp-1" },
         reply: json(job(), 201),
       },
     ],
     text: /Submitted: train id=j-1 queued/,
+  },
+  "run on exact cards keeps their order and sends no gpu_count": {
+    tool: "wh_dispatch",
+    params: { action: "run", worker: "gpu-box", name: "train", command: "x", gpus: [1, 0], min_vram_gb: 40, min_ram_gb: 64, min_cpus: 7.5 },
+    calls: [
+      listWorkers,
+      {
+        method: "POST",
+        path: "/jobs",
+        body: { worker_id: "w-1", name: "train", command: "x", gpus: [1, 0], min_vram_gb: 40, min_ram_gb: 64, min_cpus: 7.5, recipient: "rcp-1" },
+        reply: json(job({ gpu_count: 2, gpus: [1, 0], min_vram_gb: 40, min_ram_gb: 64, min_cpus: 7.5 }), 201),
+      },
+    ],
+    text: /gpus=2 target=\[1,0\] needs vram>=40GB ram>=64GB cpus>=7\.5 /,
   },
   stop: {
     tool: "wh_dispatch",
@@ -101,6 +115,18 @@ const CASES: Record<string, Case> = {
     tool: "wh_dispatch",
     params: { action: "move", job_id: "j-1", expected_seconds: 1200, priority: "high" },
     calls: [{ method: "PATCH", path: "/jobs/j-1", body: { expected_seconds: 1200, priority: "high" }, reply: json(job({ expected_seconds: 1200 })) }],
+    text: /^Updated: train/,
+  },
+  "move retargets the job and edits the minimums before the preview": {
+    tool: "wh_dispatch",
+    params: { action: "move", job_id: "j-1", gpus: [1], min_ram_gb: 32, to_position: 1 },
+    calls: [{ method: "PATCH", path: "/jobs/j-1", body: { gpus: [1], min_ram_gb: 32 }, reply: json(job({ gpus: [1], min_ram_gb: 32 })) }, previewCall],
+    text: /^Updated: [^\n]*target=\[1\] needs ram>=32GB [^]*nothing moved yet/,
+  },
+  "move with an empty gpus list returns the job to any cards": {
+    tool: "wh_dispatch",
+    params: { action: "move", job_id: "j-1", gpus: [] },
+    calls: [{ method: "PATCH", path: "/jobs/j-1", body: { gpus: null }, reply: json(job()) }],
     text: /^Updated: train/,
   },
   "move with to_position only previews": {
@@ -188,6 +214,12 @@ describe("parameter validation happens before any request", () => {
     ["missing action", {}, /requires an "action"/],
     ["unknown action", { action: "workers_prune" }, /Unknown wh_dispatch action/],
     ["missing required", { action: "run", worker: "w", name: "n" }, /missing required parameter command/],
+    ["run without minimums", { action: "run", worker: "w", name: "n", command: "c" }, /missing min_ram_gb, min_cpus\. .*estimate for others who read the queue/],
+    ["run on GPUs without minimums", { action: "run", worker: "w", name: "n", command: "c", gpu_count: 1, min_cpus: 1 }, /missing min_vram_gb, min_ram_gb\./],
+    ["run on exact cards without min_vram_gb", { action: "run", worker: "w", name: "n", command: "c", gpus: [0], min_ram_gb: 1, min_cpus: 1 }, /missing min_vram_gb\./],
+    ["CPU job with min_vram_gb", { action: "run", worker: "w", name: "n", command: "c", gpu_count: 0, min_vram_gb: 8, min_ram_gb: 1, min_cpus: 1 }, /min_vram_gb is only for jobs with GPUs/],
+    ["run with an empty gpus list", { action: "run", worker: "w", name: "n", command: "c", gpus: [], min_ram_gb: 1, min_cpus: 1 }, /gpus must name at least one card/],
+    ["minimum of zero", { action: "move", job_id: "j", min_cpus: 0 }, /min_cpus must be > 0/],
     ["parameter of another action", { action: "stop", job_id: "j", remote_port: 80 }, /unknown parameter remote_port/],
     ["wrong type", { action: "run", worker: "w", name: "n", command: "c", gpu_count: 1.5 }, /gpu_count must be an integer/],
     ["out of range", { action: "tunnel", op: "add", worker: "w", name: "n", remote_port: 70000 }, /remote_port must be <= 65535/],
@@ -203,7 +235,7 @@ describe("parameter validation happens before any request", () => {
     ["notebook start without parameters", { action: "notebook", op: "start" }, /missing required parameter worker, cwd/],
     ["notebook stop without ID", { action: "notebook", op: "stop" }, /missing required parameter notebook_id/],
     ["parameter of another op", { action: "tunnel", op: "list", worker: "w" }, /tunnel op=list does not take worker/],
-    ["move without a change", { action: "move", job_id: "j" }, /at least one of to_position, name, expected_seconds, priority/],
+    ["move without a change", { action: "move", job_id: "j" }, /at least one of to_position, name, expected_seconds, priority, gpus, min_vram_gb, min_ram_gb, min_cpus/],
     ["confirm without to_position", { action: "move", job_id: "j", name: "n", confirm: true }, /confirm requires to_position/],
   ];
   for (const [name, params, message] of cases) {

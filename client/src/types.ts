@@ -133,11 +133,28 @@ export const JOB_STATES: readonly JobState[] = [
 /** A job in one of these states never changes again. */
 export const TERMINAL_JOB_STATES: Readonly<Partial<Record<JobState, true>>> = { finished: true, failed: true, stopped: true };
 
-export interface JobCreate {
+/** Declared by the job's owner as information for others. Nothing enforces them. */
+export interface JobMinimums {
+  /** Per GPU; only for jobs with GPUs. */
+  min_vram_gb: number | null;
+  min_ram_gb: number | null;
+  min_cpus: number | null;
+}
+
+/** What a job asks for; visible to everyone who can see its queue entry. */
+export interface JobNeeds extends JobMinimums {
+  gpu_count: number;
+  /** Target cards in the requested order; null for a card the worker no longer reports. The whole list is null for any cards. */
+  gpus: (number | null)[] | null;
+}
+
+export interface JobCreate extends Partial<JobMinimums> {
   worker_id: string;
   name: string;
   command: string;
   gpu_count?: number;
+  /** Exact cards by index, the first one is cuda:0; `gpu_count` may then be omitted. */
+  gpus?: number[];
   cwd?: string;
   expected_seconds?: number;
   priority?: string;
@@ -146,20 +163,22 @@ export interface JobCreate {
   recipient?: string;
 }
 
-export interface JobUpdate {
+/** Omitted fields stay as they are. */
+export interface JobUpdate extends Partial<JobMinimums> {
+  /** Null returns the job to any cards. New targets move it to the end of the queue. */
+  gpus?: number[] | null;
   name?: string;
   expected_seconds?: number;
   priority?: string;
 }
 
-export interface JobView {
+export interface JobView extends JobNeeds {
   id: string;
   worker_id: string;
   owner: UserRef;
   name: string;
   command: string;
   cwd: string | null;
-  gpu_count: number;
   gpu_indices: number[];
   state: JobState;
   queue_position: number | null;
@@ -187,13 +206,12 @@ export interface JobLogs {
   next_offset: number;
 }
 
-export interface QueueEntry {
+export interface QueueEntry extends JobNeeds {
   job_id: string;
   /** Null for active (starting/running/stopping) jobs. */
   position: number | null;
   owner: { username: string };
   name: string;
-  gpu_count: number;
   expected_seconds: number | null;
   eta_start: number | null;
   state: JobState;

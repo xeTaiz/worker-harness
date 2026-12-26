@@ -3,7 +3,7 @@ import { query } from "./lib/api.js";
 import { badge, button, copyBlock, copyText, field, form, h, muted, section, showNotice, table } from "./lib/dom.js";
 import { formatDuration, formatTimestamp, nowSeconds, relativeTime } from "./lib/format.js";
 import {
-  forceUpdateWarning, installTokenView, isStoppable, jobOutcome, jobRuntime, jobStateText, jobTone,
+  forceUpdateWarning, installTokenView, isStoppable, jobNeeds, jobOutcome, jobRuntime, jobStateText, jobTone,
   manualSetupCommands, notebookCommand, partitionJobs, setupTokenView, stateLabel, updateAllNotice, workerCard,
 } from "./lib/models.js";
 import { mountBoard } from "./lib/board-view.js";
@@ -60,6 +60,7 @@ function mountJob({ api, view, arg, isCurrent }) {
       h("p", {}, badge(jobStateText(job), jobTone(job.state)), ` ${jobOutcome(job)}`),
       table(["Field", "Value"], [
         ["Worker", job.worker_id], ["GPUs", `${job.gpu_count} ${job.gpu_indices?.length ? `(${job.gpu_indices.join(",")})` : ""}`],
+        ...jobNeeds(job),
         ["Queue position", job.queue_position == null ? "—" : String(job.queue_position)],
         ["Expected", job.expected_seconds == null ? "unknown" : formatDuration(job.expected_seconds)],
         ["Created", formatTimestamp(job.created_at)], ["Started", formatTimestamp(job.started_at)],

@@ -318,7 +318,7 @@ test("MCP: when the event stream has ended for good, `run` recommends `wh wait`"
   const client = new Client({ name: "test", version: "1" });
   await client.connect(clientSide);
   await ended.promise;
-  const run = (extra: object = {}) => client.callTool({ name: "wh_dispatch", arguments: { action: "run", worker: "w-1", name: "n", command: "x", ...extra } });
+  const run = (extra: object = {}) => client.callTool({ name: "wh_dispatch", arguments: { action: "run", worker: "w-1", name: "n", command: "x", min_ram_gb: 1, min_cpus: 1, ...extra } });
   expect(JSON.stringify(await run())).toContain("This session receives no events. Wait for its end with `wh wait j-1`");
   expect(await run({ notify: "x" })).toMatchObject({ isError: true });
   await running.close();

@@ -277,8 +277,10 @@ worker installer. The token is single use and valid for one hour.
   (or `git pull` and `up -d --build` when building locally).
 - Production (worker-harness.d0me.xyz) does not use the in-repo layout above, see
   "Production updates".
-- Upgrade from a version with public tunnels: once this version is deployed, the
-  wildcard DNS record `*.t.<domain>` and the SWAG tunnel block can be removed.
+- Upgrade from a version with public tunnels: remove the SWAG tunnel block (the
+  second `server` block for `*.t.<domain>`) and reload nginx before you update the
+  orchestrator. That block has no Authelia, and it would lead to the control app
+  afterwards. The wildcard DNS record `*.t.<domain>` can be removed at any time after.
 - Backup: volumes `worker-harness_wh-data` (SQLite) and
   `worker-harness_tailscale-state` (node identity).
 - Lost Tailnet identity: create a new orchestrator pre-auth key (step 2),

@@ -2,6 +2,7 @@
 // Times are Unix seconds; geometry is in fractions of one 24 h day row so the DOM
 // only multiplies by the lane width.
 import { formatDuration } from "./format.js";
+import { jobNeeds } from "./models.js";
 
 export const DAY = 86400;
 export const MAX_DAYS = 7;
@@ -247,6 +248,7 @@ export function jobDetails(job, now) {
     ["Priority", job.priority],
     ["State", String(job.state).replaceAll("_", " ") + (job.queue_position != null ? ` (#${job.queue_position})` : "")],
     ["GPUs", `${job.gpu_count}${job.gpu_indices?.length ? ` (${job.gpu_indices.join(", ")})` : ""}`],
+    ...jobNeeds(job),
     [isActiveJob(job) ? "Started" : "Projected start", `${approx(job.start_assumed)}${formatClock(job.start, now)}`],
     [isActiveJob(job) ? "Expected finish" : "Projected end", `${approx(job.end_assumed)}${formatClock(job.end, now)}`],
     ["Expected duration", expected],

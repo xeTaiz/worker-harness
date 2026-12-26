@@ -24,6 +24,7 @@ from ..repos import worker_updates as updates_repo
 from ..repos import workers as workers_repo
 from . import board_projection as projection
 from . import dispatch, gpu_eligibility
+from . import jobs as jobs_service
 from . import workers as workers_service
 
 PREVIEW_TTL_SECONDS = 60.0
@@ -44,10 +45,8 @@ class Snapshot:
 
     def project(self, now: float, order: list[Row] | None = None) -> dict[str, projection.Placement]:
         """Placements of the active jobs and of ``order`` (default: the current queue)."""
-        return projection.project(now, self.resources, self.running, _pending(self.queued if order is None else order))
-
-def _pending(rows: list[Row]) -> list[projection.PendingRequest]:
-    return [projection.PendingRequest(row["id"], row["gpu_count"], row["expected_seconds"]) for row in rows]
+        pending = projection.pending_requests(self.queued if order is None else order)
+        return projection.project(now, self.resources, self.running, pending)
 
 async def snapshot(conn: Conn, worker: Row) -> Snapshot:
     jobs = await jobs_repo.list_worker_jobs(conn, worker["id"], BOARD_STATES)
@@ -93,6 +92,7 @@ def _entry(job: Row, position: int | None, eta: float | None, eta_assumed: bool,
         "owner": {"username": job["owner_username"]},
         "name": job["name"],
         "gpu_count": job["gpu_count"],
+        **jobs_service.resource_view(job),
         "expected_seconds": job["expected_seconds"],
         "eta_start": eta,
         "eta_assumed": eta_assumed,
@@ -179,6 +179,7 @@ def _board_job(job: Row, placement: projection.Placement, delays: list[Row], vie
         "name": job["name"],
         "priority": job["priority"],
         "gpu_count": job["gpu_count"],
+        **jobs_service.resource_view(job),
         "gpu_indices": list(placement.gpu_indices),
         "state": job["state"],
         "queue_position": job["queue_position"],
@@ -207,7 +208,7 @@ async def job_board(deps: Deps, principal: Principal | None) -> dict[str, Any]:
     workers = []
     for worker, snap in zip(listed, snaps, strict=True):
         placements = snap.project(now)
-        pending = _pending(snap.queued)
+        pending = projection.pending_requests(snap.queued)
         gpus = [_gpu_entry(now, gpu, snap, pending) for gpu in worker["gpus"] if isinstance(gpu.get("index"), int)]
         workers.append({
             "id": worker["id"],

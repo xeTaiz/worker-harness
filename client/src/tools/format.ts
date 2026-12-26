@@ -4,6 +4,7 @@ import { isThisMachine } from "../machine.ts";
 import { shellQuote } from "../slurm/ssh.ts";
 import type {
   JobLogs,
+  JobNeeds,
   JobView,
   LeaseView,
   LocalVolume,
@@ -150,15 +151,29 @@ export function formatStorages(storages: StorageView[]): string {
   return storages.map((storage) => `${storage.name} id=${storage.id} at ${storage.container_path}: ${storage.description}`).join("\n");
 }
 
+function targetText({ gpus }: JobNeeds): string {
+  return gpus ? ` target=[${gpus.map((index) => (known(index) ? index : "missing")).join(",")}]` : "";
+}
+
+/** The declared minimums, or nothing when the job declares none. */
+function needsText(job: JobNeeds): string {
+  const parts: string[] = [];
+  if (known(job.min_vram_gb)) parts.push(`vram>=${job.min_vram_gb}GB`);
+  if (known(job.min_ram_gb)) parts.push(`ram>=${job.min_ram_gb}GB`);
+  if (known(job.min_cpus)) parts.push(`cpus>=${job.min_cpus}`);
+  return parts.length ? ` needs ${parts.join(" ")}` : "";
+}
+
 function jobLine(job: JobView, id: string): string {
   const gpus = job.gpu_count > 0 ? ` gpus=${job.gpu_count}${job.gpu_indices.length ? `[${job.gpu_indices.join(",")}]` : ""}` : " cpu";
+  const target = job.state === "queued" ? targetText(job) : "";
   const position = job.queue_position === null ? "" : ` queue#${job.queue_position}`;
   const exit = job.exit_code === null ? "" : ` exit=${job.exit_code}`;
   const stop = job.stop_reason ? ` stop_reason=${job.stop_reason}` : "";
   const preempt = job.preemptible ? " [preemptible]" : "";
   const failure = job.failure_reason ? ` failure_reason=${job.failure_reason}` : "";
   const offline = known(job.worker_offline_since) ? ` (worker offline since ${time(job.worker_offline_since)})` : "";
-  return `${job.name} id=${id} ${job.state}${preempt}${position}${gpus} worker=${job.worker_id}${exit}${stop}${failure}${offline}`;
+  return `${job.name} id=${id} ${job.state}${preempt}${position}${gpus}${target}${needsText(job)} worker=${job.worker_id}${exit}${stop}${failure}${offline}`;
 }
 
 export function formatJob(job: JobView): string {
@@ -236,7 +251,7 @@ export function formatQueue(board: QueueBoard): string {
     const mine = entry.mine ? " (mine)" : "";
     lines.push(
       `  ${entry.position === null ? "active" : `${entry.position}.`} ${entry.name} job=${shortId(entry.job_id)} ${entry.state} by ${entry.owner.username}${mine}, ` +
-        `${entry.gpu_count} GPU, expected ${duration(entry.expected_seconds)}, eta ${time(entry.eta_start)}`,
+        `${entry.gpu_count} GPU${targetText(entry)}${needsText(entry)}, expected ${duration(entry.expected_seconds)}, eta ${time(entry.eta_start)}`,
     );
   }
   return lines.join("\n");

@@ -62,7 +62,7 @@ describe("OMP extension", () => {
 
     const listed = await host.tools.wh_read.execute("call-1", { action: "workers" }, undefined, undefined, host.context("session-A"));
     expect(listed.content[0].text).toContain("this machine");
-    await host.tools.wh_dispatch.execute("call-2", { action: "run", worker: "w-1", name: "n", command: "true" }, undefined, undefined, host.context("session-A"));
+    await host.tools.wh_dispatch.execute("call-2", { action: "run", worker: "w-1", name: "n", command: "true", min_ram_gb: 1, min_cpus: 1 }, undefined, undefined, host.context("session-A"));
     const submitted = fake.requests.find((r) => r.path === "/jobs");
     expect(submitted?.body).toMatchObject({ recipient });
     await host.handlers.session_shutdown({}, host.context("session-A"));

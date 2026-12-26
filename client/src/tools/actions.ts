@@ -8,7 +8,7 @@ import { noDirectConnectionHint, SessionForwards } from "../forward.ts";
 import { isThisMachine } from "../machine.ts";
 import { errorText } from "../ssh.ts";
 import { followJobLogs } from "../sse.ts";
-import { JOB_STATES, TERMINAL_JOB_STATES, type JobLogs, type JobState, type JobView } from "../types.ts";
+import { JOB_STATES, TERMINAL_JOB_STATES, type JobLogs, type JobMinimums, type JobState, type JobUpdate, type JobView } from "../types.ts";
 import { resolveWorker } from "../workers.ts";
 import * as format from "./format.ts";
 import type { JsonSchemaProperty } from "./schema.ts";
@@ -22,7 +22,15 @@ const p = {
   job_id: { type: "string", minLength: 1, description: "Job ID, or a unique prefix of at least 8 characters" },
   name: { type: "string", minLength: 1, description: "Job, tunnel or lease name" },
   command: { type: "string", minLength: 1, description: "Shell command run by the job supervisor on the worker" },
-  gpu_count: { type: "integer", minimum: 0, description: "GPUs requested; 0 starts immediately, >0 enters the worker's GPU FIFO" },
+  gpu_count: { type: "integer", minimum: 0, description: "Number of GPUs, any cards, lowest free index first; 0 starts immediately, >0 enters the worker's GPU queue. Omit it when you set gpus" },
+  gpus: {
+    type: "array",
+    items: { type: "integer", minimum: 0 },
+    description: "Exact cards by the GPU index shown in `wh_read workers` with worker, e.g. [1] or [0, 1]; the first listed one is cuda:0. Use it on workers with different cards. For move, an empty list returns the job to any cards",
+  },
+  min_vram_gb: { type: "number", description: "Minimum VRAM per GPU in GB (> 0) that the job needs; only for jobs with GPUs. Information for other agents, enforces nothing" },
+  min_ram_gb: { type: "number", description: "Minimum RAM in GB (> 0) that the job needs. Information for other agents, enforces nothing" },
+  min_cpus: { type: "number", description: "Minimum CPU cores (> 0) that the job needs. Information for other agents, enforces nothing" },
   cwd: { type: "string", description: "Working directory on the worker", "x-omp-path": false },
   expected_seconds: { type: "integer", minimum: 1, description: "Expected runtime in seconds (scheduling estimate only)" },
   priority: { type: "string", description: 'Priority metadata (default "normal"); never reorders the queue' },
@@ -61,6 +69,10 @@ function num(params: Params, key: string): number | undefined {
 function strList(params: Params, key: string): string[] | undefined {
   const value = params[key];
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : undefined;
+}
+function numList(params: Params, key: string): number[] | undefined {
+  const value = params[key];
+  return Array.isArray(value) ? value.filter((item): item is number => typeof item === "number") : undefined;
 }
 function need<T>(value: T | undefined, key: string): T {
   if (value === undefined) throw new Error(`missing required parameter ${key}`);
@@ -168,15 +180,44 @@ function announce(job: JobView, pattern: string | undefined, context: DispatchCo
   return lines.join("\n");
 }
 
+const MINIMUMS_NOTE = "The minimums are your estimate for others who read the queue, they enforce nothing.";
+
+function minimums(params: Params): { [K in keyof JobMinimums]?: number } {
+  const values = { min_vram_gb: num(params, "min_vram_gb"), min_ram_gb: num(params, "min_ram_gb"), min_cpus: num(params, "min_cpus") };
+  for (const [key, value] of Object.entries(values)) if (value !== undefined && value <= 0) throw new Error(`${key} must be > 0`);
+  return values;
+}
+
+/** The API keeps the minimums optional; agents must state them for every job. */
+function runNeeds(params: Params) {
+  const gpus = numList(params, "gpus");
+  const gpuCount = num(params, "gpu_count");
+  if (gpus?.length === 0) throw new Error("gpus must name at least one card; omit it for any cards or for a job without GPUs");
+  const usesGpus = gpus !== undefined || (gpuCount ?? 0) > 0;
+  const declared = minimums(params);
+  const required: (keyof JobMinimums)[] = usesGpus ? ["min_vram_gb", "min_ram_gb", "min_cpus"] : ["min_ram_gb", "min_cpus"];
+  const missing = required.filter((key) => declared[key] === undefined);
+  if (missing.length) throw new Error(`run: missing ${missing.join(", ")}. ${MINIMUMS_NOTE}`);
+  if (!usesGpus && declared.min_vram_gb !== undefined) throw new Error("run: min_vram_gb is only for jobs with GPUs; set gpus or gpu_count, or omit it");
+  return { gpu_count: gpuCount, gpus, ...declared };
+}
+
 /** Edits the given fields, then previews the move and, with `confirm`, commits it. */
 async function moveJob(api: WhApi, params: Params): Promise<DispatchResult> {
   const jobId = need(str(params, "job_id"), "job_id");
   const toPosition = num(params, "to_position");
   const confirm = params.confirm === true;
-  const fields = { name: str(params, "name"), expected_seconds: num(params, "expected_seconds"), priority: str(params, "priority") };
+  const gpus = numList(params, "gpus");
+  const fields: JobUpdate = {
+    name: str(params, "name"),
+    expected_seconds: num(params, "expected_seconds"),
+    priority: str(params, "priority"),
+    gpus: gpus?.length === 0 ? null : gpus,
+    ...minimums(params),
+  };
   const edits = Object.values(fields).some((value) => value !== undefined);
   if (confirm && toPosition === undefined) throw new Error("confirm requires to_position");
-  if (!edits && toPosition === undefined) throw new Error("move requires at least one of to_position, name, expected_seconds, priority");
+  if (!edits && toPosition === undefined) throw new Error("move requires at least one of to_position, name, expected_seconds, priority, gpus, min_vram_gb, min_ram_gb, min_cpus");
 
   const job: JobView = edits ? await api.updateJob(jobId, fields) : await api.getJob(jobId);
   const updated = edits ? `Updated: ${format.formatJob(job)}` : "";
@@ -246,7 +287,7 @@ export function createToolRegistry(api: WhApi, localHash: string | null, forward
   read(
     "workers",
     action(
-      "Workers you can use (kind, group, health, GPUs, CPU, RAM), your groups' storages and your leases; `this machine` marks your local personal worker. With worker: per-GPU, storage and lease detail plus its GPU queue with ETAs.",
+      "Workers you can use (kind, group, health, GPUs, CPU, RAM), your groups' storages and your leases; `this machine` marks your local personal worker. With worker: per-GPU, storage and lease detail plus its GPU queue with ETAs, target cards and declared minimums of every job.",
       { worker: p.worker },
       [],
       async (params) => {
@@ -270,12 +311,16 @@ export function createToolRegistry(api: WhApi, localHash: string | null, forward
   dispatch(
     "run",
     action(
-      "Start a job on a worker. gpu_count 0 starts immediately; >0 queues FIFO for GPUs. Pool workers require `storages` and run preemptible sandboxed jobs with no network access (must checkpoint to /data/<storage> on SIGTERM within 60 s). Do not poll afterwards: the end of the job is reported to this session by itself, with exit code and last log lines. Set `notify` to be told about a log line, for example the first epoch or an error. `wh wait <job_id>...` in your shell blocks until the jobs end and returns 0 only if all of them succeeded. `uv` caches are local. Virtual environments cannot live on /data, set UV_PROJECT_ENVIRONMENT to a local path.",
+      "Start a job on a worker. Without GPUs it starts immediately, with GPUs it enters the worker's queue. `gpu_count` means any cards, lowest free index first. `gpus` picks exact cards by the index shown in `wh_read workers` with worker, and the first listed one is cuda:0; use it on workers with different cards. Queued jobs for different cards can pass each other. Always state min_ram_gb and min_cpus, and min_vram_gb (per GPU) for a job with GPUs: they are your estimate, shown in the queue as information for other agents, and enforce nothing. Pool workers require `storages` and run preemptible sandboxed jobs with no network access (must checkpoint to /data/<storage> on SIGTERM within 60 s). Do not poll afterwards: the end of the job is reported to this session by itself, with exit code and last log lines. Set `notify` to be told about a log line, for example the first epoch or an error. `wh wait <job_id>...` in your shell blocks until the jobs end and returns 0 only if all of them succeeded. `uv` caches are local. Virtual environments cannot live on /data, set UV_PROJECT_ENVIRONMENT to a local path.",
       {
         worker: p.worker,
         name: p.name,
         command: p.command,
         gpu_count: p.gpu_count,
+        gpus: p.gpus,
+        min_vram_gb: p.min_vram_gb,
+        min_ram_gb: p.min_ram_gb,
+        min_cpus: p.min_cpus,
         cwd: p.cwd,
         expected_seconds: p.expected_seconds,
         priority: p.priority,
@@ -287,11 +332,12 @@ export function createToolRegistry(api: WhApi, localHash: string | null, forward
       async (params, context) => {
         const pattern = str(params, "notify");
         if (pattern !== undefined) checkNotify(pattern, context);
+        const needs = runNeeds(params);
         const job = await api.createJob({
           worker_id: await workerId(params),
           name: need(str(params, "name"), "name"),
           command: need(str(params, "command"), "command"),
-          gpu_count: num(params, "gpu_count"),
+          ...needs,
           cwd: str(params, "cwd"),
           expected_seconds: num(params, "expected_seconds"),
           priority: str(params, "priority"),
@@ -310,8 +356,19 @@ export function createToolRegistry(api: WhApi, localHash: string | null, forward
   dispatch(
     "move",
     action(
-      "Change your queued job: edit name, expected_seconds or priority, and/or move it to to_position. A move is only previewed (shows the delay imposed on others) unless confirm is true.",
-      { job_id: p.job_id, to_position: p.to_position, confirm: p.confirm, name: p.name, expected_seconds: p.expected_seconds, priority: p.priority },
+      "Change your own job: edit name, expected_seconds, priority, gpus, min_vram_gb, min_ram_gb or min_cpus, and/or move it to to_position in the queue. `gpus` works only while the job is queued: new target cards move it to the end of the queue, and an empty list returns it to any cards. With to_position, the edit runs first. A move is only previewed (shows the delay imposed on others) unless confirm is true.",
+      {
+        job_id: p.job_id,
+        to_position: p.to_position,
+        confirm: p.confirm,
+        name: p.name,
+        expected_seconds: p.expected_seconds,
+        priority: p.priority,
+        gpus: p.gpus,
+        min_vram_gb: p.min_vram_gb,
+        min_ram_gb: p.min_ram_gb,
+        min_cpus: p.min_cpus,
+      },
       ["job_id"],
       (params) => moveJob(api, params),
     ),

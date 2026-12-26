@@ -98,7 +98,7 @@ test("stdio server lists both tools, executes a call and pushes events as channe
     expect(channel?.params).toMatchObject({ meta: { event_id: "4", event_type: "job_finished", job_id: "j-1" } });
     expect(fake.requests.filter((r) => r.path === "/workers")).toHaveLength(1);
 
-    const submitted = CallToolResultSchema.parse(await request("tools/call", { name: "wh_dispatch", arguments: { action: "run", worker: "w-1", name: "train", command: "x", notify: "epoch 2" } }));
+    const submitted = CallToolResultSchema.parse(await request("tools/call", { name: "wh_dispatch", arguments: { action: "run", worker: "w-1", name: "train", command: "x", min_ram_gb: 1, min_cpus: 1, notify: "epoch 2" } }));
     expect(JSON.stringify(submitted.content)).toContain("reported to this session by itself, do not poll");
     await matched.promise;
     expect(notifications.at(-1)?.params).toMatchObject({ content: expect.stringContaining('"epoch 2"'), meta: { event_type: "log_match", job_id: "j-1" } });

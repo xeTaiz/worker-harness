@@ -215,3 +215,31 @@ async def test_v9_moves_the_tunnel_port_to_the_notebook(tmp_path: Path) -> None:
         assert (await db.fetchone("SELECT job_id FROM notebooks WHERE id='n1'"))["job_id"] is None
     finally:
         await db.close()
+
+async def test_v10_keeps_jobs_as_any_gpu_jobs_without_minimums(tmp_path: Path) -> None:
+    path = tmp_path / "wh.sqlite"
+    connection = sqlite3.connect(path)
+    for step in STEPS[:9]:
+        connection.executescript(step.SQL)
+    connection.executescript("""
+        PRAGMA user_version = 9;
+        INSERT INTO users (id, username, display_name, created_at, updated_at)
+        VALUES ('u1', 'alice', 'Alice', 1, 1);
+        INSERT INTO worker_groups (id, name, kind, tailnet_tag, created_at)
+        VALUES ('g1', 'shared', 'shared', 'tag:wh-worker-shared', 1);
+        INSERT INTO workers (id, name, kind, group_id, created_at) VALUES ('w1', 'w', 'shared', 'g1', 1);
+        INSERT INTO jobs (id, owner_user_id, actor_id, worker_id, worker_name, name, command, gpu_count,
+                          gpu_indices, state, queue_position, created_at)
+        VALUES ('j1', 'u1', 'api_key:k', 'w1', 'w', 'train', 'true', 2, '[0, 1]', 'running', NULL, 1),
+               ('j2', 'u1', 'api_key:k', 'w1', 'w', 'next', 'true', 1, '[]', 'queued', 1, 2);
+    """)
+    connection.row_factory = sqlite3.Row
+    before = [dict(row) for row in connection.execute("SELECT * FROM jobs ORDER BY id")]
+    connection.close()
+    db = await Database.open(path)
+    try:
+        assert await db.user_version() == LATEST_VERSION
+        added = {"target_gpu_uuids": None, "min_vram_gb": None, "min_ram_gb": None, "min_cpus": None}
+        assert await db.fetchall("SELECT * FROM jobs ORDER BY id") == [{**row, **added} for row in before]
+    finally:
+        await db.close()

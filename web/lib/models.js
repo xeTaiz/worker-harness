@@ -196,6 +196,18 @@ export function partitionJobs(jobs) {
   return { live, done };
 }
 
+/** Target cards and declared minimums as [label, value] pairs; nothing for what the job does not declare. */
+export function jobNeeds(job) {
+  const rows = [];
+  if (job.gpus) rows.push(["Target GPUs", job.gpus.map((index) => index ?? "missing").join(", ")]);
+  const minimums = [];
+  if (job.min_vram_gb != null) minimums.push(`${job.min_vram_gb} GB VRAM per GPU`);
+  if (job.min_ram_gb != null) minimums.push(`${job.min_ram_gb} GB RAM`);
+  if (job.min_cpus != null) minimums.push(`${job.min_cpus} CPUs`);
+  if (minimums.length) rows.push(["Declared minimums", minimums.join(", ")]);
+  return rows;
+}
+
 /** Exit summary for finished jobs. */
 export function jobOutcome(job) {
   if (job.stop_reason) return `stopped: ${job.stop_reason}`;

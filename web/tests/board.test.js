@@ -335,6 +335,19 @@ describe("delay and preview", () => {
     expect(details[""]).toBe("bob: 1 move, +1m");
   });
 
+  test("job details show target cards and declared minimums only when set", () => {
+    const shown = Object.fromEntries(jobDetails(job({ gpu_count: 2, gpus: [1, null], min_vram_gb: 40, min_ram_gb: 64, min_cpus: 8 }), T0));
+    expect(shown["Target GPUs"]).toBe("1, missing");
+    expect(shown["Declared minimums"]).toBe("40 GB VRAM per GPU, 64 GB RAM, 8 CPUs");
+    const partial = Object.fromEntries(jobDetails(job({ gpus: null, min_vram_gb: null, min_ram_gb: 1.5, min_cpus: null }), T0));
+    expect(partial["Declared minimums"]).toBe("1.5 GB RAM");
+    for (const empty of [job(), job({ gpus: null, min_vram_gb: null, min_ram_gb: null, min_cpus: null })]) {
+      const labels = jobDetails(empty, T0).map(([label]) => label);
+      expect(labels).not.toContain("Target GPUs");
+      expect(labels).not.toContain("Declared minimums");
+    }
+  });
+
   test("preview impacts split into others, mine and earlier", () => {
     const preview = { impacts: [
       { job_id: "a", owner: { username: "bob" }, delay_seconds: 600 },

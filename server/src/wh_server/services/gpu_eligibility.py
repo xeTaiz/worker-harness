@@ -70,3 +70,11 @@ def uuid_by_index(worker_row: Row) -> dict[int, str]:
         for gpu in worker_row["gpus"]
         if isinstance(gpu.get("index"), int) and isinstance(gpu.get("uuid"), str) and gpu["uuid"]
     }
+
+def target_indices(job: Row) -> list[int | None] | None:
+    """Current indices of the GPUs that a job targets, in its order (``None``: the worker no
+    longer reports that GPU), or ``None`` for a job that takes any GPUs."""
+    if job["target_gpu_uuids"] is None:
+        return None
+    index_by_uuid = {uuid: index for index, uuid in uuid_by_index({"gpus": job["worker_gpus"]}).items()}
+    return [index_by_uuid.get(uuid) for uuid in job["target_gpu_uuids"]]

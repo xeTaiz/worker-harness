@@ -3,8 +3,8 @@
 Every state change goes through a guarded ``repos.jobs.transition`` in one
 transaction with its event, so a lost race (a concurrent stop, a reconcile
 pass) never double-applies. GPU claims are serialized per worker by an
-in-process lock; the FIFO head blocks every later queued GPU job until enough of
-the worker's GPUs are usable (``gpu_eligibility``: known idle, not claimed by a
+in-process lock and follow the queue rule (``board_projection.claims``) on the
+worker's usable GPUs (``gpu_eligibility``: known idle, not claimed by a
 ``starting``/``running``/``stopping`` job). Jobs see their GPUs by device UUID.
 While an image update of the worker is pending, no job is claimed.
 
@@ -42,6 +42,7 @@ from ..repos import jobs as jobs_repo
 from ..repos import queue as queue_repo
 from ..repos import worker_updates as updates_repo
 from ..repos import workers as workers_repo
+from . import board_projection as projection
 from . import gpu_eligibility, runner_staging
 from . import workers as workers_service
 
@@ -58,6 +59,7 @@ LAUNCH_WAIT_SECONDS = 20
 NOT_LAUNCHED = "not launched yet"
 STOPPED_UNLAUNCHED = "stopped before it was launched"
 GPU_TAKEN = "the paired worker took a GPU of the job"
+GPUS_RENUMBERED = "the worker numbers its GPUs differently since the job got them"
 
 log = logging.getLogger(__name__)
 
@@ -327,12 +329,12 @@ def keep_launch_attempts(deps: Deps, job_ids: set[str]) -> None:
     for job_id in attempts.keys() - job_ids:
         del attempts[job_id]
 
-async def _requeue(tx: Transaction, job: Row) -> None:
+async def _requeue(tx: Transaction, job: Row, reason: str) -> None:
     """Give up the claim of a job that is provably not launched. It returns to the front of the
     queue, behind older jobs that returned before (queued jobs have a ``launch_error`` only then)."""
     queued = await jobs_repo.list_worker_jobs(tx, job["worker_id"], ("queued",))
     if not await jobs_repo.transition(tx, job["id"], from_states=("starting",), fields={
-        "state": "queued", "gpu_indices": [], "launch_error": GPU_TAKEN,
+        "state": "queued", "gpu_indices": [], "launch_error": reason,
     }):
         return
     returned = takewhile(
@@ -342,7 +344,7 @@ async def _requeue(tx: Transaction, job: Row) -> None:
     order.insert(len(list(returned)), job["id"])
     await jobs_repo.set_queue_positions(tx, job["worker_id"], order)
     await queue_repo.bump_revision(tx, job["worker_id"])
-    log.info("job %s is queued again: %s", job["id"], GPU_TAKEN)
+    log.info("job %s is queued again: %s", job["id"], reason)
 
 async def _launch(deps: Deps, job_id: str) -> None:
     """Write the job directory and ``launch`` it, if the job is still claimed and not launched.
@@ -356,7 +358,8 @@ async def _launch(deps: Deps, job_id: str) -> None:
     job. The reconciler launches the job after the update.
 
     Claims of an offline worker do not count for the paired worker (personal <-> pool), so that one
-    may have claimed the job's GPUs meanwhile. The job then waits for them in the queue again.
+    may have claimed the job's GPUs meanwhile. The job then waits for them in the queue again. So
+    does a job for exact GPUs when its claimed indices no longer name these GPUs.
     """
     job = await jobs_repo.get_job(deps.db, job_id)
     if job is None or job["launch_error"] is None:
@@ -374,6 +377,11 @@ async def _launch(deps: Deps, job_id: str) -> None:
         await fail_job(deps, job, "worker has no transport address")
         return
     gpu_uuids = await _claimed_gpu_uuids(deps, job)
+    if job["target_gpu_uuids"] is not None and gpu_uuids != job["target_gpu_uuids"]:
+        async with deps.db.transaction() as tx:
+            await _requeue(tx, job, GPUS_RENUMBERED)
+        await end_unlaunched(deps, job)
+        return
     if isinstance(gpu_uuids, str):
         await fail_job(deps, job, gpu_uuids)
         return
@@ -402,7 +410,7 @@ async def _launch(deps: Deps, job_id: str) -> None:
                 )
             else:
                 claimed = False
-                await _requeue(tx, job)
+                await _requeue(tx, job, GPU_TAKEN)
         if not claimed:  # queued again or stopped meanwhile
             await end_unlaunched(deps, job)
             return
@@ -488,12 +496,11 @@ async def _paired_personal_has_queued_gpu_job(conn: Conn, pool_worker: Row) -> b
 
 
 async def _claim_heads(deps: Deps, worker_id: str) -> list[str]:
-    """Move FIFO heads that fit into ``starting`` with their GPU indices, in one transaction.
+    """Move the queued jobs that the queue rule starts now into ``starting`` with their GPU indices,
+    in one transaction.
 
-    CPU jobs are queued only by an update or a paused pool worker. They need no GPU, so a waiting
-    GPU job does not hold them back.
+    CPU jobs are queued only by an update or a paused pool worker.
     """
-    claimed: list[str] = []
     async with deps.db.transaction() as tx:
         worker_row = await queue_repo.get_worker_row(tx, worker_id)
         if worker_row is None or worker_row["status"] == "offline":
@@ -508,25 +515,20 @@ async def _claim_heads(deps: Deps, worker_id: str) -> list[str]:
                 return []
             if await _paired_personal_has_queued_gpu_job(tx, worker_row):
                 return []
-        free = await usable_gpu_indices(tx, worker_row)
         queued = await jobs_repo.list_worker_jobs(tx, worker_id, ("queued",))
-        remaining: list[str] = []
-        gpu_blocked = False
-        for job in queued:
-            if job["gpu_count"] > 0 and (gpu_blocked or job["gpu_count"] > len(free)):
-                gpu_blocked = True
-                remaining.append(job["id"])
-                continue
-            indices, free = free[: job["gpu_count"]], free[job["gpu_count"]:]
-            await jobs_repo.transition(tx, job["id"], from_states=("queued",), fields={
+        claims = projection.claims(
+            await usable_gpu_indices(tx, worker_row), projection.pending_requests(queued)
+        )
+        for job_id, indices in claims.items():
+            await jobs_repo.transition(tx, job_id, from_states=("queued",), fields={
                 "state": "starting", "gpu_indices": indices, "queue_position": None, "gpu_idle_since": None,
                 "launch_error": NOT_LAUNCHED,
             })
-            claimed.append(job["id"])
-        if claimed:
+        if claims:
+            remaining = [job["id"] for job in queued if job["id"] not in claims]
             await jobs_repo.set_queue_positions(tx, worker_id, remaining)
             await queue_repo.bump_revision(tx, worker_id)
-    return claimed
+    return list(claims)
 
 async def _launch_in_slot(deps: Deps, worker_id: str, job_id: str) -> None:
     slots = _state(deps).launch_slots.setdefault(worker_id, asyncio.Semaphore(LAUNCH_CONCURRENCY))

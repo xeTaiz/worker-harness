@@ -51,7 +51,7 @@ describe("pool worker formatting and actions", () => {
     const job: JobView = {
       id: "j1", worker_id: "pool-1", owner: { id: "u1", username: "bob" },
       name: "train", command: "python train.py", cwd: "/data/datasets",
-      gpu_count: 1, gpu_indices: [0], state: "failed", queue_position: null,
+      gpu_count: 1, gpus: null, min_vram_gb: null, min_ram_gb: null, min_cpus: null, gpu_indices: [0], state: "failed", queue_position: null,
       priority: "normal", expected_seconds: null, submission_key: null,
       created_at: 1, started_at: 2, finished_at: 3, exit_code: null,
       stop_reason: null, preemptible: true, storages: ["datasets"],

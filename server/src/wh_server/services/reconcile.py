@@ -12,8 +12,9 @@
   the worker returns. The worker of a finished lease cannot return: its jobs end.
 * GPU idle handoff (ARCHITECTURE §9), ``shared`` workers only: a running GPU
   job whose GPUs all report valid telemetry with no workload process and 0 %
-  utilization is idle; idle for ``GPU_IDLE_SECONDS`` while a GPU job is queued
-  on the same worker, it is stopped with reason ``gpu_idle_timeout``.
+  utilization is idle; idle for ``GPU_IDLE_SECONDS`` while a GPU job that could use
+  one of its GPUs is queued on the same worker, it is stopped with reason
+  ``gpu_idle_timeout``.
 * Workers with queued or waiting jobs are dispatched (covers missed triggers).
 * While an image update holds a worker's queue, that queue ends no other job: the
   queued jobs could not use the GPUs that would be freed.
@@ -171,55 +172,64 @@ async def preempt_pool_worker(
 async def preempt_for_personal_worker(
     deps: Deps, personal_worker: Row, queued: list[Row], *, wait: bool = True
 ) -> int:
-    """If a personal worker's head GPU job needs GPUs currently held by a paired pool worker,
-    preempt just enough pool jobs concurrently to free them."""
+    """Preempt the pool jobs whose GPUs the waiting jobs of a personal worker need to start.
+
+    Follows the queue rule (``board_projection.claims``). A job for exact GPUs preempts only the pool
+    jobs on these GPUs, and only if it can start then. The first job for any GPUs preempts just
+    enough pool jobs on GPUs that no job ahead of it waits for. Jobs behind it are left to a later pass.
+    """
     if personal_worker["kind"] != "personal" or personal_worker["status"] == "offline":
         return 0
     owner_id = personal_worker.get("owner_user_id")
     machine_hash = personal_worker.get("machine_id_hash")
-    if not owner_id or not machine_hash or not queued:
-        return 0
-    head = queued[0]
-    if head["gpu_count"] <= 0:
-        return 0
-    free = await dispatch.usable_gpu_indices(deps.db, personal_worker)
-    needed = head["gpu_count"] - len(free)
-    if needed <= 0:
+    waiting = [job for job in queued if job["gpu_count"] > 0]
+    if not owner_id or not machine_hash or not waiting:
         return 0
     paired_pools = await workers_repo.find_paired_pool_workers(deps.db, owner_id, machine_hash)
     if not paired_pools:
         return 0
-    personal_allocated = await jobs_repo.allocated_gpus(deps.db, personal_worker["id"])
-    personal_uuids = set(gpu_eligibility.uuid_by_index(personal_worker).values())
-    personal_busy_uuids = {
-        gpu["uuid"]
-        for gpu in personal_worker["gpus"]
-        if gpu.get("index") in personal_allocated and gpu.get("uuid")
-    }
-    candidate_uuids = personal_uuids - personal_busy_uuids
-    to_stop: list[Row] = []
-    freed = 0
+    uuids = gpu_eligibility.uuid_by_index(personal_worker)
+    free = {uuids[index] for index in await dispatch.usable_gpu_indices(deps.db, personal_worker)}
+    allocated = await jobs_repo.allocated_gpus(deps.db, personal_worker["id"])
+    candidates = {uuid for index, uuid in uuids.items() if index not in allocated}
+    pool_jobs: list[tuple[Row, set[str]]] = []  # each with its GPUs that stopping it would free
     for pool_worker in paired_pools:
-        pool_uuids_by_idx = gpu_eligibility.uuid_by_index(pool_worker)
-        active = await jobs_repo.list_worker_jobs(deps.db, pool_worker["id"], jobs_repo.ACTIVE_STATES)
-        for job in active:
-            if freed >= needed:
-                break
-            job_uuids = {pool_uuids_by_idx[i] for i in job["gpu_indices"] if i in pool_uuids_by_idx}
-            overlap = job_uuids & candidate_uuids
-            if not overlap:
-                continue
-            if job["state"] == "stopping":
-                # Already stopping (probe_job handles overdue re-issue); still counts as freeing GPUs.
-                freed += len(overlap)
-                continue
-            if await dispatch.mark_stopping(
-                deps, job, "preempted",
-                grace=dispatch.PREEMPT_GRACE_SECONDS,
-                preempt_reason="owner_job_queued",
-            ):
-                to_stop.append(job)
-            freed += len(overlap)
+        pool_uuids = gpu_eligibility.uuid_by_index(pool_worker)
+        for job in await jobs_repo.list_worker_jobs(deps.db, pool_worker["id"], jobs_repo.ACTIVE_STATES):
+            held = {pool_uuids[index] for index in job["gpu_indices"] if index in pool_uuids} & candidates
+            if held:
+                pool_jobs.append((job, held))
+
+    preempted: dict[str, Row] = {}
+    reserved: set[str] = set()  # GPUs of the jobs ahead
+    for waiting_job in waiting:
+        if waiting_job["target_gpu_uuids"] is None:
+            needed = waiting_job["gpu_count"] - len(free - reserved)
+            if reserved and needed > len(set().union(*(held for _, held in pool_jobs)) - reserved):
+                break  # it waits for a job ahead of it, whatever the pool jobs do
+            # First the jobs that end anyway for a job ahead: they may free more GPUs than it needs.
+            for job, held in sorted(pool_jobs, key=lambda entry: entry[0]["id"] not in preempted):
+                if needed <= 0:
+                    break
+                if held - reserved:
+                    preempted[job["id"]] = job
+                    needed -= len(held - reserved)
+            break
+        targets = set(waiting_job["target_gpu_uuids"])
+        holders = [(job, held) for job, held in pool_jobs if held & targets]
+        if not targets & reserved and targets <= free.union(*(held for _, held in holders)):
+            preempted.update((job["id"], job) for job, _ in holders)
+        reserved |= targets
+
+    to_stop = [
+        job for job in preempted.values()
+        # A stopping job frees its GPUs already (probe_job handles overdue re-issue).
+        if job["state"] != "stopping" and await dispatch.mark_stopping(
+            deps, job, "preempted",
+            grace=dispatch.PREEMPT_GRACE_SECONDS,
+            preempt_reason="owner_job_queued",
+        )
+    ]
     await _run_preempt_stops(deps, to_stop, grace=dispatch.PREEMPT_GRACE_SECONDS, wait=wait)
     return len(to_stop)
 
@@ -243,7 +253,7 @@ async def idle_handoff(deps: Deps, worker: Row, active: list[Row], queued: list[
     if worker["kind"] != "shared" or worker["status"] == "offline":
         return
     now = deps.clock()
-    gpu_waiting = any(job["gpu_count"] > 0 for job in queued)
+    waiting = [gpu_eligibility.target_indices(job) for job in queued if job["gpu_count"] > 0]
     for job in active:
         if job["state"] != "running" or job["gpu_count"] == 0:
             continue
@@ -258,7 +268,9 @@ async def idle_handoff(deps: Deps, worker: Row, active: list[Row], queued: list[
         # that was already idle for 600 s yields as soon as someone queues.
         if job["gpu_idle_since"] is None:
             await jobs_repo.update_job(deps.db, job["id"], {"gpu_idle_since": now})
-        elif gpu_waiting and now - job["gpu_idle_since"] >= GPU_IDLE_SECONDS:
+        elif now - job["gpu_idle_since"] >= GPU_IDLE_SECONDS and any(
+            targets is None or not set(targets).isdisjoint(job["gpu_indices"]) for targets in waiting
+        ):
             log.info("stopping idle GPU job %s on worker %s", job["id"], worker["id"])
             await dispatch.request_stop(deps, job, GPU_IDLE_REASON)
 
