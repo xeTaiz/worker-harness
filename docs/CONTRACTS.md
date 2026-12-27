@@ -541,7 +541,10 @@ writes nothing when the policy is up to date. `wh-server sync-policy` runs
   read-only rootfs, and only declared `/data/<storage>` mounts). The pool instance gets
   `--bind /dev/full`, because `bwrap --dev` needs it and `--contain` leaves it out. Ephemeral local
   install: `systemd-run --user --unit wh-ephemeral-<lease> --property=RuntimeMaxSec=<walltime>`.
-- A reinstall creates a new worker and keeps the files of the old one: after the download it stops
+- The install command updates an existing worker in place: if the user already has a complete
+  persistent worker on the host, a persistent install runs `worker-update.sh` instead. The worker
+  keeps its id, settings and files, and the token is not redeemed. Ephemeral installs are not affected.
+- `WH_NEW_WORKER=1` creates a new worker and keeps the files of the old one: after the download it stops
   the old worker and renames its state directory to
   `~/.local/share/wh-worker/old-state/<hostname>-<time>`. Only the Tailnet identity, the SSH listener
   keys and runtime files are deleted from it. If any other file is left, also a job log, the directory

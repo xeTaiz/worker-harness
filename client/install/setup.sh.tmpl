@@ -228,7 +228,7 @@ setup_worker() {
   fi
   log "installing the personal worker"
   if bash -c "$WORKER_COMMAND" </dev/null; then
-    SUMMARY_WORKER="installed"
+    SUMMARY_WORKER="installed, or being updated if this machine already had one (details above)"
   else
     warn "the worker installation failed (the API key and clients are set up)"
     SUMMARY_WORKER="FAILED (install tokens are single use: create a new worker install command in the web UI under Get started -> advanced)"

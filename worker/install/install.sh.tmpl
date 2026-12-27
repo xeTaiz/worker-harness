@@ -6,11 +6,16 @@
 # host. Then it stops a previous worker, moves its files out of the way (users keep
 # theirs in the worker's home, so they are never deleted), installs the new files and
 # starts the worker as the current user (systemd user units).
+#
+# If this user already has a persistent worker on this host, a persistent install only
+# updates it: same id, settings and files, and the token stays unused. To replace it with
+# a new worker instead: curl -fsSL <public url>/install/<token> | WH_NEW_WORKER=1 bash
 set -euo pipefail
 umask 077
 
 PUBLIC_URL='{{PUBLIC_URL}}'
 TOKEN='{{TOKEN}}'
+KIND='{{KIND}}'
 
 log() { echo "[wh-install] $*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
@@ -45,6 +50,18 @@ on_exit() {
   [ -z "$image_download" ] || rm -rf "$image_download" "$image_download.d"
 }
 trap on_exit EXIT
+
+# The same files worker-update.sh needs. An incomplete install is installed again.
+if [ "$KIND" = persistent ] && [ "${WH_NEW_WORKER:-}" != 1 ] && [ -f "$config_dir/worker.json" ] \
+  && [ -f "$unit_dir/wh-worker.service" ] && [ -f "$image_path" ]; then
+  log "this user already has a worker on this host: updating it, its id, settings and files stay"
+  log "settings chosen for this command (group, pool) are not applied. To replace the worker with"
+  log "a new one, for example after it was removed from the server, run:"
+  log "  curl -fsSL $PUBLIC_URL/install/$TOKEN | WH_NEW_WORKER=1 bash"
+  curl -fsSL -o "$work/worker-update.sh" "$PUBLIC_URL/worker-update.sh" || die "cannot download $PUBLIC_URL/worker-update.sh"
+  bash "$work/worker-update.sh"
+  exit 0
+fi
 
 machine_hash=""
 if [ -r /etc/machine-id ]; then

@@ -198,7 +198,7 @@ function personalWorkerInstall(api) {
   syncKind();
   return h("div", {},
     h("h3", { text: "Install a personal worker" }),
-    muted("Run the command as the user that should own the worker. Only you (and admins) see personal and ephemeral workers."),
+    muted("Run the command as the user that should own the worker. If that user already has a persistent worker on the machine, the command updates it and keeps its settings. Only you (and admins) see personal and ephemeral workers."),
     form([kind, field("Token valid for (minutes)", "ttl_minutes", { type: "number", value: 60, min: 5 }), poolField, leaseFields],
       "Create install command", async (values) => {
         const body = { kind: values.kind, ttl_seconds: Math.round(Number(values.ttl_minutes) * 60) };

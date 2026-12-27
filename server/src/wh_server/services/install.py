@@ -145,10 +145,15 @@ def asset(deps: Deps, relative: Path) -> str:
 
 async def render_installer(deps: Deps, token: str) -> str:
     """The installer script for a redeemable token (does not consume it); 404 otherwise."""
-    if await tokens_repo.get_redeemable(deps.db, hash_token(token), now=deps.clock()) is None:
+    row = await tokens_repo.get_redeemable(deps.db, hash_token(token), now=deps.clock())
+    if row is None:
         raise not_found("install token")
     template = asset(deps, INSTALL_TEMPLATE)
-    return template.replace("{{PUBLIC_URL}}", deps.config.public_url).replace("{{TOKEN}}", token)
+    return (
+        template.replace("{{PUBLIC_URL}}", deps.config.public_url)
+        .replace("{{TOKEN}}", token)
+        .replace("{{KIND}}", row["kind"])
+    )
 
 async def _creator_is_active(deps: Deps, row: Row) -> bool:
     user = await users_repo.get_user(deps.db, row["created_by"])

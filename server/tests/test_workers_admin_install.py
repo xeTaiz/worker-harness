@@ -262,7 +262,7 @@ async def test_verify_without_workers_has_null_writer(
 def assets(deps: Deps) -> Path:
     root = deps.config.assets_dir / "worker"
     (root / "install").mkdir(parents=True)
-    (root / "install" / "install.sh.tmpl").write_text("#!/bin/bash\nURL='{{PUBLIC_URL}}'\nTOKEN='{{TOKEN}}'\n")
+    (root / "install" / "install.sh.tmpl").write_text("#!/bin/bash\nURL='{{PUBLIC_URL}}'\nTOKEN='{{TOKEN}}'\nKIND='{{KIND}}'\n")
     (root / "install" / "wh-worker.service.tmpl").write_text("[Service]\nExecStart=%h/start-wh.sh\n")
     (root / "install" / "wh-worker-pool.service.tmpl").write_text(
         "[Service]\nMemoryMax={{MEMORY_MAX}}\nExecStart=%h/start-wh.sh --pool\n"
@@ -291,7 +291,7 @@ async def test_group_install_token_single_use_and_bundle(
         script = await control.get(path)
         assert script.status_code == 200
         assert script.headers["content-type"].startswith("text/x-shellscript")
-        assert script.text == f"#!/bin/bash\nURL='https://wh.test'\nTOKEN='{token}'\n"
+        assert script.text == f"#!/bin/bash\nURL='https://wh.test'\nTOKEN='{token}'\nKIND='persistent'\n"
 
     redeemed = await control.post(f"/api/v1/install/{token}/redeem", json={"hostname": "gpu7", "machine_id_hash": None})
     assert redeemed.status_code == 200, redeemed.text

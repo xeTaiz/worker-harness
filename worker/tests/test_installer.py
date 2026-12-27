@@ -18,8 +18,8 @@ SERVICE = WORKER_DIR / "install" / "wh-worker.service.tmpl"
 STORAGE_ID = str(uuid.uuid4())
 
 
-def render(public_url: str, token: str) -> str:
-    return TEMPLATE.read_text().replace("{{PUBLIC_URL}}", public_url).replace("{{TOKEN}}", token)
+def render(public_url: str, token: str, kind: str = "persistent") -> str:
+    return TEMPLATE.read_text().replace("{{PUBLIC_URL}}", public_url).replace("{{TOKEN}}", token).replace("{{KIND}}", kind)
 
 
 def bundle(**overrides):
@@ -50,6 +50,14 @@ class FakeOrchestrator:
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                outer.requests.append((self.path, None))
+                found = self.path == "/worker-update.sh" and status == 200
+                self.send_response(200 if found else 404)
+                self.end_headers()
+                if found:
+                    self.wfile.write(b'echo "updater ran with $# arguments"\n')
+
             def do_POST(self):
                 body = self.rfile.read(int(self.headers["Content-Length"]))
                 outer.requests.append((self.path, json.loads(body)))
@@ -94,11 +102,11 @@ def host(tmp_path, fake_bin):
         server.server.server_close()
 
 
-def install(host, status: int, payload: dict, **env: str):
+def install(host, status: int, payload: dict, kind: str = "persistent", **env: str):
     server = FakeOrchestrator(status, payload)
     host["servers"].append(server)
     script = host["tmp"] / "install.sh"
-    script.write_text(render(server.url, "tok_ABC123"))
+    script.write_text(render(server.url, "tok_ABC123", kind))
     # No terminal unless a test supplies answers (the real /dev/tty would block).
     env = {"WH_INSTALL_TTY": str(host["tmp"] / "no-tty"), **env}
     result = subprocess.run(["bash", str(script)], env={**host["env"], **env}, capture_output=True, text=True, timeout=60)
@@ -113,6 +121,40 @@ def test_template_has_exactly_one_of_each_placeholder():
     text = TEMPLATE.read_text()
     assert text.count("{{PUBLIC_URL}}") == 1
     assert text.count("{{TOKEN}}") == 1
+    assert text.count("{{KIND}}") == 1
+
+def files_of(host) -> dict[str, bytes]:
+    return {str(path): path.read_bytes() for path in host["home"].rglob("*") if path.is_file()}
+
+def test_install_over_an_existing_worker_only_updates_it(host):
+    _, first = install(host, 200, bundle())
+    assert first.returncode == 0, first.stderr
+    before = files_of(host)
+    server, result = install(host, 200, bundle(worker_id="another", hostname="wh-shared-another"))
+    assert result.returncode == 0, result.stderr
+    assert "updater ran with 0 arguments" in result.stdout
+    assert server.requests == [("/worker-update.sh", None)]  # the token is not redeemed
+    assert files_of(host) == before
+
+def test_failed_updater_download_changes_nothing(host):
+    install(host, 200, bundle())
+    before = files_of(host)
+    _, result = install(host, 500, {})
+    assert result.returncode == 1
+    assert "cannot download" in result.stderr
+    assert files_of(host) == before
+
+def test_new_worker_can_be_forced_over_an_existing_one(host):
+    install(host, 200, bundle())
+    _, result = install(host, 200, bundle(hostname="wh-shared-11111111"), WH_NEW_WORKER="1")
+    assert result.returncode == 0, result.stderr
+    config = json.loads((host["home"] / ".config/wh-worker/worker.json").read_text())
+    assert config["worker_name"] == "wh-shared-11111111"
+
+def test_ephemeral_install_does_not_update_the_persistent_worker(host):
+    install(host, 200, bundle())
+    server, _ = install(host, 409, {}, kind="ephemeral")
+    assert [path for path, _ in server.requests] == ["/api/v1/install/tok_ABC123/redeem"]
 
 
 def test_rendered_installer_is_valid_bash(tmp_path):
@@ -180,7 +222,7 @@ def test_pool_install_preserves_sibling_state_and_handles_bwrap_failure(host):
     assert any("wh-worker-pool.service" in c for c in calls(host, "systemctl"))
 
     # When bwrap fails, personal installs cleanly and pool unit is skipped/removed.
-    _, res2 = install(host, 200, payload, FAKE_BWRAP_FAIL="1")
+    _, res2 = install(host, 200, payload, FAKE_BWRAP_FAIL="1", WH_NEW_WORKER="1")
     assert res2.returncode == 0, res2.stderr
     assert "skipping pool worker setup" in res2.stderr
     assert not (host["home"] / ".config/systemd/user/wh-worker-pool.service").exists()
@@ -236,7 +278,7 @@ def test_reinstall_keeps_the_files_of_users(host, hostname):
     assert (new_home / "project one/a.py").read_text() == "a"
 
     # Again: the first copy stays, and the new home is kept as well.
-    _, result = install(host, 200, bundle())
+    _, result = install(host, 200, bundle(), WH_NEW_WORKER="1")
     assert result.returncode == 0, result.stderr
     assert len(old_states(host)) == 2 and (old / "home/.bashrc").exists()
     assert [path.read_text() for path in old_states(host, "home/project one/a.py")] == ["a"]
@@ -283,7 +325,7 @@ def test_undeletable_release_directory_does_not_stop_the_install(host, hostname)
     (releases / "installed").mkdir()
     (releases / "current").symlink_to("installed")
     for _ in range(2):
-        _, result = install(host, 200, bundle())
+        _, result = install(host, 200, bundle(), WH_NEW_WORKER="1")
         assert result.returncode == 0, result.stderr
         assert f"WARNING: cannot delete all of {releases}" in result.stderr
         assert calls(host, "systemctl")[-1] == ["--user", "restart", "wh-worker.service"]
@@ -349,7 +391,7 @@ def test_links_in_an_old_state_are_not_followed(host):
     disk = host["tmp"] / "disk"
     (disk / "tailscale").mkdir(parents=True)
     (share_of(host) / "state/wh-shared-0a1b2c3d").symlink_to(disk)
-    _, result = install(host, 200, bundle())
+    _, result = install(host, 200, bundle(), WH_NEW_WORKER="1")
     assert result.returncode == 0, result.stderr
     assert (disk / "tailscale").is_dir() and any(path.resolve() == disk for path in old_states(host))
 
