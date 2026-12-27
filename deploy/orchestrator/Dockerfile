@@ -11,7 +11,8 @@
 #   /var/lib/tailscale      tailscaled identity (volume)
 #   /var/lib/wh             SQLite database (volume)
 
-ARG TAILSCALE_IMAGE=docker.io/tailscale/tailscale:stable
+# The same version as in worker/image/Dockerfile, which explains why it is fixed.
+ARG TAILSCALE_IMAGE=docker.io/tailscale/tailscale:v1.104.7
 
 FROM ${TAILSCALE_IMAGE} AS tailscale
 

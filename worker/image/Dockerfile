@@ -27,7 +27,11 @@ RUN rm -f /etc/apt/sources.list.d/*nvidia* /etc/apt/sources.list.d/cuda* \
 # uv installs per-job Python environments; marimo serves notebooks run as jobs.
 RUN pip3 install --break-system-packages --no-cache-dir uv marimo
 
-RUN curl -fsSL https://tailscale.com/install.sh | sh
+# The same version as in deploy/orchestrator/Dockerfile: behind a Headscale before 0.29.8,
+# Tailscale 1.106 and later cannot connect to peers with an older version
+# (https://github.com/juanfont/headscale/issues/3745).
+ARG TAILSCALE_VERSION=1.104.7
+RUN curl -fsSL https://tailscale.com/install.sh | TAILSCALE_VERSION="$TAILSCALE_VERSION" sh
 
 # tailcat serves direct SSH access (wh_listener.py starts it, wh-session runs each session).
 ARG TAILCAT_VERSION=0.8.0
